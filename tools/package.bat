@@ -19,8 +19,12 @@ echo [1/4] building png2svg
 cargo build --release || exit /b 1
 
 echo [2/4] staging the portable copy
+if not exist "dist" mkdir "dist"
 if not exist "dist\portable" mkdir "dist\portable"
 copy /Y "target\release\png2svg.exe" "dist\portable\png2svg.exe" >nul || exit /b 1
+rem The bare exe is what the in-app updater downloads, so it ships as its own
+rem asset next to the zip and the setup program.
+copy /Y "target\release\png2svg.exe" "dist\png2svg.exe" >nul || exit /b 1
 copy /Y "LICENSE" "dist\portable\LICENSE" >nul
 copy /Y "docs\PORTABLE-README.txt" "dist\portable\README.txt" >nul
 

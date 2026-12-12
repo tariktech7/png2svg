@@ -42,6 +42,14 @@ entry for `.png`, `.jpg` and `.jpeg`, and uninstalls from *Settings → Apps*.
 **Portable** — [`png2svg-portable.zip`](https://github.com/tariktech7/png2svg/releases/latest/download/png2svg-portable.zip). Unzip anywhere and run `png2svg.exe`.
 Nothing is written outside the folder you export to.
 
+**Updates** — the program checks GitHub once at start. When a newer release
+exists, a small box appears in the top-left corner of the window with *Install
+now* and *Later*. *Install now* downloads the new version, closes the window,
+replaces the old program and opens it again with the same image. *Later* hides
+the box for this session; the next start asks again. No settings are touched,
+and nothing is sent anywhere - the only request is a read of the public release
+list.
+
 **From source**
 
 ```bash

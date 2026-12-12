@@ -93,6 +93,22 @@ enum WheelMode {
     Fragments,
 }
 
+/// Result of the background update check, or of an install attempt.
+enum UpdateEvent {
+    Checked(Option<crate::update::Release>),
+    Installed(Result<(), String>),
+}
+
+/// What the window knows about updates. "Later" only hides the banner for this
+/// run; the next start checks again and asks again.
+#[derive(Default)]
+struct UpdateUi {
+    release: Option<crate::update::Release>,
+    hidden: bool,
+    busy: bool,
+    error: Option<String>,
+}
+
 pub struct EditorApp {
     input: Option<PathBuf>,
     /// Untouched source pixels; a re-trace starts from here.
@@ -138,6 +154,8 @@ pub struct EditorApp {
     show_about: bool,
     window_title: String,
     last_ms: u128,
+    update: UpdateUi,
+    update_rx: Option<std::sync::mpsc::Receiver<UpdateEvent>>,
 }
 
 impl EditorApp {
@@ -179,10 +197,13 @@ impl EditorApp {
             show_about: false,
             window_title: String::new(),
             last_ms: 0,
+            update: UpdateUi::default(),
+            update_rx: None,
         };
         if let Some(path) = input {
             app.load(&path);
         }
+        app.check_for_update(&cc.egui_ctx);
         app
     }
 
@@ -618,6 +639,167 @@ impl EditorApp {
         match std::fs::write(&path, self.svg.as_bytes()) {
             Ok(()) => self.note(format!("Wrote {}", path.display())),
             Err(e) => self.fail(format!("Cannot write {}: {}", path.display(), e)),
+        }
+    }
+
+    // --------------------------------------------------------------- update ----
+
+    /// Ask GitHub for a newer release in the background, so the window never
+    /// waits for the network.
+    fn check_for_update(&mut self, ctx: &egui::Context) {
+        if self.update_rx.is_some() || std::env::var_os("PNG2SVG_NO_UPDATE").is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.update_rx = Some(rx);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let found = crate::update::check();
+            let _ = tx.send(UpdateEvent::Checked(found));
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll_update(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.update_rx else { return };
+        let mut any = false;
+        while let Ok(event) = rx.try_recv() {
+            any = true;
+            match event {
+                UpdateEvent::Checked(Some(release)) => {
+                    self.update.release = Some(release);
+                    self.update.hidden = false;
+                }
+                UpdateEvent::Checked(None) => {}
+                // The downloaded copy waits for this process to end before it
+                // swaps the file, so leaving now is part of the install.
+                UpdateEvent::Installed(Ok(())) => std::process::exit(0),
+                UpdateEvent::Installed(Err(message)) => {
+                    self.update.busy = false;
+                    self.update.error = Some(message);
+                }
+            }
+        }
+        if any {
+            ctx.request_repaint();
+        }
+    }
+
+    /// Download the new version and hand the swap to it. Nothing is replaced
+    /// from here: the downloaded copy does that after this window closes.
+    fn install_update(&mut self, ctx: &egui::Context) {
+        let Some(release) = self.update.release.clone() else {
+            return;
+        };
+        if self.update.busy {
+            return;
+        }
+        self.update.busy = true;
+        self.update.error = None;
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.update_rx = Some(rx);
+        let current = std::env::current_exe().ok();
+        let reopen = self.input.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = match current {
+                Some(current) => {
+                    crate::update::install_and_restart(&release, &current, reopen.as_deref())
+                }
+                None => Err("cannot find this program's own file".to_string()),
+            };
+            let _ = tx.send(UpdateEvent::Installed(result));
+            ctx.request_repaint();
+        });
+    }
+
+    /// The notification in the top-left corner of the window.
+    fn update_banner(&mut self, ctx: &egui::Context) {
+        if self.update.release.is_none() || self.update.hidden {
+            return;
+        }
+        let version = self
+            .update
+            .release
+            .as_ref()
+            .map(|r| r.version.clone())
+            .unwrap_or_default();
+        let busy = self.update.busy;
+        let error = self.update.error.clone();
+
+        let mut install = false;
+        let mut later = false;
+        egui::Area::new(egui::Id::new("update-banner"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(egui::pos2(72.0, 64.0))
+            .show(ctx, |ui| {
+                egui::Frame::none()
+                    .fill(CARD)
+                    .stroke(egui::Stroke::new(1.0f32, ACCENT))
+                    .rounding(10.0f32)
+                    .inner_margin(egui::Margin::symmetric(14.0, 12.0))
+                    .show(ui, |ui| {
+                        ui.set_max_width(340.0);
+                        ui.label(
+                            egui::RichText::new("Update available")
+                                .size(14.0)
+                                .strong()
+                                .color(TEXT),
+                        );
+                        ui.add_space(4.0);
+                        if let Some(message) = &error {
+                            ui.label(egui::RichText::new(message).size(11.5).color(DANGER));
+                        } else if busy {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(
+                                    egui::RichText::new("Installing the new version…")
+                                        .size(11.5)
+                                        .color(DIM),
+                                );
+                            });
+                            return;
+                        } else {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "png2svg {} is ready. Your image and settings stay as they are.",
+                                    version
+                                ))
+                                .size(11.5)
+                                .color(DIM),
+                            );
+                        }
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            let label = if error.is_some() {
+                                "Try again"
+                            } else {
+                                "Install now"
+                            };
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new(label).strong().color(egui::Color32::WHITE),
+                                    )
+                                    .fill(ACCENT)
+                                    .rounding(6.0),
+                                )
+                                .clicked()
+                            {
+                                install = true;
+                            }
+                            if ui.button("Later").clicked() {
+                                later = true;
+                            }
+                        });
+                    });
+            });
+
+        if install {
+            self.install_update(ctx);
+        }
+        if later {
+            self.update.hidden = true;
         }
     }
 
@@ -1558,6 +1740,7 @@ impl eframe::App for EditorApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
         }
         self.shortcuts(ctx);
+        self.poll_update(ctx);
 
         // Drag and drop from Explorer.
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
@@ -1570,6 +1753,7 @@ impl eframe::App for EditorApp {
         self.tool_rail(ctx);
         self.side_panel(ctx);
         self.canvas(ctx);
+        self.update_banner(ctx);
         self.help_window(ctx);
         self.about_window(ctx);
     }

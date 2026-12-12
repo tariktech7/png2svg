@@ -27,6 +27,7 @@ mod server;
 mod svg;
 mod threed;
 mod trace;
+mod update;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -361,10 +362,19 @@ fn resolve_pick(args: Vec<String>) -> Option<Vec<String>> {
 fn main() {
     let raw: Vec<String> = std::env::args().skip(1).collect();
 
+    // The freshly downloaded copy starts with this flag to replace the running
+    // program. It never returns.
+    if raw.first().map(String::as_str) == Some("--apply-update") {
+        update::apply_update(&raw);
+    }
+
     // A normal desktop program: double-click, or pass a picture, and the window
     // opens. `convert` and `serve` stay available for scripts and for older
     // integrations, so nothing that worked before is gone.
     if gui_mode(&raw) {
+        // A leftover copy from an interrupted update would otherwise sit next
+        // to the program forever.
+        update::cleanup();
         // A double-click must not leave a black console window next to the
         // editor; a start from a terminal must not close that terminal.
         console::detach_if_alone();
