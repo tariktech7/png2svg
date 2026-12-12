@@ -229,8 +229,11 @@ pub fn quantize(img: &Image, opts: &Options) -> Quantized {
                 any = true;
             }
         }
-        let palette = if any { vec![fg] } else { Vec::new() };
+        let mut palette = if any { vec![fg] } else { Vec::new() };
         remove_speckles(&mut labels, img.width, img.height, opts.despeckle);
+        if let Some(alphas) = median_alphas(img, &labels, palette.len()) {
+            palette[0].a = alphas[0];
+        }
         return Quantized {
             palette,
             labels,
@@ -352,7 +355,7 @@ pub fn quantize(img: &Image, opts: &Options) -> Quantized {
     for (new_idx, &old) in order.iter().enumerate() {
         remap[old] = new_idx as i32;
     }
-    let new_palette: Vec<Rgba> = order.iter().map(|&o| palette[o]).collect();
+    let mut new_palette: Vec<Rgba> = order.iter().map(|&o| palette[o]).collect();
     for l in labels.iter_mut() {
         if *l >= 0 {
             *l = remap[*l as usize];
@@ -362,6 +365,16 @@ pub fn quantize(img: &Image, opts: &Options) -> Quantized {
     // Drop noise specks before tracing so a stray colour cannot survive as a
     // tiny inland island (see `remove_speckles`).
     remove_speckles(&mut labels, img.width, img.height, opts.despeckle);
+
+    // A translucent picture keeps its translucency: the palette colour itself
+    // is opaque (the semi-transparent edges were composited onto their
+    // neighbours before reduction), so the alpha of the area is read back from
+    // the picture. Without this a 50 % disc came out solid.
+    if let Some(alphas) = median_alphas(img, &labels, new_palette.len()) {
+        for (colour, a) in new_palette.iter_mut().zip(alphas) {
+            colour.a = a;
+        }
+    }
 
     Quantized {
         palette: new_palette,
@@ -470,6 +483,43 @@ fn remove_speckles(labels: &mut [i32], w: usize, h: usize, max_area: usize) {
             }
         }
     }
+}
+
+/// The most common alpha of the pixels that carry each palette colour, or
+/// `None` when the picture is fully opaque.
+///
+/// The median, not the mean: a soft anti-aliased edge must not drag an opaque
+/// area under 255, while an area that really is half transparent keeps its
+/// value even when its rim is not.
+fn median_alphas(img: &Image, labels: &[i32], colours: usize) -> Option<Vec<u8>> {
+    if colours == 0 || img.pixels.iter().all(|p| p.a == 255) {
+        return None;
+    }
+    let mut hist = vec![[0u32; 256]; colours];
+    let mut totals = vec![0u32; colours];
+    for (i, &l) in labels.iter().enumerate() {
+        if l >= 0 && (l as usize) < colours {
+            let a = img.pixels.get(i).map(|p| p.a).unwrap_or(255) as usize;
+            hist[l as usize][a] += 1;
+            totals[l as usize] += 1;
+        }
+    }
+    let mut out = vec![255u8; colours];
+    for c in 0..colours {
+        if totals[c] == 0 {
+            continue;
+        }
+        let half = totals[c] / 2;
+        let mut seen = 0u32;
+        for (a, count) in hist[c].iter().enumerate() {
+            seen += count;
+            if seen > half {
+                out[c] = a as u8;
+                break;
+            }
+        }
+    }
+    Some(out)
 }
 
 fn dedupe(palette: &mut Vec<Rgba>) {
@@ -846,6 +896,41 @@ mod tests {
             kmeans_iterations: 0,
             ..Options::default()
         }
+    }
+
+    /// A half-transparent area must not come back opaque: the palette colour
+    /// carries the alpha of the pixels it covers.
+    #[test]
+    fn a_translucent_area_keeps_its_alpha() {
+        let (w, h) = (20usize, 20usize);
+        let mut img = Image::blank(w, h);
+        for y in 5..15 {
+            for x in 5..15 {
+                img.pixels[y * w + x] = Rgba::new(200, 30, 30, 128);
+            }
+        }
+        let q = quantize(&img, &opts());
+        assert_eq!(q.palette.len(), 1, "one colour: {:?}", q.palette);
+        assert_eq!(q.palette[0].a, 128, "the alpha survives: {:?}", q.palette);
+    }
+
+    /// Soft anti-aliased edges must not drag an opaque area below 255.
+    #[test]
+    fn an_opaque_area_with_a_soft_rim_stays_opaque() {
+        let (w, h) = (20usize, 20usize);
+        let mut img = Image::blank(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let edge = x == 0 || y == 0 || x == w - 1 || y == h - 1;
+                img.pixels[y * w + x] = Rgba::new(200, 30, 30, if edge { 60 } else { 255 });
+            }
+        }
+        let q = quantize(&img, &opts());
+        assert!(
+            q.palette.iter().all(|c| c.a == 255),
+            "the rim is a few pixels, the area is the picture: {:?}",
+            q.palette
+        );
     }
 
     fn solid(w: usize, h: usize, c: Rgba) -> Image {

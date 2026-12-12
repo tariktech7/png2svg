@@ -33,6 +33,7 @@ pub struct Overlay {
     pub precision: Option<usize>,
     pub seam_cover: Option<f64>,
     pub simplify: Option<f64>,
+    pub gradients: Option<bool>,
     pub background: Option<Option<Rgba>>,
     pub include_size: Option<bool>,
     pub scale: Option<f64>,

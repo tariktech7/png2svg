@@ -53,6 +53,10 @@ pub enum Ring {
 pub struct Layer {
     pub color: Rgba,
     pub rings: Vec<Ring>,
+    /// Fill this layer with a gradient instead of the flat `color`. The colour
+    /// stays as the base: it is what a renderer without gradient support shows,
+    /// and what the quality report compares against.
+    pub gradient: Option<crate::gradient::Gradient>,
 }
 
 #[derive(Clone, Debug)]
@@ -271,7 +275,59 @@ pub fn render_styled(
 
     let fill_rule = style.map(|s| s.fill_rule).unwrap_or(FillRule::EvenOdd);
     let mode = Optimize::from_level(opts.optimize);
-    for layer in layers {
+
+    // Gradients are defined once, before the paths that use them.
+    let mut defs = String::new();
+    let mut fills: Vec<Option<String>> = Vec::with_capacity(layers.len());
+    for (i, layer) in layers.iter().enumerate() {
+        match &layer.gradient {
+            Some(g) if g.stops.len() >= 2 => {
+                use crate::gradient::Shape;
+                let id = format!("g{i}");
+                let (open, close) = match &g.shape {
+                    Shape::Radial { cx, cy, r } => (
+                        format!(
+                            "    <radialGradient id=\"{}\" gradientUnits=\"userSpaceOnUse\" cx=\"{}\" cy=\"{}\" r=\"{}\">\n",
+                            id,
+                            fmt_num(*cx, opts.precision),
+                            fmt_num(*cy, opts.precision),
+                            fmt_num(*r, opts.precision)
+                        ),
+                        "    </radialGradient>\n",
+                    ),
+                    Shape::Linear { x1, y1, x2, y2 } => (
+                        format!(
+                            "    <linearGradient id=\"{}\" gradientUnits=\"userSpaceOnUse\" x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\">\n",
+                            id,
+                            fmt_num(*x1, opts.precision),
+                            fmt_num(*y1, opts.precision),
+                            fmt_num(*x2, opts.precision),
+                            fmt_num(*y2, opts.precision)
+                        ),
+                        "    </linearGradient>\n",
+                    ),
+                };
+                defs.push_str(&open);
+                for (offset, stop) in &g.stops {
+                    defs.push_str(&format!(
+                        "      <stop offset=\"{}\" stop-color=\"{}\"/>\n",
+                        fmt_num(*offset, 3),
+                        stop.to_hex()
+                    ));
+                }
+                defs.push_str(close);
+                fills.push(Some(format!("url(#{})", id)));
+            }
+            _ => fills.push(None),
+        }
+    }
+    if !defs.is_empty() {
+        out.push_str("  <defs>\n");
+        out.push_str(&defs);
+        out.push_str("  </defs>\n");
+    }
+
+    for (index, layer) in layers.iter().enumerate() {
         let mut d = String::new();
         for ring in &layer.rings {
             match ring {
@@ -283,12 +339,24 @@ pub fn render_styled(
             continue;
         }
         let hex = layer.color.to_hex();
+        // A palette colour can be translucent when the picture is; `#rrggbb`
+        // has no alpha channel, so it travels as `fill-opacity`.
+        let alpha = if layer.color.a < 255 {
+            format!(
+                " fill-opacity=\"{}\"",
+                fmt_num(layer.color.a as f64 / 255.0, 3)
+            )
+        } else {
+            String::new()
+        };
+        let fill = fills[index].clone().unwrap_or_else(|| hex.clone());
         if opts.stroke > 0.0 {
             // The stroke is the fill colour, so it only covers the seam the
             // renderer leaves between two neighbouring paths.
             out.push_str(&format!(
-                "  <path fill=\"{}\" stroke=\"{}\" stroke-width=\"{}\" stroke-linejoin=\"round\" fill-rule=\"{}\" d=\"{}\"/>\n",
-                hex,
+                "  <path fill=\"{}\"{} stroke=\"{}\" stroke-width=\"{}\" stroke-linejoin=\"round\" fill-rule=\"{}\" d=\"{}\"/>\n",
+                fill,
+                alpha,
                 hex,
                 fmt_num(opts.stroke, opts.precision),
                 fill_rule.as_str(),
@@ -296,8 +364,9 @@ pub fn render_styled(
             ));
         } else {
             out.push_str(&format!(
-                "  <path fill=\"{}\" fill-rule=\"{}\" d=\"{}\"/>\n",
-                hex,
+                "  <path fill=\"{}\"{} fill-rule=\"{}\" d=\"{}\"/>\n",
+                fill,
+                alpha,
                 fill_rule.as_str(),
                 d
             ));
@@ -316,6 +385,7 @@ mod tests {
     fn sample() -> (Vec<Layer>, Options) {
         let layers = vec![Layer {
             color: Rgba::new(255, 0, 0, 255),
+            gradient: None,
             rings: vec![Ring::Polygon(vec![
                 (0.0, 0.0),
                 (10.0, 0.0),
@@ -334,6 +404,60 @@ mod tests {
             stroke: 0.0,
         };
         (layers, opts)
+    }
+
+    #[test]
+    fn a_translucent_layer_carries_its_alpha() {
+        let (mut layers, opts) = sample();
+        layers[0].color = Rgba::new(255, 0, 0, 128);
+        let doc = render(&layers, &opts, None);
+        assert!(doc.contains("fill-opacity=\"0.502\""), "{doc}");
+
+        layers[0].color = Rgba::new(255, 0, 0, 255);
+        let solid = render(&layers, &opts, None);
+        assert!(!solid.contains("fill-opacity"), "opaque stays as it was");
+    }
+
+    #[test]
+    fn a_gradient_layer_is_written_as_a_radial_gradient() {
+        let (mut layers, opts) = sample();
+        layers[0].gradient = Some(crate::gradient::Gradient {
+            shape: crate::gradient::Shape::Radial {
+                cx: 5.0,
+                cy: 5.0,
+                r: 10.0,
+            },
+            stops: vec![
+                (0.0, Rgba::new(255, 0, 0, 255)),
+                (1.0, Rgba::new(0, 0, 255, 255)),
+            ],
+        });
+        let doc = render(&layers, &opts, None);
+        assert!(doc.contains("<defs>"), "{doc}");
+        assert!(doc.contains("<radialGradient id=\"g0\""), "{doc}");
+        assert!(doc.contains("cx=\"5\" cy=\"5\" r=\"10\""), "{doc}");
+        assert!(doc.contains("<stop offset=\"0\" stop-color=\"#ff0000\"/>"), "{doc}");
+        assert!(doc.contains("<stop offset=\"1\" stop-color=\"#0000ff\"/>"), "{doc}");
+        assert!(doc.contains("fill=\"url(#g0)\""), "{doc}");
+        assert_eq!(d_of(&doc), d_of(&render(&sample().0, &opts, None)));
+
+        // A linear ramp is written as a line between two points.
+        layers[0].gradient = Some(crate::gradient::Gradient {
+            shape: crate::gradient::Shape::Linear {
+                x1: 0.0,
+                y1: 2.0,
+                x2: 8.0,
+                y2: 2.0,
+            },
+            stops: vec![
+                (0.0, Rgba::new(0, 0, 0, 255)),
+                (1.0, Rgba::new(255, 255, 255, 255)),
+            ],
+        });
+        let line = render(&layers, &opts, None);
+        assert!(line.contains("<linearGradient id=\"g0\""), "{line}");
+        assert!(line.contains("x1=\"0\" y1=\"2\" x2=\"8\" y2=\"2\""), "{line}");
+        assert!(line.contains("</linearGradient>"), "{line}");
     }
 
     #[test]
@@ -516,6 +640,7 @@ mod tests {
         // `h`/`v` nor plain relative `l` alone can encode everything
         vec![Layer {
             color: Rgba::new(0, 0, 0, 255),
+            gradient: None,
             rings: vec![
                 Ring::Polygon(vec![
                     (0.0, 0.0),
@@ -531,7 +656,8 @@ mod tests {
     }
 
     fn d_of(doc: &str) -> String {
-        let start = doc.find("d=\"").expect("path") + 3;
+        // ` d="` with the space: a gradient's `id="g0"` also contains `d="`.
+        let start = doc.find(" d=\"").expect("path") + 4;
         let rest = &doc[start..];
         let end = rest.find('"').expect("closing quote");
         rest[..end].to_string()
@@ -633,6 +759,7 @@ mod tests {
         }
         let layers = vec![Layer {
             color: Rgba::new(0, 0, 0, 255),
+            gradient: None,
             rings: vec![Ring::Cubic(chain)],
         }];
         let mut sizes = Vec::new();

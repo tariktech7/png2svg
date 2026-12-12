@@ -942,6 +942,7 @@ mod tests {
     fn layer(rings: Vec<Ring>) -> Layer {
         Layer {
             color: crate::image::Rgba::new(0, 0, 0, 255),
+            gradient: None,
             rings,
         }
     }

@@ -104,6 +104,7 @@ pub struct FieldSources {
     pub precision: Source,
     pub seam_cover: Source,
     pub simplify: Source,
+    pub gradients: Source,
     pub background: Source,
     pub include_size: Source,
     pub scale: Source,
@@ -190,6 +191,11 @@ pub struct Config {
     /// Merge two neighbouring curves into one when a single curve stays within
     /// this many px (0 = off). Fewer segments, same outline.
     pub simplify: f64,
+    /// Fold a ramp of colour bands into one path with a smooth gradient (radial
+    /// for nested bands, linear for a row of them).
+    /// Off by default: a flat palette is the honest description of a picture,
+    /// and a gradient is a deliberate departure from it.
+    pub gradients: bool,
     pub background: Option<Rgba>,
     pub include_size: bool,
     pub scale: f64,
@@ -289,6 +295,7 @@ impl Default for Config {
             optimize: 0,
             seam_cover: 0.0,
             simplify: 0.0,
+            gradients: false,
             background: None,
             include_size: true,
             scale: 1.0,
@@ -402,6 +409,7 @@ impl Config {
             precision,
             seam_cover,
             simplify,
+            gradients,
             include_size,
             scale,
             target,
@@ -470,6 +478,7 @@ impl Config {
             "--precision" => precision,
             "--seam-cover" => seam_cover,
             "--simplify" => simplify,
+            "--gradients" => gradients,
             "--background" => background,
             "--bg" => background,
             "--no-size" => include_size,
@@ -570,6 +579,13 @@ OUTPUT:
                              Fewer segments in the file, same outline: a tight
                              splice threshold cuts a smooth arc into many short
                              curves, and this puts them back together.
+        --gradients          fold a ramp of colour bands into one path with a
+                             smooth gradient (default off). Needs three bands
+                             that touch, sit inside each other (radial) or in a
+                             row (linear), each within 10 in CIE76 colour
+                             distance of the next, so a two-colour logo never
+                             folds. A grey ramp of 16 colours: 16 paths and
+                             2640 bytes become 1 path and 1296 bytes.
 
 COLOUR REDUCTION:
         --mode <color|bw>    'color' = palette tracing, 'bw' = single ink colour
@@ -907,6 +923,7 @@ fn parse_serve(args: Vec<String>) -> Result<Config, CliError> {
                 }
                 cfg.simplify = n;
             }
+            "--gradients" => cfg.gradients = true,
             "--blank" => {
                 input = Some(PathBuf::from(""));
                 cfg.blank = true;
@@ -1288,6 +1305,7 @@ pub fn parse(args: Vec<String>) -> Result<Config, CliError> {
                 }
                 cfg.simplify = v;
             }
+            "--gradients" => cfg.gradients = true,
             "--background" | "--bg" => {
                 let v = value!();
                 let lower = v.trim().to_ascii_lowercase();

@@ -99,6 +99,7 @@ pub fn build_layers_from(
     h: usize,
     cfg: &Config,
 ) -> Vec<Layer> {
+    let (labels, gradients) = gradient_labels(labels, palette, w, h, cfg);
     let mut buckets: Vec<Vec<u32>> = vec![Vec::new(); palette.len()];
     for (i, &l) in labels.iter().enumerate() {
         if l >= 0 && (l as usize) < buckets.len() {
@@ -135,11 +136,37 @@ pub fn build_layers_from(
         }
         layers.push(Layer {
             color: *color,
+            gradient: gradients.get(&pi).cloned(),
             rings,
         });
     }
     simplify_layers(&mut layers, cfg.simplify);
     layers
+}
+
+/// The label map to trace, and the gradient for each band the ramp fold
+/// created.
+///
+/// An unmodified map is borrowed, not copied: the fold only exists when the
+/// user asked for gradients and the picture actually has ramps.
+fn gradient_labels<'a>(
+    labels: &'a [i32],
+    palette: &[Rgba],
+    w: usize,
+    h: usize,
+    cfg: &Config,
+) -> (
+    std::borrow::Cow<'a, [i32]>,
+    std::collections::HashMap<usize, crate::gradient::Gradient>,
+) {
+    if !cfg.gradients {
+        return (
+            std::borrow::Cow::Borrowed(labels),
+            std::collections::HashMap::new(),
+        );
+    }
+    let (folded, gradients) = crate::gradient::fold(labels, palette, w, h);
+    (std::borrow::Cow::Owned(folded), gradients)
 }
 
 /// Ring and segment counts for the report: `(rings, segments)` where a segment
@@ -304,9 +331,10 @@ pub fn simplify_layers(layers: &mut [Layer], tolerance: f64) {
 /// not the picture.
 #[derive(Default)]
 pub struct RingCache {
-    /// `(label-map version, palette length)`. The version comes from the
-    /// editor and moves whenever the label map is rebuilt.
-    key: Option<(u64, usize)>,
+    /// `(label-map version, palette length, gradients)`. The version comes from
+    /// the editor and moves whenever the label map is rebuilt; the flag is
+    /// there because folding a ramp changes the map the outlines come from.
+    key: Option<(u64, usize, bool)>,
     rings: Vec<(usize, Vec<Vec<crate::trace::Point>>)>,
     scans: usize,
 }
@@ -340,7 +368,8 @@ pub fn build_layers_cached(
     version: u64,
     cache: &mut RingCache,
 ) -> Vec<Layer> {
-    let key = (version, palette.len());
+    let key = (version, palette.len(), cfg.gradients);
+    let (labels, gradients) = gradient_labels(labels, palette, w, h, cfg);
     if cache.key != Some(key) {
         cache.clear();
         cache.scans = 0;
@@ -395,6 +424,7 @@ pub fn build_layers_cached(
         }
         layers.push(Layer {
             color: palette[*pi],
+            gradient: gradients.get(pi).cloned(),
             rings: out,
         });
     }

@@ -2118,6 +2118,15 @@ impl EditorApp {
                     changed |= f64_slider(ui, &mut self.cfg.simplify, 0.0, 2.0, "simplify");
                     changed |= f64_slider(ui, &mut self.cfg.min_area, 1.0, 200.0, "drop areas");
                     changed |= f64_slider(ui, &mut self.cfg.seam_cover, 0.0, 1.5, "seam cover");
+                    if ui
+                        .checkbox(&mut self.cfg.gradients, "gradients")
+                        .on_hover_text(
+                            "Fold a ramp of nested colour bands into one path with a smooth radial gradient. Needs three bands that sit inside each other.",
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
                     if matches!(self.cfg.fit, crate::cli::FitMode::Polygon) {
                         changed |= f64_slider(ui, &mut self.cfg.tolerance, 0.0, 6.0, "tolerance");
                         changed |= ui
@@ -3322,20 +3331,55 @@ fn rasterize_layers(layers: &[Layer], w: usize, h: usize, scale: usize) -> Vec<u
                 }
                 for x in x_from..=(x_to as usize).min(tw - 1) {
                     let o = (y * tw + x) * 4;
-                    if layer.color.a >= 255 {
-                        buf[o] = layer.color.r;
-                        buf[o + 1] = layer.color.g;
-                        buf[o + 2] = layer.color.b;
+                    // A gradient layer is the one place a fill is not one flat
+                    // colour, so the colour is read per pixel here. The preview
+                    // must show the ramp the file contains, not the band colour
+                    // behind it.
+                    let colour = match &layer.gradient {
+                        Some(g) => {
+                            let px = (x as f64 + 0.5) / s as f64;
+                            let py = (y as f64 + 0.5) / s as f64;
+                            let t = match &g.shape {
+                                crate::gradient::Shape::Radial { cx, cy, r } => {
+                                    ((px - cx).powi(2) + (py - cy).powi(2)).sqrt() / r.max(1e-9)
+                                }
+                                crate::gradient::Shape::Linear { x1, y1, x2, y2 } => {
+                                    let (dx, dy) = (x2 - x1, y2 - y1);
+                                    let len2 = dx * dx + dy * dy;
+                                    if len2 <= 1e-12 {
+                                        0.0
+                                    } else {
+                                        ((px - x1) * dx + (py - y1) * dy) / len2
+                                    }
+                                }
+                            };
+                            g.at(t)
+                        }
+                        None => layer.color,
+                    };
+                    if colour.a >= 255 {
+                        buf[o] = colour.r;
+                        buf[o + 1] = colour.g;
+                        buf[o + 2] = colour.b;
                         buf[o + 3] = 255;
                     } else {
-                        let a = layer.color.a as u32;
-                        let inv = 255 - a;
-                        buf[o] = ((layer.color.r as u32 * a + buf[o] as u32 * inv) / 255) as u8;
-                        buf[o + 1] =
-                            ((layer.color.g as u32 * a + buf[o + 1] as u32 * inv) / 255) as u8;
-                        buf[o + 2] =
-                            ((layer.color.b as u32 * a + buf[o + 2] as u32 * inv) / 255) as u8;
-                        buf[o + 3] = 255;
+                        // Source-over on straight alpha, so a translucent layer
+                        // keeps its alpha and the checkerboard behind the pane
+                        // shows through, exactly as in the file. Painting it
+                        // opaque would show a solid picture that is not what
+                        // the SVG says.
+                        let a = colour.a as f64 / 255.0;
+                        let da = buf[o + 3] as f64 / 255.0;
+                        let out = a + da * (1.0 - a);
+                        if out > 0.0 {
+                            let src = [colour.r, colour.g, colour.b];
+                            for (k, s) in src.iter().enumerate() {
+                                let dst = buf[o + k] as f64;
+                                let v = (*s as f64 * a + dst * da * (1.0 - a)) / out;
+                                buf[o + k] = v.round().clamp(0.0, 255.0) as u8;
+                            }
+                            buf[o + 3] = (out * 255.0).round().clamp(0.0, 255.0) as u8;
+                        }
                     }
                 }
             }
@@ -3481,6 +3525,7 @@ mod tests {
         ]);
         let layers = vec![Layer {
             color: Rgba::new(255, 0, 0, 255),
+            gradient: None,
             rings: vec![ring],
         }];
         let buf = rasterize_layers(&layers, 8, 8, 1);
@@ -3500,6 +3545,7 @@ mod tests {
         ]);
         let layers = vec![Layer {
             color: Rgba::new(0, 0, 255, 255),
+            gradient: None,
             rings: vec![ring],
         }];
         let coarse = rasterize_layers(&layers, 8, 8, 1);
@@ -3531,6 +3577,61 @@ mod tests {
         assert!((points[0].0).abs() < 1e-9);
         assert!((points[7].0 - 2.0).abs() < 1e-9);
         assert!((points[7].1 - 2.0).abs() < 1e-9);
+    }
+
+    /// The preview must show the ramp the SVG contains, not the flat colour
+    /// behind it.
+    #[test]
+    fn the_preview_paints_a_gradient() {
+        let ring = Ring::Polygon(vec![
+            crate::trace::Point::from((0.0, 0.0)),
+            crate::trace::Point::from((8.0, 0.0)),
+            crate::trace::Point::from((8.0, 8.0)),
+            crate::trace::Point::from((0.0, 8.0)),
+        ]);
+        let layers = vec![Layer {
+            color: Rgba::new(0, 0, 0, 255),
+            gradient: Some(crate::gradient::Gradient {
+                shape: crate::gradient::Shape::Linear {
+                    x1: 0.0,
+                    y1: 0.0,
+                    x2: 8.0,
+                    y2: 0.0,
+                },
+                stops: vec![
+                    (0.0, Rgba::new(0, 0, 0, 255)),
+                    (1.0, Rgba::new(255, 255, 255, 255)),
+                ],
+            }),
+            rings: vec![ring],
+        }];
+        let buf = rasterize_layers(&layers, 8, 8, 1);
+        let at = |x: usize, y: usize| buf[(y * 8 + x) * 4];
+        assert!(at(1, 4) < 80, "the left side is dark: {}", at(1, 4));
+        assert!(at(6, 4) > 180, "the right side is bright: {}", at(6, 4));
+        assert!(at(1, 4) < at(6, 4), "the ramp runs left to right");
+    }
+
+    /// The preview buffer must carry the alpha of a translucent layer, so the
+    /// checkerboard behind the picture shows through exactly as in the file.
+    #[test]
+    fn the_preview_keeps_transparency() {
+        let ring = Ring::Polygon(vec![
+            crate::trace::Point::from((2.0, 2.0)),
+            crate::trace::Point::from((6.0, 2.0)),
+            crate::trace::Point::from((6.0, 6.0)),
+            crate::trace::Point::from((2.0, 6.0)),
+        ]);
+        let layers = vec![Layer {
+            color: Rgba::new(200, 30, 30, 128),
+            gradient: None,
+            rings: vec![ring],
+        }];
+        let buf = rasterize_layers(&layers, 8, 8, 1);
+        let alpha = |x: usize, y: usize| buf[(y * 8 + x) * 4 + 3];
+        assert_eq!(alpha(4, 4), 128, "half transparent stays half transparent");
+        assert_eq!(alpha(0, 0), 0, "outside stays fully transparent");
+        assert_eq!(buf[(4 * 8 + 4) * 4], 200, "the colour stays unblended");
     }
 
     /// A preset that only moves the curve settings must not ask for a new

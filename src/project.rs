@@ -33,9 +33,10 @@ use crate::preset::PresetKind;
 use crate::quantize::Mode;
 
 const MAGIC: &[u8; 4] = b"PSPJ";
-/// 2 added the seam cover and the simplify tolerance to the settings block.
-/// Version 1 still loads, with the two new values at their defaults.
-const VERSION: u16 = 2;
+/// 2 added the seam cover and the simplify tolerance to the settings block,
+/// 3 added the gradient switch. Older files still load, with the values they
+/// do not have at their defaults.
+const VERSION: u16 = 3;
 
 /// One saved session.
 #[derive(Clone)]
@@ -269,6 +270,7 @@ fn write_settings(out: &mut Vec<u8>, cfg: &Config, upscale: u32, denoise: f64) {
     // sixteen bytes shorter and loads unchanged.
     out.extend_from_slice(&cfg.seam_cover.to_le_bytes());
     out.extend_from_slice(&cfg.simplify.to_le_bytes());
+    out.push(if cfg.gradients { 1 } else { 0 });
 }
 
 fn read_settings(r: &mut Reader<'_>, version: u16) -> Result<(Config, u32, f64), String> {
@@ -314,6 +316,7 @@ fn read_settings(r: &mut Reader<'_>, version: u16) -> Result<(Config, u32, f64),
     } else {
         (0.0, 0.0)
     };
+    let gradients = if version >= 3 { r.u8()? != 0 } else { false };
 
     let mut cfg = Config::default();
     cfg.corner_deg = corner_deg;
@@ -324,6 +327,7 @@ fn read_settings(r: &mut Reader<'_>, version: u16) -> Result<(Config, u32, f64),
     cfg.tolerance = tolerance;
     cfg.seam_cover = seam_cover;
     cfg.simplify = simplify;
+    cfg.gradients = gradients;
     cfg.colors = colors.clamp(2, 254);
     cfg.smooth = smooth;
     cfg.despeckle = despeckle;
@@ -406,6 +410,7 @@ mod tests {
         cfg.corner_deg = 80.0;
         cfg.seam_cover = 0.4;
         cfg.simplify = 0.25;
+        cfg.gradients = true;
         cfg.fit = FitMode::Polygon;
         cfg.palette = vec![Rgba { r: 9, g: 8, b: 7, a: 255 }];
         cfg.preset = Some(PresetKind::Logo);
@@ -443,6 +448,7 @@ mod tests {
         assert!((back.denoise - 0.75).abs() < 1e-9);
         assert!((back.cfg.seam_cover - 0.4).abs() < 1e-9);
         assert!((back.cfg.simplify - 0.25).abs() < 1e-9);
+        assert!(back.cfg.gradients, "the gradient switch survives");
     }
 
     /// A file from the build before the seam cover existed must still open: it
@@ -450,14 +456,29 @@ mod tests {
     #[test]
     fn a_version_1_file_still_opens() {
         let bytes = sample().encode().unwrap();
-        let mut old = bytes[..bytes.len() - 16].to_vec();
+        // Version 1 knows neither the two numbers nor the switch: 16 + 1 bytes.
+        let mut old = bytes[..bytes.len() - 17].to_vec();
         old[4] = 1;
         old[5] = 0;
         let back = Project::decode(&old).expect("version 1 must load");
         assert_eq!(back.cfg.seam_cover, 0.0, "an old file has no seam cover");
         assert_eq!(back.cfg.simplify, 0.0, "and no simplify tolerance");
+        assert!(!back.cfg.gradients, "and no gradient switch");
         assert_eq!(back.labels.len(), 24);
         assert_eq!(back.cfg.corner_deg, 80.0, "the rest is intact");
+    }
+
+    /// A version 2 file has the numbers but not the switch.
+    #[test]
+    fn a_version_2_file_keeps_its_numbers() {
+        let bytes = sample().encode().unwrap();
+        let mut old = bytes[..bytes.len() - 1].to_vec();
+        old[4] = 2;
+        old[5] = 0;
+        let back = Project::decode(&old).expect("version 2 must load");
+        assert!((back.cfg.seam_cover - 0.4).abs() < 1e-9);
+        assert!((back.cfg.simplify - 0.25).abs() < 1e-9);
+        assert!(!back.cfg.gradients);
     }
 
     /// A version number from the future is refused with a sentence, not a

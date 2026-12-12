@@ -329,6 +329,7 @@ fn apply_key(
             }
             ov.simplify = Some(v);
         }
+        "gradients" => ov.gradients = Some(as_bool(value)?),
         "min-area" => {
             let v = as_f64(value)?;
             if v < 0.0 {
