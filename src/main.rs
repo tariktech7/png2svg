@@ -170,7 +170,12 @@ fn convert(input: &Path, cfg: &Config) -> Result<Report, String> {
         bw_adaptive_window: cfg.bw_adaptive_window,
         bw_adaptive_t: cfg.bw_adaptive_t,
     };
-    let q = quantize::quantize(&img, &qopts);
+    let mut q = quantize::quantize(&img, &qopts);
+    // "Remove the background" is a rule about the label map, not a colour: every
+    // area that reaches the edge goes, so the white inside a logo stays.
+    if cfg.remove_background {
+        quantize::clear_border_components(&mut q.labels, q.width, q.height);
+    }
 
     let title = format!("generated locally by png2svg {}", cli::VERSION);
     // The 3D target validates and orients the layers before writing (holes

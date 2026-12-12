@@ -731,6 +731,73 @@ fn despeckle_labels(labels: &mut [i32], w: usize, h: usize) {
     }
 }
 
+/// Make every area that reaches the image edge transparent, and return how many
+/// pixels changed.
+///
+/// This is the rule the editor's "Remove background" button uses: the field
+/// around a subject touches the edge, the subject itself does not. It works on
+/// the label map, so it keeps the white *inside* a logo (letters, inner frame)
+/// and only drops the white around it. A pixel that is already transparent is
+/// left alone, and so is any area that does not reach the edge.
+pub fn clear_border_components(labels: &mut [i32], w: usize, h: usize) -> usize {
+    if w == 0 || h == 0 || labels.len() < w * h {
+        return 0;
+    }
+    let mut seen = vec![false; w * h];
+    let mut stack: Vec<usize> = Vec::new();
+    for x in 0..w {
+        stack.push(x);
+        stack.push((h - 1) * w + x);
+    }
+    for y in 0..h {
+        stack.push(y * w);
+        stack.push(y * w + w - 1);
+    }
+    let mut changed = 0;
+    while let Some(start) = stack.pop() {
+        if seen[start] {
+            continue;
+        }
+        let label = labels[start];
+        if label < 0 {
+            seen[start] = true;
+            continue;
+        }
+        // Flood the whole area of this label that is connected to the edge.
+        let mut area: Vec<usize> = Vec::new();
+        let mut todo = vec![start];
+        seen[start] = true;
+        while let Some(i) = todo.pop() {
+            area.push(i);
+            let (x, y) = (i % w, i / w);
+            let push = |nx: usize, ny: usize, todo: &mut Vec<usize>, seen: &mut Vec<bool>| {
+                let n = ny * w + nx;
+                if !seen[n] && labels[n] == label {
+                    seen[n] = true;
+                    todo.push(n);
+                }
+            };
+            if x > 0 {
+                push(x - 1, y, &mut todo, &mut seen);
+            }
+            if x + 1 < w {
+                push(x + 1, y, &mut todo, &mut seen);
+            }
+            if y > 0 {
+                push(x, y - 1, &mut todo, &mut seen);
+            }
+            if y + 1 < h {
+                push(x, y + 1, &mut todo, &mut seen);
+            }
+        }
+        for i in area {
+            labels[i] = -1;
+            changed += 1;
+        }
+    }
+    changed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -754,6 +821,31 @@ mod tests {
             *p = c;
         }
         img
+    }
+
+    #[test]
+    fn the_border_area_goes_and_the_inside_stays() {
+        // 7x5: a white field (0) with a black frame (1) and a white hole (0)
+        // inside it. Only the field touches the edge.
+        let (w, h) = (7usize, 5usize);
+        let mut labels = vec![0i32; w * h];
+        for y in 1..4 {
+            for x in 1..6 {
+                labels[y * w + x] = 1;
+            }
+        }
+        for y in 2..3 {
+            for x in 2..5 {
+                labels[y * w + x] = 0;
+            }
+        }
+        let changed = clear_border_components(&mut labels, w, h);
+        assert_eq!(changed, 7 * 5 - 5 * 3, "the field is 35 - 15 pixels");
+        assert_eq!(labels[0], -1, "the corner is background");
+        assert_eq!(labels[2 * w + 3], 0, "the white inside the frame stays");
+        assert_eq!(labels[1 * w + 1], 1, "the frame stays");
+        // A second pass finds nothing left to remove.
+        assert_eq!(clear_border_components(&mut labels, w, h), 0);
     }
 
     #[test]

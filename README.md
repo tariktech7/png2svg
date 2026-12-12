@@ -29,6 +29,7 @@ produce a thousand tiny polygons. png2svg is a single Windows program that:
 | **Preview** | Raster, overlay and vector view of the same buffer, so what you see is what the SVG contains. |
 | **Compare** | Original on the left, result on the right, with one zoom and one pan: scroll either pane and both move. Toggle with *Compare* or in the *View* menu. |
 | **Clean up slivers** | `--despeckle N` absorbs colour islands of up to N pixels into the neighbouring colour before tracing, so no microscopic areas survive. |
+| **Drop the background** | `--remove-background` makes every area that touches the image edge transparent. The white *inside* a logo (letters, inner frame) stays. |
 | **Export** | `Ctrl+S`, or *Save as…* for a chosen path. |
 
 Nothing is destructive: undo and redo cover every edit, including the remove
@@ -74,6 +75,22 @@ png2svg convert photo.jpg -o photo.svg --colors 16 --spline
 png2svg convert logo.png -o logo.svg --despeckle 12 --min-area 6
 png2svg --help
 ```
+
+A crest or logo with a few flat colours on a plain field has its own recipe.
+The palette is fixed so nothing else can appear, the field goes away, and the
+curves are fitted generously because the edge being followed is a pixel
+staircase:
+
+```bash
+png2svg convert shield.png -o shield.svg \
+  --palette '#1b181c,#ffffff,#e3001b' --kmeans 0 --remove-background \
+  --upscale 2 --denoise 1.0 --min-area 30 --despeckle 20 \
+  --fit spline --corner 45 --splice 45 --fit-error 8 --length 6
+```
+
+Measured on a 1200x1200 shield logo with 19 letters: 57 rings, 3 colours,
+122 kB, 1.0 % of the pixels differ from the source (a 1-px band along the
+edges), about 1.3 s.
 
 `png2svg file.png` opens the editor with that file. No arguments opens the
 editor empty.

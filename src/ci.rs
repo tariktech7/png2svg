@@ -82,7 +82,10 @@ pub fn inspect(input: &Path, cfg: &Config) -> Result<Inspected, String> {
         bw_adaptive_window: cfg.bw_adaptive_window,
         bw_adaptive_t: cfg.bw_adaptive_t,
     };
-    let q = quantize::quantize(&img, &qopts);
+    let mut q = quantize::quantize(&img, &qopts);
+    if cfg.remove_background {
+        quantize::clear_border_components(&mut q.labels, q.width, q.height);
+    }
 
     let title = format!("generated locally by png2svg {}", crate::cli::VERSION);
     // Same routing as the converter: the 3D target validates and orients the

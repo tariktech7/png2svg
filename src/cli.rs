@@ -193,6 +193,10 @@ pub struct Config {
     /// `0` keeps the image untouched. This is what stops a smooth gradient
     /// from becoming a jagged band edge in the SVG.
     pub denoise: f64,
+    /// Make every area that reaches the image edge transparent before tracing.
+    /// A logo on a plain field loses the field and keeps the white inside it,
+    /// which is what "remove the background" means for a picture like that.
+    pub remove_background: bool,
     // ===== BEGIN 3D target block (owner: A6 svg3d-engineer) =====
     pub target: Target,
     /// Physical width in mm; the height follows the image aspect ratio.
@@ -278,6 +282,7 @@ impl Default for Config {
             scale: 1.0,
             upscale: 1,
             denoise: 0.0,
+            remove_background: false,
             // ===== BEGIN 3D target block (owner: A6 svg3d-engineer) =====
             target: Target::Screen,
             width_mm: None,
@@ -681,6 +686,10 @@ COMMON:
                              that form between two areas or along a curve
                              (default 2; 8..24 is what a clean, hand-made SVG
                              looks like; 0 keeps every island)
+        --remove-background  make every area that touches the image edge
+                             transparent. A logo on a plain field loses the
+                             field and keeps the white inside it, so the SVG
+                             sits on whatever it is placed on
 
 MISC:
         --report             print a geometry quality report (ring and curve
@@ -1093,6 +1102,7 @@ pub fn parse(args: Vec<String>) -> Result<Config, CliError> {
                 })?;
                 cfg.palette = parse_palette_list(&text)?;
             }
+            "--remove-background" | "--remove-bg" => cfg.remove_background = true,
             "--adaptive" => cfg.bw_adaptive = true,
             "--adaptive-window" => {
                 cfg.bw_adaptive_window = number!(u32);
