@@ -813,6 +813,9 @@ impl EditorApp {
     // ---------------------------------------------------------------- layout ----
 
     fn top_bar(&mut self, ctx: &egui::Context) {
+        // A narrow window drops the parts that have a menu entry or a key, so
+        // the two ends of the bar can never run into each other.
+        let compact = ctx.screen_rect().width() < 1180.0;
         egui::TopBottomPanel::top("top")
             .exact_height(52.0)
             .frame(egui::Frame::none().fill(PANEL))
@@ -849,12 +852,27 @@ impl EditorApp {
 
                     ui.separator();
 
-                    for mode in [ViewMode::Raster, ViewMode::Overlay, ViewMode::Vector] {
-                        if ui
-                            .selectable_label(self.view == mode, mode.label())
-                            .clicked()
-                        {
-                            self.view = mode;
+                    if compact {
+                        egui::ComboBox::from_id_source("view-mode")
+                            .selected_text(self.view.label())
+                            .width(96.0)
+                            .show_ui(ui, |ui| {
+                                for mode in [
+                                    ViewMode::Raster,
+                                    ViewMode::Overlay,
+                                    ViewMode::Vector,
+                                ] {
+                                    ui.selectable_value(&mut self.view, mode, mode.label());
+                                }
+                            });
+                    } else {
+                        for mode in [ViewMode::Raster, ViewMode::Overlay, ViewMode::Vector] {
+                            if ui
+                                .selectable_label(self.view == mode, mode.label())
+                                .clicked()
+                            {
+                                self.view = mode;
+                            }
                         }
                     }
 
@@ -862,13 +880,19 @@ impl EditorApp {
                     if ui.button("\u{2212}").on_hover_text("Zoom out").clicked() {
                         self.zoom = (self.zoom / 1.25).clamp(0.02, 32.0);
                     }
-                    ui.label(
-                        egui::RichText::new(format!("{:.0}%", self.zoom * 100.0)).color(DIM),
+                    // A fixed slot keeps the + and Fit buttons still while the
+                    // number grows from 100% to 1000%.
+                    ui.add_sized(
+                        [46.0, 20.0],
+                        egui::Label::new(
+                            egui::RichText::new(format!("{:.0}%", self.zoom * 100.0))
+                                .color(DIM),
+                        ),
                     );
                     if ui.button("+").on_hover_text("Zoom in").clicked() {
                         self.zoom = (self.zoom * 1.25).clamp(0.02, 32.0);
                     }
-                    if ui.button("Fit").on_hover_text("Fit to window (0)").clicked() {
+                    if !compact && ui.button("Fit").on_hover_text("Fit to window (0)").clicked() {
                         self.fit_pending = true;
                     }
 
@@ -877,7 +901,13 @@ impl EditorApp {
                         if ui
                             .add(
                                 egui::Button::new(
-                                    egui::RichText::new("Export SVG").strong().color(egui::Color32::WHITE),
+                                    egui::RichText::new(if compact {
+                                        "Export"
+                                    } else {
+                                        "Export SVG"
+                                    })
+                                    .strong()
+                                    .color(egui::Color32::WHITE),
                                 )
                                 .fill(ACCENT)
                                 .rounding(6.0),
@@ -887,10 +917,11 @@ impl EditorApp {
                         {
                             self.quick_export();
                         }
-                        if ui
-                            .add(egui::Button::new(egui::RichText::new("Save as\u{2026}")))
-                            .on_hover_text("Choose where the SVG goes")
-                            .clicked()
+                        if !compact
+                            && ui
+                                .add(egui::Button::new(egui::RichText::new("Save as\u{2026}")))
+                                .on_hover_text("Choose where the SVG goes")
+                                .clicked()
                         {
                             self.export();
                         }
@@ -1005,12 +1036,15 @@ impl EditorApp {
     }
 
     fn tool_rail(&mut self, ctx: &egui::Context) {
+        const WIDTH: f32 = 58.0;
+        const BUTTON: f32 = 38.0;
+        let side = ((WIDTH - BUTTON) / 2.0).max(0.0);
         egui::SidePanel::left("tools")
-            .exact_width(58.0)
+            .exact_width(WIDTH)
             .resizable(false)
             .frame(egui::Frame::none().fill(PANEL))
             .show(ctx, |ui| {
-                ui.add_space(10.0);
+                ui.add_space(12.0);
                 for (tool, key) in [
                     (Tool::Select, "V"),
                     (Tool::Circle, "B"),
@@ -1025,23 +1059,39 @@ impl EditorApp {
                             .color(if on { egui::Color32::WHITE } else { DIM }),
                     )
                     .fill(if on { ACCENT } else { CARD })
-                    .rounding(8.0)
-                    .min_size(egui::vec2(38.0, 38.0));
-                    if ui
-                        .add(button)
-                        .on_hover_text(format!("{} ({})", tool.label(), key))
-                        .clicked()
-                    {
+                    .rounding(8.0);
+                    // Fixed size, so every button is a square in the middle of
+                    // the rail instead of a box that shrinks with its glyph.
+                    let mut clicked = false;
+                    ui.horizontal(|ui| {
+                        ui.add_space(side);
+                        clicked = ui
+                            .add_sized([BUTTON, BUTTON], button)
+                            .on_hover_text(format!("{} ({})", tool.label(), key))
+                            .clicked();
+                    });
+                    if clicked {
                         self.tool = tool;
                     }
                     ui.add_space(6.0);
                 }
+                ui.add_space(4.0);
                 ui.separator();
-                if ui
-                    .add(egui::Button::new(egui::RichText::new("BG").size(12.0)))
-                    .on_hover_text("Remove every area that touches the image edge")
-                    .clicked()
-                {
+                ui.add_space(8.0);
+                let button = egui::Button::new(
+                    egui::RichText::new("BG").size(13.0).color(DIM),
+                )
+                .fill(CARD)
+                .rounding(8.0);
+                let mut clicked = false;
+                ui.horizontal(|ui| {
+                    ui.add_space(side);
+                    clicked = ui
+                        .add_sized([BUTTON, BUTTON], button)
+                        .on_hover_text("Remove every area that touches the image edge")
+                        .clicked();
+                });
+                if clicked {
                     self.remove_background();
                 }
             });
@@ -1049,13 +1099,27 @@ impl EditorApp {
 
     fn side_panel(&mut self, ctx: &egui::Context) {
         egui::SidePanel::right("props")
-            .exact_width(330.0)
+            .exact_width(352.0)
             .resizable(false)
-            .frame(egui::Frame::none().fill(PANEL))
+            .frame(
+                egui::Frame::none().fill(PANEL).inner_margin(egui::Margin {
+                    left: 16.0,
+                    right: 16.0,
+                    top: 14.0,
+                    bottom: 0.0,
+                }),
+            )
             .show(ctx, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.add_space(10.0);
-                    self.section_header(ui, "Selection");
+                // The panel is taller than the window, so it must scroll. The
+                // bar is always visible: a hidden one makes the sections below
+                // the fold look like they are missing.
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .scroll_bar_visibility(
+                        egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                    )
+                    .show(ui, |ui| {
+                        self.section_header(ui, "Selection");
                     ui.label(
                         egui::RichText::new(if self.selection.is_empty() {
                             "Nothing selected".to_string()
@@ -1118,15 +1182,14 @@ impl EditorApp {
                     });
                     ui.label(egui::RichText::new(self.tool.hint()).size(11.0).color(DIM));
 
-                    ui.add_space(10.0);
                     self.section_header(ui, "Palette");
                     let used = self.used_colours();
                     ui.label(egui::RichText::new(format!("{} colours", used)).color(DIM));
                     self.palette_grid(ui);
 
-                    ui.add_space(10.0);
                     self.section_header(ui, "Fold");
                     ui.horizontal(|ui| {
+                        ui.spacing_mut().slider_width = 150.0;
                         ui.add(
                             egui::Slider::new(&mut self.fold_n, 2..=16).text("keep"),
                         );
@@ -1142,7 +1205,6 @@ impl EditorApp {
                         .color(DIM),
                     );
 
-                    ui.add_space(10.0);
                     self.section_header(ui, "Vectorize");
                     let mut changed = false;
                     let mut fit = self.cfg.fit;
@@ -1176,7 +1238,6 @@ impl EditorApp {
                         self.render();
                     }
 
-                    ui.add_space(10.0);
                     self.section_header(ui, "Trace quality");
                     let mut up = self.upscale;
                     let mut dn = self.denoise;
@@ -1202,7 +1263,6 @@ impl EditorApp {
                         }
                     });
 
-                    ui.add_space(10.0);
                     self.section_header(ui, "Colours");
                     let mut colors = self.cfg.colors;
                     let response = ui.add(
@@ -1215,24 +1275,23 @@ impl EditorApp {
                         }
                     }
 
-                    ui.add_space(10.0);
                     self.section_header(ui, "Quality");
                     self.quality_rows(ui);
 
-                    ui.add_space(16.0);
+                    ui.add_space(20.0);
                 });
             });
     }
 
     fn section_header(&self, ui: &mut egui::Ui, text: &str) {
-        ui.add_space(6.0);
+        ui.add_space(14.0);
         ui.label(
             egui::RichText::new(text.to_uppercase())
                 .size(10.5)
                 .strong()
                 .color(DIM),
         );
-        ui.add_space(2.0);
+        ui.add_space(4.0);
     }
 
     fn used_colours(&self) -> usize {
@@ -1589,11 +1648,26 @@ impl EditorApp {
             .frame(egui::Frame::none().fill(PANEL))
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
-                    ui.add_space(10.0);
+                    ui.add_space(14.0);
                     let colour = if self.warn.is_some() { DANGER } else { DIM };
-                    ui.label(egui::RichText::new(&self.status).size(11.5).color(colour));
+                    // The hint on the right keeps its place, and a long status
+                    // line is cut with an ellipsis instead of running under it.
+                    let room = (ui.available_width() - 260.0).max(80.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(room, 18.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.set_min_width(room);
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&self.status).size(11.5).color(colour),
+                                )
+                                .truncate(true),
+                            );
+                        },
+                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.add_space(10.0);
+                        ui.add_space(14.0);
                         ui.label(
                             egui::RichText::new("Local \u{00b7} nothing leaves this machine")
                                 .size(11.0)
@@ -1608,37 +1682,78 @@ impl EditorApp {
         if !self.show_help {
             return;
         }
+        let screen = ctx.screen_rect();
         egui::Window::new("Keyboard & mouse")
             .open(&mut self.show_help)
             .collapsible(false)
             .resizable(false)
+            .default_width(430.0)
+            .min_width(430.0)
+            .default_pos(egui::pos2(
+                (screen.width() - 420.0) / 2.0,
+                (screen.height() - 520.0) / 2.0,
+            ))
             .show(ctx, |ui| {
-                let rows = [
-                    ("Select / Circle / Edge-Fix / Remove", "V / B / E / X"),
-                    ("Click", "select an area"),
-                    ("Shift + click", "add an area"),
-                    ("Alt + click", "remove an area"),
-                    ("Scroll", "zoom around the pointer"),
-                    ("Shift + scroll", "grow / shrink the selection"),
-                    ("Space + drag / middle drag", "pan"),
-                    ("+ / \u{2212} / 0", "zoom in / out / fit"),
-                    ("M", "merge the selection"),
-                    ("Delete", "remove the selected areas"),
-                    ("Shift + Delete", "remove the marked colour"),
-                    ("Ctrl + Z / Ctrl + Shift + Z", "undo / redo"),
-                    ("Ctrl + O / Ctrl + S", "open / export SVG"),
-                    ("Esc", "clear the selection"),
+                let groups: [(&str, &[(&str, &str)]); 3] = [
+                    (
+                        "Tools",
+                        &[
+                            ("V", "select an area"),
+                            ("B", "circle colour"),
+                            ("E", "edge fix"),
+                            ("X", "remove"),
+                        ],
+                    ),
+                    (
+                        "Mouse",
+                        &[
+                            ("click", "select an area"),
+                            ("shift + click", "add an area"),
+                            ("alt + click", "remove an area"),
+                            ("scroll", "zoom around the pointer"),
+                            ("shift + scroll", "grow / shrink the selection"),
+                            ("space + drag", "pan"),
+                            ("middle drag", "pan"),
+                        ],
+                    ),
+                    (
+                        "Keys",
+                        &[
+                            ("M", "merge the selection"),
+                            ("delete", "remove the selected areas"),
+                            ("shift + delete", "remove the marked colour"),
+                            ("ctrl + Z", "undo"),
+                            ("ctrl + shift + Z", "redo"),
+                            ("ctrl + O", "open an image"),
+                            ("ctrl + S", "export the SVG"),
+                            ("+ / \u{2212} / 0", "zoom in / out / fit"),
+                            ("esc", "clear the selection"),
+                        ],
+                    ),
                 ];
-                egui::Grid::new("shortcuts")
-                    .num_columns(2)
-                    .spacing([24.0, 6.0])
-                    .show(ui, |ui| {
-                        for (a, b) in rows {
-                            ui.label(egui::RichText::new(a).size(12.5).color(TEXT));
-                            ui.label(egui::RichText::new(b).size(12.5).color(DIM));
-                            ui.end_row();
-                        }
-                    });
+                for (i, (title, rows)) in groups.iter().enumerate() {
+                    if i > 0 {
+                        ui.add_space(14.0);
+                    }
+                    ui.label(
+                        egui::RichText::new(title.to_uppercase())
+                            .size(10.5)
+                            .strong()
+                            .color(DIM),
+                    );
+                    ui.add_space(4.0);
+                    egui::Grid::new(format!("shortcuts-{i}"))
+                        .num_columns(2)
+                        .min_col_width(160.0)
+                        .spacing([22.0, 5.0])
+                        .show(ui, |ui| {
+                            for (key, action) in rows.iter() {
+                                ui.label(egui::RichText::new(*key).size(12.5).color(TEXT));
+                                ui.label(egui::RichText::new(*action).size(12.5).color(DIM));
+                                ui.end_row();
+                            }
+                        });
+                }
             });
     }
 
@@ -1646,17 +1761,29 @@ impl EditorApp {
         if !self.show_about {
             return;
         }
+        let screen = ctx.screen_rect();
         egui::Window::new("About png2svg")
             .open(&mut self.show_about)
             .collapsible(false)
             .resizable(false)
+            .default_width(340.0)
+            .min_width(340.0)
+            .default_pos(egui::pos2(
+                (screen.width() - 340.0) / 2.0,
+                (screen.height() - 240.0) / 2.0,
+            ))
             .show(ctx, |ui| {
                 ui.label(egui::RichText::new("png2svg").size(20.0).strong());
-                ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
-                ui.add_space(8.0);
+                ui.add_space(2.0);
+                ui.label(
+                    egui::RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION")))
+                        .size(12.0)
+                        .color(DIM),
+                );
+                ui.add_space(12.0);
                 ui.label("PNG and JPEG to SVG, entirely on this machine.");
                 ui.label("No upload, no account, no telemetry.");
-                ui.add_space(8.0);
+                ui.add_space(12.0);
                 ui.label(
                     egui::RichText::new("MIT license \u{00b7} made with Rust")
                         .size(11.5)
