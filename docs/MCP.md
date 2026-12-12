@@ -1,0 +1,83 @@
+# MCP server — the AI interface
+
+`mcp/server.js` is a Model Context Protocol server over stdio. It turns "make me
+an SVG of this image" into one good result, so an assistant does not have to
+understand palettes, splines or staircase artefacts.
+
+Zero dependencies: plain Node, and it shells out to `png2svg.exe`.
+
+```
+node mcp/server.js
+```
+
+The binary is found via `PNG2SVG_BIN`, then `png2svg.exe` next to the server,
+then `target/release/png2svg.exe`, then `PATH`. Only PNG and JPEG come in —
+convert WebP or GIF first.
+
+## Client setup
+
+Any MCP client works. For Claude Desktop, `claude_desktop_config.json`:
+
+```json
+{
+  "mcpServers": {
+    "png2svg": {
+      "command": "node",
+      "args": ["C:/path/to/png2svg/mcp/server.js"]
+    }
+  }
+}
+```
+
+## The manual the agent gets
+
+On `initialize` the server sends `INSTRUCTIONS`. It is the short version of the
+rules below: start with `vectorize`; for a badge use `badge: true` plus the real
+palette; never return SVG text, return the path; check `crossings` and
+`meanKink` in the summary; two calls are enough for one picture.
+
+## Tools
+
+| Tool | What it does |
+|---|---|
+| `vectorize` | The default. Inspects the image, picks palette size, denoise and trace resolution, converts, measures the result, retries once if the geometry is defective. Returns a short summary and the output path. |
+| `inspect_image` | Reports size, format, colour count, style, transparency, saturation, edge density and suggested settings, without converting. |
+| `refine` | Converts again with a few fields changed and keeps the rest (e.g. `colours: 8` after the user says "fewer colours"). |
+
+Main arguments of `vectorize` and `refine`: `path`, `output`, `colours`,
+`denoise`, `upscale`, `minArea`, `despeckle`, `clean`, `preset`, `fit`,
+`detail`, `badge`, `palette`, `removeBackground`, `corner`, `splice`,
+`fitError`, `length`, `notes` (the user's own words; keywords are mapped to
+settings).
+
+## Recipe for a crest, badge or logo
+
+```
+vectorize { path, badge: true, palette: ["#1b181c", "#ffffff", "#e3001b"] }
+```
+
+That traces at 2x, absorbs islands up to 20 px, drops shapes under 30 px,
+removes every area that touches the image edge (the white inside the subject
+stays, and so does a frame or outline — it only surrounds the picture), and fits
+curves with corner 45 / splice 45 / fit error 8 / length 6. Read the palette off
+the picture; two to five entries is normal.
+
+Measured on the 1200x1200 SV VESTIA shield (three colours, 19 letters):
+3 colours, 57 paths, 125 KB, 1.2 s, `crossings` 0, `meanKink` 1°, and 1.44 % of
+the pixels differ from the source (a thin band along the edges only).
+
+## Reading the summary
+
+- `crossings` should be 0. If not, `refine` with a little more `denoise`.
+- `meanKink` under about 10° means smooth curves.
+- `paths` in the tens or low hundreds is normal. Thousands means the palette is
+  too big or the picture too detailed.
+- `denoise` above 4 softens corners. Do not go past it.
+- Do not set `minArea` or `despeckle` to 0 for a file you hand over.
+
+## Tests
+
+```
+node mcp/test.js            # 37 checks, spawns the real server
+node mcp/test.js image.png  # same, on your own picture
+```
