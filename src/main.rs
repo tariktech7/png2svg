@@ -10,6 +10,7 @@ mod ci;
 mod cli;
 mod config;
 mod curve;
+mod console;
 mod decode;
 mod dialog;
 mod editor;
@@ -235,22 +236,6 @@ fn convert(input: &Path, cfg: &Config) -> Result<Report, String> {
     })
 }
 
-fn launch_args_or_editor(args: Vec<String>) -> Vec<String> {
-    // A root-level Windows executable can be double-clicked like a desktop app:
-    // with no CLI arguments it asks for a picture and opens it, instead of
-    // printing usage and exiting. This is what makes the single portable exe
-    // usable on a machine where nothing was ever installed - no file
-    // association, no shortcut, just double-click.
-    //
-    // `--once` is implied: a double-clicked exe that kept serving after its
-    // window was closed would leave a process behind with no way to see it.
-    if args.is_empty() {
-        vec!["serve".to_string(), "--pick".to_string(), "--once".to_string()]
-    } else {
-        args
-    }
-}
-
 /// Resolve `serve --pick` into `serve <file>` before parsing.
 ///
 /// The dialog is a launch-time concern, not a server one: once a file is known
@@ -380,6 +365,9 @@ fn main() {
     // opens. `convert` and `serve` stay available for scripts and for older
     // integrations, so nothing that worked before is gone.
     if gui_mode(&raw) {
+        // A double-click must not leave a black console window next to the
+        // editor; a start from a terminal must not close that terminal.
+        console::detach_if_alone();
         let input = positional_input(&raw).map(PathBuf::from);
         if let Err(e) = gui::run(input) {
             eprintln!("error: {}", e);
@@ -387,6 +375,15 @@ fn main() {
         }
         return;
     }
+
+    // `convert` is the explicit batch verb: it only exists to tell the window
+    // apart from the pipeline (`gui_mode`), the parser itself takes the input
+    // files positionally. Drop the verb before parsing so `png2svg convert a.png
+    // -o a.svg` and `png2svg a.png -o a.svg` take the same path.
+    let raw = match raw.first().map(|s| s.as_str()) {
+        Some("convert") => raw.into_iter().skip(1).collect::<Vec<String>>(),
+        _ => raw,
+    };
 
     let args = resolve_pick(raw);
     let Some(args) = args else {
@@ -475,7 +472,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{launch_args_or_editor, resolve_pick};
+    use super::resolve_pick;
 
     #[test]
     fn a_bare_start_opens_the_window() {
@@ -546,26 +543,25 @@ mod tests {
 
     #[test]
     fn a_pick_is_resolved_into_a_plain_serve_command() {
-        let dir = std::env::temp_dir().join("png2svg-pick-resolve");
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("chosen.png");
-        std::fs::write(&file, b"x").unwrap();
-
-        // The dialog itself is not exercised here (it needs a desktop); this
-        // checks the shape the parser will see: `serve <file> <options>`.
+        // An explicit input keeps the dialog out of the test: it would block on
+        // a modal window that no headless CI run can dismiss. What is checked
+        // is the rewrite the parser sees - `--pick` consumed, file kept, the
+        // serve options untouched.
         let out = resolve_pick(vec![
             "serve".to_string(),
             "--pick".to_string(),
             "--port".to_string(),
             "9000".to_string(),
-        ]);
-        // Without a display the pick may fail; either branch must still yield a
-        // parseable `serve` command.
-        let out = out.unwrap();
+            "testdata/logo.png".to_string(),
+        ])
+        .unwrap();
         assert_eq!(out[0], "serve");
-        assert!(out.len() >= 2, "the resolved command is never empty");
-
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            !out.iter().any(|a| a == "--pick"),
+            "--pick is consumed before parsing"
+        );
+        assert_eq!(out.last().unwrap(), "testdata/logo.png");
+        assert!(out.iter().any(|a| a == "9000"), "serve options survive");
     }
 
     /// The CLI pipeline must handle JPEG as well as PNG. Nothing in `convert`

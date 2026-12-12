@@ -137,8 +137,6 @@ pub struct EditorApp {
     show_help: bool,
     show_about: bool,
     window_title: String,
-    show_preview: bool,
-    dark: bool,
     last_ms: u128,
 }
 
@@ -180,8 +178,6 @@ impl EditorApp {
             show_help: false,
             show_about: false,
             window_title: String::new(),
-            show_preview: true,
-            dark: true,
             last_ms: 0,
         };
         if let Some(path) = input {
@@ -929,25 +925,13 @@ impl EditorApp {
                         }
                     });
                     self.cfg.fit = fit;
-                    changed |= ui
-                        .add(egui::Slider::new(&mut self.cfg.corner_deg, 10.0..=120.0).text("corner"))
-                        .changed();
-                    changed |= ui
-                        .add(egui::Slider::new(&mut self.cfg.length_threshold, 1.0..=12.0).text("detail"))
-                        .changed();
-                    changed |= ui
-                        .add(egui::Slider::new(&mut self.cfg.splice_deg, 10.0..=90.0).text("splice"))
-                        .changed();
-                    changed |= ui
-                        .add(egui::Slider::new(&mut self.cfg.fit_error, 1.0..=20.0).text("fit error"))
-                        .changed();
-                    changed |= ui
-                        .add(egui::Slider::new(&mut self.cfg.min_area, 1.0..=200.0).text("drop areas"))
-                        .changed();
+                    changed |= f64_slider(ui, &mut self.cfg.corner_deg, 10.0, 120.0, "corner");
+                    changed |= f64_slider(ui, &mut self.cfg.length_threshold, 1.0, 12.0, "detail");
+                    changed |= f64_slider(ui, &mut self.cfg.splice_deg, 10.0, 90.0, "splice");
+                    changed |= f64_slider(ui, &mut self.cfg.fit_error, 1.0, 20.0, "fit error");
+                    changed |= f64_slider(ui, &mut self.cfg.min_area, 1.0, 200.0, "drop areas");
                     if matches!(self.cfg.fit, crate::cli::FitMode::Polygon) {
-                        changed |= ui
-                            .add(egui::Slider::new(&mut self.cfg.tolerance, 0.0..=6.0).text("tolerance"))
-                            .changed();
+                        changed |= f64_slider(ui, &mut self.cfg.tolerance, 0.0, 6.0, "tolerance");
                         changed |= ui
                             .add(
                                 egui::Slider::new(&mut self.cfg.smooth, 0..=5)
@@ -1038,16 +1022,16 @@ impl EditorApp {
                 let c = egui::Color32::from_rgba_unmultiplied(colour.r, colour.g, colour.b, colour.a);
                 let size = egui::vec2(26.0, 26.0);
                 let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
-                ui.painter().rect_filled(rect, 4.0, c);
+                ui.painter().rect_filled(rect, 4.0f32, c);
                 let stroke = if self.marked == Some(i as i32) {
-                    egui::Stroke::new(2.0, DANGER)
+                    egui::Stroke::new(2.0f32, DANGER)
                 } else if self.seed_label() == Some(i as i32) {
-                    egui::Stroke::new(2.0, ACCENT)
+                    egui::Stroke::new(2.0f32, ACCENT)
                 } else {
-                    egui::Stroke::new(1.0, LINE)
+                    egui::Stroke::new(1.0f32, LINE)
                 };
                 ui.painter()
-                    .rect_stroke(rect, 4.0, stroke);
+                    .rect_stroke(rect, 4.0f32, stroke);
                 if response.clicked() {
                     clicked = Some(i as i32);
                 }
@@ -1238,7 +1222,7 @@ impl EditorApp {
                     }
                 }
 
-                painter.rect_stroke(image_rect, 0.0, egui::Stroke::new(1.0, LINE));
+                painter.rect_stroke(image_rect, 0.0f32, egui::Stroke::new(1.0f32, LINE));
 
                 let pointer = response.hover_pos();
                 let ctrl = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
@@ -1622,6 +1606,22 @@ fn rasterize_layers(layers: &[Layer], w: usize, h: usize) -> Vec<u8> {
     buf
 }
 
+/// A slider over an `f64` field.
+///
+/// egui's `Slider` only speaks `f32`; without this it silently falls back to
+/// that conversion and says so on every single one. Converting here keeps the
+/// engine's own `f64` config values, which is where the precision belongs.
+fn f64_slider(ui: &mut egui::Ui, value: &mut f64, min: f64, max: f64, text: &str) -> bool {
+    let mut shown = *value as f32;
+    let response = ui.add(egui::Slider::new(&mut shown, min as f32..=max as f32).text(text));
+    if response.changed() {
+        *value = shown as f64;
+        true
+    } else {
+        false
+    }
+}
+
 fn flatten_ring(ring: &Ring) -> Vec<(f64, f64)> {
     match ring {
         Ring::Polygon(points) => points.iter().map(|p| (p.0, p.1)).collect(),
@@ -1641,8 +1641,10 @@ fn flatten_ring(ring: &Ring) -> Vec<(f64, f64)> {
 fn flatten_cubic(c: &Cubic) -> [(f64, f64); 8] {
     let [p0, p1, p2, p3] = *c;
     let mut out = [(0.0, 0.0); 8];
+    // Seven steps plus both ends: the last sample must land on the end point,
+    // otherwise every curve stops one step short at each join.
     for (i, slot) in out.iter_mut().enumerate() {
-        let t = i as f64 / 8.0;
+        let t = i as f64 / 7.0;
         let u = 1.0 - t;
         let x = u * u * u * p0.x + 3.0 * u * u * t * p1.x + 3.0 * u * t * t * p2.x + t * t * t * p3.x;
         let y = u * u * u * p0.y + 3.0 * u * u * t * p1.y + 3.0 * u * t * t * p2.y + t * t * t * p3.y;
@@ -1661,19 +1663,19 @@ fn apply_style(ctx: &egui::Context, dark: bool) {
         v.faint_bg_color = CARD;
         v.widgets.inactive.bg_fill = CARD;
         v.widgets.inactive.weak_bg_fill = CARD;
-        v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, LINE);
-        v.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, TEXT);
+        v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0f32, LINE);
+        v.widgets.inactive.fg_stroke = egui::Stroke::new(1.0f32, TEXT);
         v.widgets.hovered.bg_fill = egui::Color32::from_rgb(42, 48, 58);
         v.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(42, 48, 58);
-        v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, ACCENT);
+        v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0f32, ACCENT);
         v.widgets.active.bg_fill = ACCENT;
         v.selection.bg_fill = ACCENT.linear_multiply(0.45);
-        v.selection.stroke = egui::Stroke::new(1.0, TEXT);
-        v.window_stroke = egui::Stroke::new(1.0, LINE);
+        v.selection.stroke = egui::Stroke::new(1.0f32, TEXT);
+        v.window_stroke = egui::Stroke::new(1.0f32, LINE);
         v
     } else {
         let mut v = egui::Visuals::light();
-        v.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(30, 34, 40));
+        v.widgets.inactive.fg_stroke = egui::Stroke::new(1.0f32, egui::Color32::from_rgb(30, 34, 40));
         v
     };
     style.visuals = visuals;
@@ -1719,10 +1721,10 @@ mod tests {
     #[test]
     fn a_polygon_ring_is_rasterised_with_the_even_odd_rule() {
         let ring = Ring::Polygon(vec![
-            crate::trace::Point(1.0, 1.0),
-            crate::trace::Point(5.0, 1.0),
-            crate::trace::Point(5.0, 5.0),
-            crate::trace::Point(1.0, 5.0),
+            crate::trace::Point::from((1.0, 1.0)),
+            crate::trace::Point::from((5.0, 1.0)),
+            crate::trace::Point::from((5.0, 5.0)),
+            crate::trace::Point::from((1.0, 5.0)),
         ]);
         let layers = vec![Layer {
             color: Rgba::new(255, 0, 0, 255),
@@ -1746,5 +1748,6 @@ mod tests {
         assert_eq!(points.len(), 8);
         assert!((points[0].0).abs() < 1e-9);
         assert!((points[7].0 - 2.0).abs() < 1e-9);
+        assert!((points[7].1 - 2.0).abs() < 1e-9);
     }
 }

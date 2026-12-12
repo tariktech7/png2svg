@@ -19,6 +19,7 @@ path = "src/main.rs"
 eframe = { version = "0.27", default-features = false, features = ["glow", "default_fonts"] }
 windows-sys = { version = "0.52", features = [
     "Win32_Foundation",
+    "Win32_System_Console",
     "Win32_UI_Controls_Dialogs",
     "Win32_UI_WindowsAndMessaging",
 ] }
@@ -28,7 +29,3 @@ opt-level = 3
 lto = true
 codegen-units = 1
 strip = true
-
-# Tests link the GUI stack, which needs unwinding for the test harness.
-[profile.test]
-panic = "unwind"
