@@ -1553,7 +1553,12 @@ mod tests {
     }
 
     /// A unique temp file per call (tests run in parallel threads).
+    ///
+    /// Hundreds of these folders piled up in the temp directory because nothing
+    /// ever removed them, so each run sweeps the ones an hour or older first.
     fn toml_file(content: &str) -> PathBuf {
+        static SWEPT: std::sync::Once = std::sync::Once::new();
+        SWEPT.call_once(sweep_old_test_dirs);
         static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let dir = std::env::temp_dir().join(format!(
@@ -1565,6 +1570,42 @@ mod tests {
         let path = dir.join("png2svg.toml");
         fs::write(&path, content).unwrap();
         path
+    }
+
+    /// Remove the leftovers of earlier runs: our own folders in the temp
+    /// directory. A folder of this very process is never touched, and a folder
+    /// of another process only when it is minutes old, so a run that is still
+    /// going keeps its files.
+    fn sweep_old_test_dirs() {
+        let Ok(entries) = fs::read_dir(std::env::temp_dir()) else {
+            return;
+        };
+        let me = std::process::id();
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let Some(rest) = name.strip_prefix("png2svg-cli-test-") else {
+                continue;
+            };
+            let pid: u32 = rest
+                .split('-')
+                .next()
+                .and_then(|p| p.parse().ok())
+                .unwrap_or(me);
+            if pid == me {
+                continue;
+            }
+            let age = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            if age > 120 {
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        }
     }
 
     #[test]
