@@ -24,7 +24,7 @@ produce a thousand tiny polygons. png2svg is a single Windows program that:
 | **Open** | PNG and JPEG, any size. Drag a file onto the window or use `Ctrl+O`. |
 | **Reduce** | 2 to 254 colours, with a live palette. Fold small colours into their surroundings in one undoable step. |
 | **Trace** | Spline (default) or polygon, with corner threshold, detail, splice, fit error and drop-area controls. |
-| **Select** | Click an area to select it. Scroll to grow the selection. `Shift`+scroll takes small fragments only. |
+| **Select** | Click an area to select it. Scroll zooms around the pointer; `Shift`+scroll grows or shrinks the selection. |
 | **Clean** | Merge selection, remove an area, remove a colour, remove the background — each one really edits the pixels, not just the preview. |
 | **Preview** | Raster, overlay and vector view of the same buffer, so what you see is what the SVG contains. |
 | **Export** | `Ctrl+S`, or *Save as…* for a chosen path. |

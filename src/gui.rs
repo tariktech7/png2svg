@@ -62,9 +62,9 @@ impl Tool {
     }
     fn hint(self) -> &'static str {
         match self {
-            Tool::Select => "Click an area, scroll to grow it. Shift+scroll takes small fragments.",
+            Tool::Select => "Click an area. Shift+scroll grows it, plain scroll zooms.",
             Tool::Circle => "Pick a palette colour, then click to add matching areas in a circle.",
-            Tool::EdgeFix => "Scroll absorbs the smallest frontier colour first.",
+            Tool::EdgeFix => "Shift+scroll absorbs the smallest frontier colour first.",
             Tool::Remove => "Delete removes the selection, Shift+Delete the marked colour.",
         }
     }
@@ -393,27 +393,80 @@ impl EditorApp {
 
     // ---------------------------------------------------------------- edits ----
 
+    /// Which colour "Merge" should turn the selection into.
+    ///
+    /// The marked palette colour wins. When the selection already carries it,
+    /// merging would change nothing, so the colour the selection shares most
+    /// border with is used instead - that is what "merge this into its
+    /// surroundings" means to the person clicking the button.
+    fn merge_target(&self, selection: &[u32]) -> Option<i32> {
+        let explicit = self.marked.or_else(|| self.seed_label());
+        let ed = self.editor.as_ref()?;
+        let own: Vec<i32> = selection
+            .iter()
+            .filter_map(|&c| ed.component(c).map(|c| c.label))
+            .collect();
+        if let Some(target) = explicit {
+            if own.iter().any(|&label| label != target) {
+                return Some(target);
+            }
+        }
+        let mut border: std::collections::HashMap<i32, usize> = std::collections::HashMap::new();
+        for id in ed.grow(selection, 1, Expand::Touching, 0) {
+            if selection.contains(&id) {
+                continue;
+            }
+            if let Some(component) = ed.component(id) {
+                *border.entry(component.label).or_insert(0) += component.area;
+            }
+        }
+        let surrounding = border
+            .into_iter()
+            .max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0)))
+            .map(|(label, _)| label);
+        surrounding.or(explicit)
+    }
+
     fn merge_selection(&mut self) {
-        let target = self
-            .marked
-            .or_else(|| self.seed_label())
-            .unwrap_or(-1);
-        let Some(ed) = &mut self.editor else { return };
         if self.selection.is_empty() {
             self.fail("Nothing is selected.".to_string());
             return;
         }
-        if target < 0 {
-            self.fail("Click a palette colour to choose the merge target.".to_string());
+        let Some(target) = self.merge_target(&self.selection) else {
+            self.fail(
+                "Nothing to merge into: no other colour touches the selection. Use Remove area instead."
+                    .to_string(),
+            );
+            return;
+        };
+        let same_colour = self.selection.iter().all(|&id| {
+            self.editor
+                .as_ref()
+                .and_then(|e| e.component(id))
+                .map(|c| c.label)
+                == Some(target)
+        });
+        if same_colour {
+            self.fail(
+                "Nothing to merge into: no other colour touches the selection. Use Remove area instead."
+                    .to_string(),
+            );
             return;
         }
-        match ed.merge(&self.selection, target) {
+        let selection = self.selection.clone();
+        let Some(ed) = &mut self.editor else { return };
+        match ed.merge(&selection, target) {
             Ok(()) => {
+                let hex = ed
+                    .palette
+                    .get(target as usize)
+                    .map(|c| c.to_hex())
+                    .unwrap_or_default();
                 self.selection.clear();
                 self.seed = None;
                 self.growth.clear();
                 self.render();
-                self.note("Merged the selection.");
+                self.note(format!("Merged the selection into {}.", hex));
             }
             Err(e) => self.fail(e),
         }
@@ -515,6 +568,8 @@ impl EditorApp {
             self.growth.clear();
             self.render();
             self.note("Undone.");
+        } else {
+            self.note("Nothing to undo.");
         }
     }
 
@@ -526,6 +581,8 @@ impl EditorApp {
             self.growth.clear();
             self.render();
             self.note("Redone.");
+        } else {
+            self.note("Nothing to redo.");
         }
     }
 
@@ -881,14 +938,8 @@ impl EditorApp {
 
                     ui.add_space(10.0);
                     self.section_header(ui, "Palette");
-                    ui.horizontal(|ui| {
-                        let used = self.used_colours();
-                        ui.label(egui::RichText::new(format!("{} colours", used)).color(DIM));
-                        if ui
-                            .add_enabled(self.marked.is_some(), egui::Button::new("Merge into\u{2026}"))
-                            .clicked()
-                        {}
-                    });
+                    let used = self.used_colours();
+                    ui.label(egui::RichText::new(format!("{} colours", used)).color(DIM));
                     self.palette_grid(ui);
 
                     ui.add_space(10.0);
@@ -1048,13 +1099,10 @@ impl EditorApp {
                 self.note(format!("Circle colour set to {}", colours[label as usize].to_hex()));
             }
             self.marked = Some(label);
-            if let Some(ed) = &mut self.editor {
-                if let Some(seed) = self.seed {
-                    if ed.component(seed).map(|c| c.label) == Some(label) {
-                        // keep
-                    }
-                }
-            }
+            self.note(format!(
+                "Marked {} as the merge target.",
+                colours[label as usize].to_hex()
+            ));
         }
     }
 
@@ -1225,14 +1273,26 @@ impl EditorApp {
                 painter.rect_stroke(image_rect, 0.0f32, egui::Stroke::new(1.0f32, LINE));
 
                 let pointer = response.hover_pos();
-                let ctrl = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
                 let shift = ui.input(|i| i.modifiers.shift);
                 let alt = ui.input(|i| i.modifiers.alt);
 
-                // Zoom with Ctrl + wheel, grow otherwise.
-                let scroll = ui.input(|i| i.raw_scroll_delta.y);
+                // The wheel zooms around the pointer, the way every viewer and
+                // image editor does. Shift + wheel grows the selection instead
+                // (up for more areas, down for fewer). Windows turns
+                // Shift + wheel into horizontal scrolling on many machines, so
+                // both axes are read when Shift is held.
+                let (mut scroll, sideways) = ui.input(|i| (i.raw_scroll_delta.y, i.raw_scroll_delta.x));
+                if shift && scroll.abs() < 0.5 && sideways.abs() > 0.5 {
+                    scroll = sideways;
+                }
                 if response.hovered() && scroll.abs() > 0.5 {
-                    if ctrl {
+                    if shift {
+                        if scroll > 0.0 {
+                            self.grow(1, false);
+                        } else {
+                            self.grow(0, false);
+                        }
+                    } else {
                         let factor = if scroll > 0.0 { 1.15 } else { 1.0 / 1.15 };
                         let old = self.zoom;
                         self.zoom = (self.zoom * factor).clamp(0.02, 32.0);
@@ -1241,10 +1301,6 @@ impl EditorApp {
                             let k = self.zoom / old;
                             self.pan = (p - rect.min) - local * k;
                         }
-                    } else if scroll > 0.0 {
-                        self.grow(1, shift);
-                    } else {
-                        self.grow(0, shift);
                     }
                 }
 
@@ -1380,9 +1436,8 @@ impl EditorApp {
                     ("Click", "select an area"),
                     ("Shift + click", "add an area"),
                     ("Alt + click", "remove an area"),
-                    ("Scroll", "grow the selection"),
-                    ("Shift + scroll", "grow into small fragments"),
-                    ("Ctrl + scroll", "zoom"),
+                    ("Scroll", "zoom around the pointer"),
+                    ("Shift + scroll", "grow / shrink the selection"),
                     ("Space + drag / middle drag", "pan"),
                     ("+ / \u{2212} / 0", "zoom in / out / fit"),
                     ("M", "merge the selection"),
