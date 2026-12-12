@@ -19,6 +19,44 @@ pub fn open_image() -> Option<PathBuf> {
     )
 }
 
+/// Ask a yes/no question with the system box.
+///
+/// Used before an action that throws away the edit history, so the user has to
+/// say yes on purpose.
+pub fn confirm(title: &str, text: &str) -> bool {
+    ask(title, text)
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn ask(title: &str, text: &str) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        MessageBoxW, IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO,
+    };
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    let title_w = wide(title);
+    let text_w = wide(text);
+    let answer = unsafe {
+        MessageBoxW(
+            0,
+            text_w.as_ptr(),
+            title_w.as_ptr(),
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+        )
+    };
+    answer == IDYES as i32
+}
+
+#[cfg(not(windows))]
+fn ask(_title: &str, _text: &str) -> bool {
+    // Without a window to ask in, refuse: nothing is thrown away unseen.
+    false
+}
+
 /// Pick a palette file: one colour per line, or a comma-separated list.
 pub fn open_palette() -> Option<PathBuf> {
     dialog(

@@ -1017,7 +1017,7 @@ fn route(
         }
         ("POST", "/api/undo") => {
             let mut s = session.lock().unwrap();
-            if s.editor.undo() {
+            if s.editor.undo().is_some() {
                 s.clear_selection();
                 s.re_render_after_edit();
             }
@@ -1025,7 +1025,7 @@ fn route(
         }
         ("POST", "/api/redo") => {
             let mut s = session.lock().unwrap();
-            if s.editor.redo() {
+            if s.editor.redo().is_some() {
                 s.clear_selection();
                 s.re_render_after_edit();
             }

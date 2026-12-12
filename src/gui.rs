@@ -609,7 +609,7 @@ impl EditorApp {
             self.fail("No area touches the image edge.".to_string());
             return;
         }
-        match ed.remove_components(&targets) {
+        match ed.remove_components_named(&targets, "Remove background") {
             Ok(0) => self.fail("Nothing to remove.".to_string()),
             Ok(n) => {
                 self.selection.clear();
@@ -665,6 +665,7 @@ impl EditorApp {
             self.fail("Open an image first.".to_string());
             return;
         }
+        let saved = self.cfg.clone();
         let before = quantise_key(&self.cfg);
         self.cfg.apply_overlay(&kind.bundle(), Source::Preset);
         self.cfg.preset = Some(kind);
@@ -677,18 +678,15 @@ impl EditorApp {
             ));
             return;
         }
-        let had_edits = self.editor.as_ref().map(|e| e.can_undo()).unwrap_or(false);
+        if !self.confirm_rebuild(&format!("Preset {}", kind.name())) {
+            self.cfg = saved;
+            self.note("Nothing changed.");
+            return;
+        }
         if let Some(img) = self.original.clone() {
             self.rebuild_from(&img);
         }
-        if had_edits {
-            self.note(format!(
-                "Preset {} applied. It needs a new palette, so the merge history is gone.",
-                kind.name()
-            ));
-        } else {
-            self.note(format!("Preset {} applied.", kind.name()));
-        }
+        self.note(format!("Preset {} applied.", kind.name()));
     }
 
     /// Fix the palette to the colours in a file, so nothing else can appear.
@@ -698,6 +696,10 @@ impl EditorApp {
         };
         match crate::cli::read_palette_file(&path) {
             Ok(colours) => {
+                if !self.confirm_rebuild("A new palette") {
+                    self.note("Nothing changed.");
+                    return;
+                }
                 self.cfg.palette = colours;
                 self.palette_path = Some(path.clone());
                 let n = self.cfg.palette.len();
@@ -725,6 +727,10 @@ impl EditorApp {
         if self.cfg.palette.is_empty() {
             return;
         }
+        if !self.confirm_rebuild("Freeing the palette") {
+            self.note("Nothing changed.");
+            return;
+        }
         self.cfg.palette.clear();
         self.palette_path = None;
         if let Some(img) = self.original.clone() {
@@ -735,28 +741,55 @@ impl EditorApp {
 
     fn undo(&mut self) {
         let Some(ed) = &mut self.editor else { return };
-        if ed.undo() {
-            self.selection.clear();
-            self.seed = None;
-            self.growth.clear();
-            self.render();
-            self.note("Undone.");
-        } else {
-            self.note("Nothing to undo.");
+        match ed.undo() {
+            Some(name) => {
+                self.selection.clear();
+                self.seed = None;
+                self.growth.clear();
+                self.render();
+                self.note(format!("Undone: {}.", name));
+            }
+            None => self.note("Nothing to undo."),
         }
     }
 
     fn redo(&mut self) {
         let Some(ed) = &mut self.editor else { return };
-        if ed.redo() {
-            self.selection.clear();
-            self.seed = None;
-            self.growth.clear();
-            self.render();
-            self.note("Redone.");
-        } else {
-            self.note("Nothing to redo.");
+        match ed.redo() {
+            Some(name) => {
+                self.selection.clear();
+                self.seed = None;
+                self.growth.clear();
+                self.render();
+                self.note(format!("Redone: {}.", name));
+            }
+            None => self.note("Nothing to redo."),
         }
+    }
+
+    /// How many edits a rebuild would throw away.
+    fn edits_at_risk(&self) -> usize {
+        self.editor.as_ref().map(|e| e.steps()).unwrap_or(0)
+    }
+
+    /// Ask before an action that starts the label map over.
+    ///
+    /// Returns true when it may go ahead: there is nothing to lose, or the user
+    /// said yes. The question names the action, because "are you sure?" without
+    /// a subject is how people lose work.
+    fn confirm_rebuild(&mut self, action: &str) -> bool {
+        let steps = self.edits_at_risk();
+        if steps == 0 {
+            return true;
+        }
+        let text = format!(
+            "{} starts the label map over.\n\n{} edit{} would be lost, and Undo cannot bring {} back after this.\n\nGo on?",
+            action,
+            steps,
+            if steps == 1 { "" } else { "s" },
+            if steps == 1 { "it" } else { "them" }
+        );
+        crate::dialog::confirm("png2svg", &text)
     }
 
     fn export(&mut self) {
@@ -1015,10 +1048,11 @@ impl EditorApp {
         }
     }
 
-    fn undo_state(&self) -> (bool, bool) {
+    /// What Undo and Redo would do right now: the names of the steps.
+    fn undo_state(&self) -> (Option<&'static str>, Option<&'static str>) {
         match &self.editor {
-            Some(e) => (e.can_undo(), e.can_redo()),
-            None => (false, false),
+            Some(e) => (e.undo_name(), e.redo_name()),
+            None => (None, None),
         }
     }
 
@@ -1046,17 +1080,25 @@ impl EditorApp {
                         self.open_dialog();
                     }
 
-                    let (can_undo, can_redo) = self.undo_state();
+                    let (undo_name, redo_name) = self.undo_state();
+                    let undo_hint = match undo_name {
+                        Some(name) => format!("Undo: {} (Ctrl+Z)", name),
+                        None => "Undo (Ctrl+Z)".to_string(),
+                    };
                     if ui
-                        .add_enabled(can_undo, egui::Button::new("Undo"))
-                        .on_hover_text("Undo (Ctrl+Z)")
+                        .add_enabled(undo_name.is_some(), egui::Button::new("Undo"))
+                        .on_hover_text(undo_hint)
                         .clicked()
                     {
                         self.undo();
                     }
+                    let redo_hint = match redo_name {
+                        Some(name) => format!("Redo: {} (Ctrl+Shift+Z)", name),
+                        None => "Redo (Ctrl+Shift+Z)".to_string(),
+                    };
                     if ui
-                        .add_enabled(can_redo, egui::Button::new("Redo"))
-                        .on_hover_text("Redo (Ctrl+Shift+Z)")
+                        .add_enabled(redo_name.is_some(), egui::Button::new("Redo"))
+                        .on_hover_text(redo_hint)
                         .clicked()
                     {
                         self.redo();
@@ -1178,12 +1220,26 @@ impl EditorApp {
             }
         });
         ui.menu_button("Edit", |ui| {
-            let (can_undo, can_redo) = self.undo_state();
-            if ui.add_enabled(can_undo, egui::Button::new("Undo")).clicked() {
+            let (undo_name, redo_name) = self.undo_state();
+            let undo_label = match undo_name {
+                Some(name) => format!("Undo {name}"),
+                None => "Undo".to_string(),
+            };
+            if ui
+                .add_enabled(undo_name.is_some(), egui::Button::new(undo_label))
+                .clicked()
+            {
                 self.undo();
                 ui.close_menu();
             }
-            if ui.add_enabled(can_redo, egui::Button::new("Redo")).clicked() {
+            let redo_label = match redo_name {
+                Some(name) => format!("Redo {name}"),
+                None => "Redo".to_string(),
+            };
+            if ui
+                .add_enabled(redo_name.is_some(), egui::Button::new(redo_label))
+                .clicked()
+            {
                 self.redo();
                 ui.close_menu();
             }
@@ -1609,7 +1665,10 @@ impl EditorApp {
                             .as_ref()
                             .map(|i| i.width * i.height)
                             .unwrap_or(0);
-                        if pixels <= 1_600_000 {
+                        // Edits are never thrown away by a slider: with a
+                        // history in the stack the new setting waits for
+                        // Re-trace, which asks first.
+                        if pixels <= 1_600_000 && self.edits_at_risk() == 0 {
                             if let Some(img) = self.original.clone() {
                                 self.rebuild_from(&img);
                             }
@@ -1625,6 +1684,7 @@ impl EditorApp {
                             )
                             .on_hover_text("Start over from the original pixels; edits are discarded")
                             .clicked()
+                            && self.confirm_rebuild("Re-trace")
                         {
                             if let Some(img) = self.original.clone() {
                                 self.rebuild_from(&img);
@@ -1639,9 +1699,14 @@ impl EditorApp {
                         egui::Slider::new(&mut colors, 2..=64).text("palette"),
                     );
                     if response.drag_stopped() || response.lost_focus() {
-                        if colors != self.cfg.colors {
+                        if colors != self.cfg.colors
+                            && self.confirm_rebuild(&format!(
+                                "{} colours instead of {}",
+                                colors, self.cfg.colors
+                            ))
+                        {
                             self.requantize(colors);
-                            self.note(format!("Re-quantised to {} colours; merges were discarded.", colors));
+                            self.note(format!("Re-quantised to {} colours.", colors));
                         }
                     }
 

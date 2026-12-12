@@ -36,7 +36,10 @@ produce a thousand tiny polygons. png2svg is a single Windows program that:
 | **Export** | `Ctrl+S`, or *Save as…* for a chosen path. |
 
 Nothing is destructive: undo and redo cover every edit, including the remove
-tools.
+tools, and the menu names the step (*Undo Merge*, *Undo Remove background*).
+*Re-trace*, the colour slider, a preset and a new palette all start the label map
+over — when edits are on the stack they ask first, with the count of what would
+be lost.
 
 ## Install
 

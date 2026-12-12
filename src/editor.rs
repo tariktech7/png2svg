@@ -49,6 +49,18 @@ pub struct Component {
     pub bbox: Bbox,
 }
 
+/// One step of history: the label map as it was before an edit, plus the name
+/// of what the edit did.
+///
+/// The name is what turns Ctrl+Z from "something happened" into "Undo Merge:
+/// this is what comes back". It costs eight bytes per step and saves the user
+/// from guessing.
+#[derive(Clone)]
+pub struct Step {
+    pub name: &'static str,
+    pub labels: Vec<i32>,
+}
+
 /// How a wheel/click gesture should expand the selection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Expand {
@@ -71,8 +83,8 @@ pub struct Editor {
     /// Undirected component adjacency, deduplicated and ascending.
     adjacency: Vec<Vec<u32>>,
 
-    undo: Vec<Vec<i32>>,
-    redo: Vec<Vec<i32>>,
+    undo: Vec<Step>,
+    redo: Vec<Step>,
     /// Undo depth cap. Label maps are one byte-ish per pixel, so a deep stack
     /// on a large image adds up; 64 steps is far more than anyone reaches.
     undo_limit: usize,
@@ -469,7 +481,7 @@ impl Editor {
             return Ok(());
         }
 
-        self.push_undo();
+        self.push_undo("Merge");
         for (i, &ci) in self.comp_of.iter().enumerate() {
             if ci != NO_COMPONENT && in_sel[ci as usize] {
                 self.labels[i] = label;
@@ -540,7 +552,7 @@ impl Editor {
             return Ok(());
         }
 
-        self.push_undo();
+        self.push_undo("Merge colours");
         for l in self.labels.iter_mut() {
             if *l >= 0 && (*l as usize) < n {
                 let to = map[*l as usize];
@@ -569,7 +581,7 @@ impl Editor {
         if changed == 0 {
             return Ok(0);
         }
-        self.push_undo();
+        self.push_undo("Remove colour");
         for l in self.labels.iter_mut() {
             if *l == label {
                 *l = -1;
@@ -586,6 +598,16 @@ impl Editor {
     /// in the subject: a label-wide removal would punch holes into the part the
     /// user wants to keep.
     pub fn remove_components(&mut self, comps: &[u32]) -> Result<usize, String> {
+        self.remove_components_named(comps, "Remove area")
+    }
+
+    /// The same, with the name the history should show. "Remove background"
+    /// and "Remove area" are the same edit but not the same thing to undo.
+    pub fn remove_components_named(
+        &mut self,
+        comps: &[u32],
+        name: &'static str,
+    ) -> Result<usize, String> {
         if comps.is_empty() {
             return Err("nothing is selected".to_string());
         }
@@ -604,7 +626,7 @@ impl Editor {
         if changed == 0 {
             return Ok(0);
         }
-        self.push_undo();
+        self.push_undo(name);
         for (i, &ci) in self.comp_of.iter().enumerate() {
             if ci != NO_COMPONENT && erase[ci as usize] {
                 self.labels[i] = -1;
@@ -794,7 +816,7 @@ impl Editor {
             return Ok(());
         }
 
-        self.push_undo();
+        self.push_undo("Fold colours");
         for (i, &ci) in self.comp_of.iter().enumerate() {
             if ci != NO_COMPONENT {
                 let t = target[ci as usize];
@@ -872,27 +894,31 @@ impl Editor {
         areas
     }
 
-    /// Undo one merge. Returns false when there is nothing left to undo.
-    pub fn undo(&mut self) -> bool {
-        match self.undo.pop() {
-            None => false,
-            Some(snapshot) => {
-                self.redo.push(std::mem::replace(&mut self.labels, snapshot));
-                self.rebuild();
-                true
-            }
-        }
+    /// Take back the last edit. Returns its name, so the window can say what
+    /// came back instead of just "Undone".
+    pub fn undo(&mut self) -> Option<&'static str> {
+        let step = self.undo.pop()?;
+        let name = step.name;
+        let now = std::mem::replace(&mut self.labels, step.labels);
+        self.redo.push(Step {
+            name,
+            labels: now,
+        });
+        self.rebuild();
+        Some(name)
     }
 
-    pub fn redo(&mut self) -> bool {
-        match self.redo.pop() {
-            None => false,
-            Some(snapshot) => {
-                self.undo.push(std::mem::replace(&mut self.labels, snapshot));
-                self.rebuild();
-                true
-            }
-        }
+    /// Put the last undone edit back. Returns its name as well.
+    pub fn redo(&mut self) -> Option<&'static str> {
+        let step = self.redo.pop()?;
+        let name = step.name;
+        let now = std::mem::replace(&mut self.labels, step.labels);
+        self.undo.push(Step {
+            name,
+            labels: now,
+        });
+        self.rebuild();
+        Some(name)
     }
 
     pub fn can_undo(&self) -> bool {
@@ -903,8 +929,27 @@ impl Editor {
         !self.redo.is_empty()
     }
 
-    fn push_undo(&mut self) {
-        self.undo.push(self.labels.clone());
+    /// What Ctrl+Z would take back, without doing it.
+    pub fn undo_name(&self) -> Option<&'static str> {
+        self.undo.last().map(|s| s.name)
+    }
+
+    /// What Ctrl+Shift+Z would put back, without doing it.
+    pub fn redo_name(&self) -> Option<&'static str> {
+        self.redo.last().map(|s| s.name)
+    }
+
+    /// How many edits are on the undo stack. A rebuild throws away exactly
+    /// these, and the window asks before that happens.
+    pub fn steps(&self) -> usize {
+        self.undo.len()
+    }
+
+    fn push_undo(&mut self, name: &'static str) {
+        self.undo.push(Step {
+            name,
+            labels: self.labels.clone(),
+        });
         if self.undo.len() > self.undo_limit {
             self.undo.remove(0);
         }
@@ -1275,12 +1320,56 @@ mod tests {
         ed.merge(&[a, field], 1).unwrap();
         assert_ne!(ed.labels, before);
 
-        assert!(ed.undo());
+        assert!(ed.undo().is_some());
         assert_eq!(ed.labels, before);
         assert!(ed.can_redo());
-        assert!(ed.redo());
+        assert!(ed.redo().is_some());
         assert_ne!(ed.labels, before);
-        assert!(!ed.redo());
+        assert!(ed.redo().is_none());
+    }
+
+    /// Every step carries the name of the edit, so the window can say what
+    /// Ctrl+Z would take back before the user presses it.
+    #[test]
+    fn history_steps_carry_their_name() {
+        let (w, h) = (7usize, 3usize);
+        let mut labels = vec![2i32; w * h];
+        labels[1 * w + 1] = 1;
+        let mut ed = Editor::new(&quantized(labels, palette(), w, h));
+        let a = ed.component_at(1, 1).unwrap();
+        ed.merge(&[a], 2).unwrap();
+
+        assert_eq!(ed.undo_name(), Some("Merge"));
+        assert_eq!(ed.steps(), 1);
+        assert_eq!(ed.undo(), Some("Merge"));
+        assert_eq!(ed.steps(), 0);
+        assert_eq!(ed.undo_name(), None);
+        assert_eq!(ed.redo_name(), Some("Merge"));
+        assert_eq!(ed.redo(), Some("Merge"));
+        assert_eq!(ed.steps(), 1);
+    }
+
+    /// "Remove background" and "Remove area" are the same edit but not the
+    /// same thing to undo, so the name comes from the caller.
+    #[test]
+    fn a_named_removal_keeps_its_own_name() {
+        let (w, h) = (5usize, 5usize);
+        let mut labels = vec![0i32; w * h];
+        for y in 1..4 {
+            for x in 1..4 {
+                labels[y * w + x] = 1;
+            }
+        }
+        let mut ed = Editor::new(&quantized(labels, palette(), w, h));
+        let field = ed.component_at(0, 0).unwrap();
+        ed.remove_components_named(&[field], "Remove background")
+            .unwrap();
+        assert_eq!(ed.undo_name(), Some("Remove background"));
+
+        let inner = ed.component_at(2, 2).unwrap();
+        ed.remove_components(&[inner]).unwrap();
+        assert_eq!(ed.undo_name(), Some("Remove area"));
+        assert_eq!(ed.steps(), 2);
     }
 
     /// A merge that empties a palette entry must not leave a dangling
@@ -1516,7 +1605,7 @@ mod tests {
         );
 
         assert!(ed.can_undo());
-        assert!(ed.undo());
+        assert!(ed.undo().is_some());
         assert_eq!(ed.labels, before);
         assert!(
             !ed.can_undo(),
@@ -1534,7 +1623,7 @@ mod tests {
 
         // Nothing carries label 2 any more, so this batch changes no pixel.
         ed.merge_labels(&[(2, 1)]).unwrap();
-        assert!(ed.undo());
+        assert!(ed.undo().is_some());
         assert!(
             !ed.can_undo(),
             "an empty batch must not push an undo step"
@@ -1607,7 +1696,7 @@ mod tests {
 
         ed.fold_to(&[false, true, true]).unwrap();
         assert!(ed.can_undo(), "the fold has to be undoable");
-        assert!(ed.undo(), "undo must report that it changed something");
+        assert!(ed.undo().is_some(), "undo must report that it changed something");
         assert_eq!(ed.labels, before, "one undo must restore the whole fold");
         assert!(!ed.can_undo(), "and must not leave a second step behind");
     }
@@ -1644,7 +1733,7 @@ mod tests {
             "the removed block is gone; the transparent column is not an area"
         );
 
-        assert!(ed.undo(), "removal has to be undoable");
+        assert!(ed.undo().is_some(), "removal has to be undoable");
         assert_eq!(ed.labels, before);
         assert!(!ed.can_undo(), "one removal is one undo step");
     }
@@ -1658,7 +1747,7 @@ mod tests {
         assert_eq!(ed.remove_label(2).unwrap(), 1);
         assert_eq!(ed.remove_label(2).unwrap(), 0, "nothing left to remove");
 
-        assert!(ed.undo());
+        assert!(ed.undo().is_some());
         assert_eq!(
             ed.remove_label(9),
             Err("label 9 is not in the palette".to_string())
