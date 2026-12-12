@@ -731,6 +731,26 @@ fn despeckle_labels(labels: &mut [i32], w: usize, h: usize) {
     }
 }
 
+/// Is this edge area a frame around the picture rather than a background?
+///
+/// A black outline or a border frame reaches the image edge exactly like a
+/// background does, so the rule "everything at the edge goes" used to delete
+/// it. But a frame only covers a small part of its own bounding box - it
+/// surrounds the picture - while a background field fills its box. Both
+/// background rules use this test, so a frame survives them.
+///
+/// `bw` and `bh` are the size of the area's bounding box in pixels.
+pub fn frame_like(area: usize, bw: usize, bh: usize, w: usize, h: usize) -> bool {
+    let box_area = bw.saturating_mul(bh);
+    let image = w.saturating_mul(h);
+    if box_area == 0 || image == 0 {
+        return false;
+    }
+    // A frame spans a large part of the picture yet covers less than half of
+    // the box it spans.
+    box_area.saturating_mul(4) >= image && area.saturating_mul(2) < box_area
+}
+
 /// Make every area that reaches the image edge transparent, and return how many
 /// pixels changed.
 ///
@@ -790,6 +810,19 @@ pub fn clear_border_components(labels: &mut [i32], w: usize, h: usize) -> usize 
                 push(x, y + 1, &mut todo, &mut seen);
             }
         }
+        // A frame around the picture touches the edge too, but it is part of
+        // the drawing, not the background.
+        let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0usize, 0usize);
+        for &i in &area {
+            let (x, y) = (i % w, i / w);
+            x0 = x0.min(x);
+            y0 = y0.min(y);
+            x1 = x1.max(x);
+            y1 = y1.max(y);
+        }
+        if x0 != usize::MAX && frame_like(area.len(), x1 - x0 + 1, y1 - y0 + 1, w, h) {
+            continue;
+        }
         for i in area {
             labels[i] = -1;
             changed += 1;
@@ -821,6 +854,31 @@ mod tests {
             *p = c;
         }
         img
+    }
+
+    /// A black outline or a border frame touches the edge, but it is part of
+    /// the drawing. It has to survive, or the export loses its outline.
+    #[test]
+    fn a_frame_around_the_picture_stays() {
+        let (w, h) = (9usize, 7usize);
+        let mut labels = vec![0i32; w * h];
+        for x in 0..w {
+            labels[x] = 1;
+            labels[(h - 1) * w + x] = 1;
+        }
+        for y in 0..h {
+            labels[y * w] = 1;
+            labels[y * w + w - 1] = 1;
+        }
+        for y in 2..5 {
+            for x in 2..7 {
+                labels[y * w + x] = 2;
+            }
+        }
+        let changed = clear_border_components(&mut labels, w, h);
+        assert_eq!(changed, 0, "the frame is the only area at the edge");
+        assert_eq!(labels[0], 1, "the frame is still there");
+        assert_eq!(labels[3 * w + 4], 2, "the inside is untouched");
     }
 
     #[test]

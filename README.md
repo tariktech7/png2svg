@@ -29,7 +29,7 @@ produce a thousand tiny polygons. png2svg is a single Windows program that:
 | **Preview** | Raster, overlay and vector view of the same buffer, so what you see is what the SVG contains. |
 | **Compare** | Original on the left, result on the right, with one zoom and one pan: scroll either pane and both move. Toggle with *Compare* or in the *View* menu. |
 | **Clean up slivers** | `--despeckle N` absorbs colour islands of up to N pixels into the neighbouring colour before tracing, so no microscopic areas survive. |
-| **Drop the background** | `--remove-background` makes every area that touches the image edge transparent. The white *inside* a logo (letters, inner frame) stays. |
+| **Drop the background** | `--remove-background` makes every area that touches the image edge transparent. The white *inside* a logo (letters, inner frame) stays, and so does a frame or outline around the picture — it only *surrounds* the picture instead of filling it. |
 | **Export** | `Ctrl+S`, or *Save as…* for a chosen path. |
 
 Nothing is destructive: undo and redo cover every edit, including the remove

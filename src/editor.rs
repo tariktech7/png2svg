@@ -11,7 +11,7 @@
 //! disagree with what `png2svg` would write out.
 
 use crate::image::Rgba;
-use crate::quantize::Quantized;
+use crate::quantize::{frame_like, Quantized};
 
 /// No component: a transparent pixel, or a pixel no component claimed.
 pub const NO_COMPONENT: u32 = u32::MAX;
@@ -619,6 +619,9 @@ impl Editor {
     /// This is the deterministic stand-in for "the background": it reaches the
     /// edge of the picture, while the subject is enclosed by it. It is a rule,
     /// not a model, so the result is predictable and undoable.
+    ///
+    /// A frame or an outline around the picture touches the edge as well, but it
+    /// is part of the drawing, so it stays (see [`frame_like`]).
     pub fn border_components(&self) -> Vec<u32> {
         let (w, h) = (self.width, self.height);
         if w == 0 || h == 0 {
@@ -639,7 +642,17 @@ impl Editor {
             mark(w - 1, y);
         }
         (0..on_border.len() as u32)
-            .filter(|&i| on_border[i as usize])
+            .filter(|&i| {
+                let c = &self.components[i as usize];
+                on_border[i as usize]
+                    && !frame_like(
+                        c.area,
+                        c.bbox.x1 - c.bbox.x0 + 1,
+                        c.bbox.y1 - c.bbox.y0 + 1,
+                        w,
+                        h,
+                    )
+            })
             .collect()
     }
 
@@ -1326,6 +1339,30 @@ mod tests {
 
     /// A click selects the field, not the specks inside it. "Select holes"
     /// reaches those, and leaves anything that still touches the edge alone.
+    /// A frame around the picture is not the background, so it stays too.
+    #[test]
+    fn border_components_keeps_a_frame() {
+        let (w, h) = (9usize, 7usize);
+        let mut labels = vec![0i32; w * h];
+        for x in 0..w {
+            labels[x] = 1;
+            labels[(h - 1) * w + x] = 1;
+        }
+        for y in 0..h {
+            labels[y * w] = 1;
+            labels[y * w + w - 1] = 1;
+        }
+        for y in 2..5 {
+            for x in 2..7 {
+                labels[y * w + x] = 2;
+            }
+        }
+        let ed = Editor::new(&quantized(labels, palette(), w, h));
+        assert!(
+            ed.border_components().is_empty(),
+            "the frame is not the background"
+        );
+    }
     #[test]
     fn holes_inside_finds_the_islands_a_field_encloses() {
         let (w, h) = (9usize, 5usize);
@@ -1362,6 +1399,21 @@ mod tests {
         // A speck encloses nothing, and an empty selection asks for nothing.
         assert!(ed.holes_inside(&[ed.component_at(2, 2).unwrap()]).is_empty());
         assert!(ed.holes_inside(&[]).is_empty());
+    }
+
+    /// The same picture without a frame: the field is the background and goes.
+    #[test]
+    fn border_components_takes_a_plain_background() {
+        let (w, h) = (9usize, 7usize);
+        let mut labels = vec![0i32; w * h];
+        for y in 2..5 {
+            for x in 2..7 {
+                labels[y * w + x] = 1;
+            }
+        }
+        let ed = Editor::new(&quantized(labels, palette(), w, h));
+        assert_eq!(ed.border_components().len(), 1);
+        assert_eq!(ed.border_components()[0], ed.component_at(0, 0).unwrap());
     }
 
     /// End-to-end: quantise a real image, then edit it.
