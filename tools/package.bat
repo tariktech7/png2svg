@@ -37,7 +37,9 @@ popd
 copy /Y "installer\target\release\png2svg-setup.exe" "dist\png2svg-setup.exe" >nul || exit /b 1
 
 echo [4/4] zipping the portable build
-tar -a -c -f "dist\png2svg-portable.zip" -C "dist\portable" . || exit /b 1
+rem Use the Windows tar by full path: a GNU tar on PATH accepts -a but then
+rem writes a plain archive, which Explorer cannot open as a .zip.
+"%SystemRoot%\System32\tar.exe" -a -c -f "dist\png2svg-portable.zip" -C "dist\portable" . || exit /b 1
 
 echo.
 echo artifacts:

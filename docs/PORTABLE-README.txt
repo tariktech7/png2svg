@@ -6,7 +6,8 @@ Start: double-click png2svg.exe.
 There is no installation step, no account, no upload and no telemetry: the
 program contains its own PNG/JPEG decoder, the colour reduction, the contour
 tracer and the editor. The portable copy writes nothing outside the folder you
-export your SVGs to, apart from a small settings-free window layout in memory.
+export your SVGs to, apart from a small settings-free window layout in memory
+and the update download described below.
 
 What it does
 ------------
@@ -33,6 +34,16 @@ Command line (optional)
 -----------------------
   png2svg convert logo.png -o logo.svg --colors 8
   png2svg --help
+
+Updates
+-------
+At start the program reads the public release list of the project on GitHub.
+When a newer version exists, a box in the top-left corner of the window says so
+and offers "Install now" and "Later". "Install now" downloads the new
+png2svg.exe, closes the window, replaces the old file and opens the new version
+again with the same image. "Later" hides the box until the next start. Nothing
+else is downloaded, no settings are touched, and no account or token is used.
+The download goes to %TEMP% and is removed again when the program starts.
 
 Uninstall
 ---------
