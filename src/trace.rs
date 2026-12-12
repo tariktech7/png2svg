@@ -130,7 +130,7 @@ pub fn trace_rings(mask: &[bool], w: usize, h: usize, min_area: f64) -> Vec<Vec<
 /// `perimeter >= 6·√area`).  A 1-px speck fails this test (its perimeter is only
 /// a few times its tiny area) and is still dropped.  See
 /// docs/CONVERTER-ISSUES.md §3/§4.
-fn keep_ring(ring: &[Point], min_area: f64) -> bool {
+pub fn keep_ring(ring: &[Point], min_area: f64) -> bool {
     if ring.len() < 4 {
         return false;
     }
@@ -206,8 +206,16 @@ pub fn trace_mask(
     smooth: u32,
     min_area: f64,
 ) -> Vec<Vec<Point>> {
-    let rings = trace_rings(mask, w, h, min_area);
+    polygonize_rings(trace_rings(mask, w, h, min_area), tolerance, smooth)
+}
 
+/// Simplify already-traced staircase rings into polygons, with the same
+/// tolerance, smoothing and minimum length [`trace_mask`] uses.
+pub fn polygonize_rings(
+    rings: Vec<Vec<Point>>,
+    tolerance: f64,
+    smooth: u32,
+) -> Vec<Vec<Point>> {
     let mut polygons = Vec::new();
     for ring in rings {
         let simplified = simplify_closed(&ring, tolerance);
@@ -235,8 +243,18 @@ pub fn trace_mask_spline(
     params: &crate::curve::FitParams,
     min_area: f64,
 ) -> Vec<Vec<crate::curve::Cubic>> {
-    let rings = trace_rings(mask, w, h, min_area);
+    fit_rings_spline(trace_rings(mask, w, h, min_area), params)
+}
 
+/// Fit already-traced staircase rings to splines.
+///
+/// Split out of [`trace_mask_spline`] so a caller can keep the rings between
+/// renders: the rings do not depend on the curve settings, the fitting does,
+/// and dragging a slider then costs the outline length instead of the picture.
+pub fn fit_rings_spline(
+    rings: Vec<Vec<Point>>,
+    params: &crate::curve::FitParams,
+) -> Vec<Vec<crate::curve::Cubic>> {
     let mut chains = Vec::new();
     for ring in rings {
         // `clockwise` tells the staircase filter which side of the traversal

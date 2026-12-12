@@ -253,7 +253,13 @@ pub fn render_from(
     title: Option<&str>,
 ) -> (String, Vec<Layer>) {
     let layers = build_layers_from(labels, palette, w, h, cfg);
-    let opts = SvgOptions {
+    (svg::render(&layers, &svg_options(cfg, w, h), title), layers)
+}
+
+/// The SVG writer options for a configuration. One place, so the cached and the
+/// uncached path cannot drift apart.
+fn svg_options(cfg: &Config, w: usize, h: usize) -> SvgOptions {
+    SvgOptions {
         width: w,
         height: h,
         precision: cfg.precision,
@@ -261,8 +267,128 @@ pub fn render_from(
         scale: cfg.scale,
         background: cfg.background,
         optimize: cfg.optimize,
-    };
-    (svg::render(&layers, &opts, title), layers)
+    }
+}
+
+/// The staircase outlines of a label map, kept between renders.
+///
+/// `trace_rings` walks the whole image once per colour, and that is why a drag
+/// on a slider used to stutter: every frame paid colours × pixels again. The
+/// outlines do not depend on the curve settings at all, so they are cached, and
+/// a re-render only fits them again — a cost that follows the outline length,
+/// not the picture.
+#[derive(Default)]
+pub struct RingCache {
+    /// `(label-map version, palette length)`. The version comes from the
+    /// editor and moves whenever the label map is rebuilt.
+    key: Option<(u64, usize)>,
+    rings: Vec<(usize, Vec<Vec<crate::trace::Point>>)>,
+    scans: usize,
+}
+
+impl RingCache {
+    /// How many full mask scans this cache has paid for. A re-render that only
+    /// changes the curves must not add any; the tests read this.
+    #[allow(dead_code)]
+    pub fn scans(&self) -> usize {
+        self.scans
+    }
+
+    /// Forget the outlines, e.g. when the picture is replaced.
+    pub fn clear(&mut self) {
+        self.key = None;
+        self.rings.clear();
+    }
+}
+
+/// As [`build_layers_from`], but the outlines are kept in `cache`.
+///
+/// `version` identifies the label map: pass a value that changes whenever the
+/// labels change (the editor's `version`), and keep it the same while only the
+/// curve settings move.
+pub fn build_layers_cached(
+    labels: &[i32],
+    palette: &[Rgba],
+    w: usize,
+    h: usize,
+    cfg: &Config,
+    version: u64,
+    cache: &mut RingCache,
+) -> Vec<Layer> {
+    let key = (version, palette.len());
+    if cache.key != Some(key) {
+        cache.clear();
+        cache.scans = 0;
+        let mut buckets: Vec<Vec<u32>> = vec![Vec::new(); palette.len()];
+        for (i, &l) in labels.iter().enumerate() {
+            if l >= 0 && (l as usize) < buckets.len() {
+                buckets[l as usize].push(i as u32);
+            }
+        }
+        for (pi, pixels) in buckets.iter().enumerate() {
+            if pixels.is_empty() {
+                continue;
+            }
+            cache.scans += 1;
+            let mut mask = vec![false; w * h];
+            for &i in pixels {
+                mask[i as usize] = true;
+            }
+            // No `min_area` here: it is a slider, so the filter runs on every
+            // render - over the rings, not over the picture.
+            let rings = crate::trace::trace_rings(&mask, w, h, 0.0);
+            if !rings.is_empty() {
+                cache.rings.push((pi, rings));
+            }
+        }
+        cache.key = Some(key);
+    }
+
+    let fit = cfg.fit_params();
+    let mut layers = Vec::new();
+    for (pi, rings) in &cache.rings {
+        let kept: Vec<Vec<crate::trace::Point>> = rings
+            .iter()
+            .filter(|r| crate::trace::keep_ring(r, cfg.min_area))
+            .cloned()
+            .collect();
+        if kept.is_empty() {
+            continue;
+        }
+        let out: Vec<svg::Ring> = match cfg.fit {
+            FitMode::Spline => crate::trace::fit_rings_spline(kept, &fit)
+                .into_iter()
+                .map(svg::Ring::Cubic)
+                .collect(),
+            FitMode::Polygon => crate::trace::polygonize_rings(kept, cfg.tolerance, cfg.smooth)
+                .into_iter()
+                .map(svg::Ring::Polygon)
+                .collect(),
+        };
+        if out.is_empty() {
+            continue;
+        }
+        layers.push(Layer {
+            color: palette[*pi],
+            rings: out,
+        });
+    }
+    layers
+}
+
+/// As [`render_from`], with the outlines kept in `cache`.
+pub fn render_from_cached(
+    labels: &[i32],
+    palette: &[Rgba],
+    w: usize,
+    h: usize,
+    cfg: &Config,
+    title: Option<&str>,
+    version: u64,
+    cache: &mut RingCache,
+) -> (String, Vec<Layer>) {
+    let layers = build_layers_cached(labels, palette, w, h, cfg, version, cache);
+    (svg::render(&layers, &svg_options(cfg, w, h), title), layers)
 }
 
 #[cfg(test)]
@@ -271,6 +397,122 @@ mod tests {
     use crate::image::{Image, Rgba};
     use crate::quantize::{self, Mode, Options as QOptions};
     use crate::trace::Point;
+
+    /// Not a test: a measurement, so the speed claim can be checked.
+    ///
+    /// `cargo test --release -- --ignored drag_speed --nocapture`
+    #[test]
+    #[ignore]
+    fn drag_speed() {
+        let (w, h) = (900usize, 900usize);
+        let mut labels = vec![0i32; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                labels[y * w + x] = (((x / 30) * 7 + (y / 30) * 3) % 24) as i32;
+            }
+        }
+        let palette: Vec<Rgba> = (0..24)
+            .map(|i| Rgba {
+                r: (i * 10) as u8,
+                g: (255 - i * 9) as u8,
+                b: (i * 5) as u8,
+                a: 255,
+            })
+            .collect();
+        let cfg = Config::default();
+        let mut cache = RingCache::default();
+
+        let t = std::time::Instant::now();
+        let _ = render_from(&labels, &palette, w, h, &cfg, None);
+        let cold = t.elapsed();
+
+        let t = std::time::Instant::now();
+        let _ = render_from_cached(&labels, &palette, w, h, &cfg, None, 3, &mut cache);
+        let first = t.elapsed();
+
+        let mut cfg2 = cfg.clone();
+        cfg2.corner_deg = 75.0;
+        let t = std::time::Instant::now();
+        let _ = render_from_cached(&labels, &palette, w, h, &cfg2, None, 3, &mut cache);
+        let warm = t.elapsed();
+
+        eprintln!(
+            "900x900, 24 colours: cold {} ms, first cached render {} ms, slider drag {} ms",
+            cold.as_millis(),
+            first.as_millis(),
+            warm.as_millis()
+        );
+    }
+
+    /// A small picture with three flat areas, for the cache tests.
+    fn cached_fixture() -> (Vec<i32>, Vec<Rgba>, usize, usize) {
+        let (w, h) = (120usize, 120usize);
+        let mut labels = vec![0i32; w * h];
+        for y in 20..100 {
+            for x in 20..100 {
+                labels[y * w + x] = 1;
+            }
+        }
+        for y in 40..80 {
+            for x in 40..80 {
+                labels[y * w + x] = 2;
+            }
+        }
+        let palette = vec![
+            Rgba { r: 255, g: 255, b: 255, a: 255 },
+            Rgba { r: 0, g: 0, b: 0, a: 255 },
+            Rgba { r: 255, g: 0, b: 0, a: 255 },
+        ];
+        (labels, palette, w, h)
+    }
+
+    /// The cache must not change a byte of the output, and moving a curve
+    /// setting must not walk the picture again.
+    #[test]
+    fn the_ring_cache_matches_a_cold_render_and_skips_the_scan() {
+        let (labels, palette, w, h) = cached_fixture();
+        let mut cfg = Config::default();
+
+        let cold = render_from(&labels, &palette, w, h, &cfg, None);
+        let mut cache = RingCache::default();
+        let warm = render_from_cached(&labels, &palette, w, h, &cfg, None, 7, &mut cache);
+        assert_eq!(cold.0, warm.0, "the cache must not change the SVG");
+        assert_eq!(cache.scans(), 3, "one scan per colour");
+
+        cfg.corner_deg = 90.0;
+        cfg.fit_error = 5.0;
+        let again = render_from_cached(&labels, &palette, w, h, &cfg, None, 7, &mut cache);
+        assert_eq!(cache.scans(), 3, "a curve change must not rescan the picture");
+        let cold2 = render_from(&labels, &palette, w, h, &cfg, None);
+        assert_eq!(cold2.0, again.0, "and it must still equal a cold render");
+
+        // A new label map has to rescan; the counter starts over.
+        let replaced = render_from_cached(&labels, &palette, w, h, &cfg, None, 8, &mut cache);
+        assert_eq!(cache.scans(), 3);
+        assert_eq!(replaced.0, again.0);
+    }
+
+    /// Polygon mode and the minimum-area filter go through the same cache, and
+    /// must still produce exactly what a cold render produces.
+    #[test]
+    fn the_ring_cache_matches_a_cold_polygon_render() {
+        let (labels, palette, w, h) = cached_fixture();
+        let mut cfg = Config::default();
+        cfg.fit = FitMode::Polygon;
+        cfg.tolerance = 1.5;
+        cfg.smooth = 1;
+        cfg.min_area = 4.0;
+
+        let mut cache = RingCache::default();
+        let warm = render_from_cached(&labels, &palette, w, h, &cfg, None, 11, &mut cache);
+        assert_eq!(render_from(&labels, &palette, w, h, &cfg, None).0, warm.0);
+
+        // A bigger minimum area drops rings; that filter runs per render.
+        cfg.min_area = 40.0;
+        let filtered = render_from_cached(&labels, &palette, w, h, &cfg, None, 11, &mut cache);
+        assert_eq!(render_from(&labels, &palette, w, h, &cfg, None).0, filtered.0);
+        assert_eq!(cache.scans(), 3, "the filter is not a rescan");
+    }
 
     /// Colour reduction that keeps exact colours (small palettes, no k-means
     /// drift), so a synthetic image's regions survive conversion untouched.

@@ -10,8 +10,15 @@
 //! by the normal tracing pipeline after every edit, so the editor can never
 //! disagree with what `png2svg` would write out.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use crate::image::Rgba;
 use crate::quantize::{frame_like, Quantized};
+
+/// Hands out label-map versions. One counter for the process, so two editors —
+/// a new image, a second window — can never get the same number and fool a
+/// render cache into reusing outlines of a different picture.
+static LABEL_VERSION: AtomicU64 = AtomicU64::new(1);
 
 /// No component: a transparent pixel, or a pixel no component claimed.
 pub const NO_COMPONENT: u32 = u32::MAX;
@@ -88,6 +95,9 @@ pub struct Editor {
     /// Undo depth cap. Label maps are one byte-ish per pixel, so a deep stack
     /// on a large image adds up; 64 steps is far more than anyone reaches.
     undo_limit: usize,
+    /// Bumped every time the label map is rebuilt. The render cache keeps its
+    /// outlines by this number, so it knows when they are stale.
+    version: u64,
 }
 
 impl Editor {
@@ -103,9 +113,16 @@ impl Editor {
             undo: Vec::new(),
             redo: Vec::new(),
             undo_limit: 64,
+            version: 0,
         };
         ed.rebuild();
         ed
+    }
+
+    /// Moves with every rebuild of the label map, and stays put while only the
+    /// curve settings change. The render cache keys on it.
+    pub fn version(&self) -> u64 {
+        self.version
     }
 
     pub fn components(&self) -> &[Component] {
@@ -964,6 +981,7 @@ impl Editor {
     /// scratch keeps the code trivially correct and costs milliseconds at the
     /// sizes this tool handles.
     fn rebuild(&mut self) {
+        self.version = LABEL_VERSION.fetch_add(1, Ordering::Relaxed);
         let n = self.labels.len();
         self.comp_of = vec![NO_COMPONENT; n];
         self.components.clear();

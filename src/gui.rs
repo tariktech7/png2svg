@@ -125,6 +125,9 @@ pub struct EditorApp {
     /// The same settings scaled for a trace at `upscale`x. `render` uses this.
     trace_cfg: Config,
     editor: Option<Editor>,
+    /// Outline cache for the render path: dragging a curve slider only fits the
+    /// outlines again instead of walking the picture per colour.
+    ring_cache: crate::pipeline::RingCache,
     svg: String,
     geometry: Geometry,
 
@@ -184,6 +187,7 @@ impl EditorApp {
             cfg: tuned_cfg(),
             trace_cfg: Config::default(),
             editor: None,
+            ring_cache: crate::pipeline::RingCache::default(),
             svg: String::new(),
             geometry: Geometry::default(),
             view: ViewMode::Raster,
@@ -314,13 +318,15 @@ impl EditorApp {
             .as_ref()
             .and_then(|p| p.file_name())
             .map(|n| n.to_string_lossy().into_owned());
-        let (svg, layers) = crate::pipeline::render_from(
+        let (svg, layers) = crate::pipeline::render_from_cached(
             &ed.labels,
             &ed.palette,
             ed.width,
             ed.height,
             &self.trace_cfg,
             title.as_deref(),
+            ed.version(),
+            &mut self.ring_cache,
         );
         self.geometry = crate::pipeline::analyse(&layers, ed.width, ed.height);
         self.svg = svg;
