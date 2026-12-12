@@ -115,9 +115,11 @@ pub struct EditorApp {
     original: Option<Image>,
     /// Prepared pixels (upscale/denoise applied), what the label map came from.
     source: Option<Image>,
-    /// Trace settings as given on the command line, before prepare() edits them.
-    base_cfg: Config,
+    /// The user's settings, in pixels of the source image. This is what the
+    /// sliders show and what a re-trace starts from.
     cfg: Config,
+    /// The same settings scaled for a trace at `upscale`x. `render` uses this.
+    trace_cfg: Config,
     editor: Option<Editor>,
     svg: String,
     geometry: Geometry,
@@ -141,6 +143,8 @@ pub struct EditorApp {
 
     raster_buf: Vec<u8>,
     vector_buf: Vec<u8>,
+    /// Pixel size of `vector_buf`, which is finer than the label map.
+    vector_size: (usize, usize),
     overlay_buf: Vec<u8>,
 
     raster_tex: Option<egui::TextureHandle>,
@@ -168,8 +172,8 @@ impl EditorApp {
             input: None,
             original: None,
             source: None,
-            base_cfg: Config::default(),
-            cfg: Config::default(),
+            cfg: tuned_cfg(),
+            trace_cfg: Config::default(),
             editor: None,
             svg: String::new(),
             geometry: Geometry::default(),
@@ -187,6 +191,7 @@ impl EditorApp {
             fit_pending: true,
             raster_buf: Vec::new(),
             vector_buf: Vec::new(),
+            vector_size: (0, 0),
             overlay_buf: Vec::new(),
             raster_tex: None,
             vector_tex: None,
@@ -230,7 +235,6 @@ impl EditorApp {
         };
         self.original = Some(image.clone());
         self.input = Some(path.to_path_buf());
-        self.base_cfg = self.cfg.clone();
         self.rebuild_from(&image);
         self.fit_pending = true;
         self.status = format!(
@@ -242,17 +246,33 @@ impl EditorApp {
     }
 
     /// Full rebuild from source pixels: prepare -> quantise -> render.
+    ///
+    /// The settings come from `self.cfg`, which holds whatever the user has set
+    /// in the window, so a re-trace never falls back to the values the image
+    /// was opened with.
     fn rebuild_from(&mut self, image: &Image) {
         let started = std::time::Instant::now();
-        let mut cfg = self.base_cfg.clone();
+        let mut cfg = self.cfg.clone();
         cfg.upscale = self.upscale;
         cfg.denoise = self.denoise;
+        // A trace above 1:1 resamples the picture, and the interpolation invents
+        // ramp pixels along every edge. Without a blur first, those ramps become
+        // thin rings in their own colour: 94 paths on a four-shape logo at 2x,
+        // 5 paths with a blur of 0.8. So the blur floor follows the factor.
+        if cfg.upscale >= 2 {
+            let floor = 0.4 * cfg.upscale as f64;
+            if cfg.denoise < floor {
+                cfg.denoise = floor;
+                self.denoise = floor;
+            }
+        }
         let (source, prepared_cfg) = crate::pipeline::prepare(image, &cfg);
-        let colors = prepared_cfg.colors.clamp(2, 254);
+        let colors = self.cfg.colors.clamp(2, 254);
         let q = crate::quantize::quantize(&source, &prepared_cfg.qopts(colors));
         self.editor = Some(Editor::new(&q));
         self.source = Some(source);
-        self.cfg = prepared_cfg;
+        self.cfg = cfg;
+        self.trace_cfg = prepared_cfg;
         self.selection.clear();
         self.seed = None;
         self.growth.clear();
@@ -264,7 +284,7 @@ impl EditorApp {
     fn requantize(&mut self, colors: usize) {
         let Some(source) = self.source.clone() else { return };
         let started = std::time::Instant::now();
-        let q = crate::quantize::quantize(&source, &self.cfg.qopts(colors));
+        let q = crate::quantize::quantize(&source, &self.trace_cfg.qopts(colors));
         self.editor = Some(Editor::new(&q));
         self.cfg.colors = colors;
         self.selection.clear();
@@ -288,13 +308,15 @@ impl EditorApp {
             &ed.palette,
             ed.width,
             ed.height,
-            &self.cfg,
+            &self.trace_cfg,
             title.as_deref(),
         );
         self.geometry = crate::pipeline::analyse(&layers, ed.width, ed.height);
         self.svg = svg;
         self.raster_buf = raster_from(ed);
-        self.vector_buf = rasterize_layers(&layers, ed.width, ed.height);
+        let vs = vector_scale(ed.width, ed.height);
+        self.vector_buf = rasterize_layers(&layers, ed.width, ed.height, vs);
+        self.vector_size = (ed.width * vs, ed.height * vs);
         self.raster_tex = None;
         self.vector_tex = None;
         self.overlay_tex = None;
@@ -1257,17 +1279,38 @@ impl EditorApp {
                             .changed();
                     }
                     if changed {
+                        // The sliders hold source pixels; the trace runs on the
+                        // upscaled image, so the copy needs the same scaling
+                        // `prepare` would apply.
+                        self.trace_cfg = crate::pipeline::scale_cfg(&self.cfg, self.upscale);
                         self.render();
                     }
 
                     self.section_header(ui, "Trace quality");
                     let mut up = self.upscale;
                     let mut dn = self.denoise;
-                    ui.add(egui::Slider::new(&mut up, 1..=4).text("trace at").suffix("\u{00d7}"));
-                    ui.add(egui::Slider::new(&mut dn, 0.0..=4.0).text("blur").step_by(0.25));
-                    if up != self.upscale || dn != self.denoise {
+                    let up_resp =
+                        ui.add(egui::Slider::new(&mut up, 1..=4).text("trace at").suffix("\u{00d7}"));
+                    let dn_resp = ui
+                        .add(egui::Slider::new(&mut dn, 0.0..=4.0).text("blur").step_by(0.25));
+                    if up_resp.changed() || dn_resp.changed() {
                         self.upscale = up;
                         self.denoise = dn;
+                        // Resampling and quantising again is the expensive part,
+                        // so the preview waits for a pause on big pictures
+                        // instead of stuttering at every step of a drag.
+                        let pixels = self
+                            .original
+                            .as_ref()
+                            .map(|i| i.width * i.height)
+                            .unwrap_or(0);
+                        if pixels <= 1_600_000 {
+                            if let Some(img) = self.original.clone() {
+                                self.rebuild_from(&img);
+                            }
+                        } else {
+                            self.note("New quality setting. Press Re-trace to apply it.");
+                        }
                     }
                     ui.horizontal(|ui| {
                         if ui
@@ -1413,13 +1456,36 @@ impl EditorApp {
                 ui.painter().rect_filled(full, 0.0, BG);
 
                 let Some((iw, ih)) = self.editor.as_ref().map(|e| (e.width, e.height)) else {
+                    // The whole empty stage is the open button: clicking the
+                    // sentence in the middle must do the same as File > Open.
+                    let response = ui.interact(
+                        full,
+                        ui.id().with("stage-open"),
+                        egui::Sense::click(),
+                    );
+                    let hover = response.hovered();
+                    ui.ctx().set_cursor_icon(if hover {
+                        egui::CursorIcon::PointingHand
+                    } else {
+                        egui::CursorIcon::Default
+                    });
                     ui.painter().text(
-                        full.center(),
+                        full.center() - egui::vec2(0.0, 12.0),
                         egui::Align2::CENTER_CENTER,
                         "Open a PNG or JPEG to start",
                         egui::FontId::proportional(18.0),
+                        if hover { TEXT } else { DIM },
+                    );
+                    ui.painter().text(
+                        full.center() + egui::vec2(0.0, 16.0),
+                        egui::Align2::CENTER_CENTER,
+                        "Click here, or drag a file onto the window, or press Ctrl+O",
+                        egui::FontId::proportional(12.0),
                         DIM,
                     );
+                    if response.clicked() {
+                        self.open_dialog();
+                    }
                     return;
                 };
                 let (w, h) = (iw as f32, ih as f32);
@@ -1465,9 +1531,12 @@ impl EditorApp {
                         Some(ui.ctx().load_texture("raster", img, egui::TextureOptions::NEAREST));
                 }
                 if self.vector_tex.is_none() && !self.vector_buf.is_empty() {
-                    let img = egui::ColorImage::from_rgba_unmultiplied([iw, ih], &self.vector_buf);
+                    let (vw, vh) = self.vector_size;
+                    let img = egui::ColorImage::from_rgba_unmultiplied([vw, vh], &self.vector_buf);
+                    // Linear, not nearest: this is a picture of curves, and a
+                    // zoomed view must not show the raster grid.
                     self.vector_tex =
-                        Some(ui.ctx().load_texture("vector", img, egui::TextureOptions::NEAREST));
+                        Some(ui.ctx().load_texture("vector", img, egui::TextureOptions::LINEAR));
                 }
                 if self.overlay_tex.is_none() && !self.overlay_buf.is_empty() {
                     let img = egui::ColorImage::from_rgba_unmultiplied([iw, ih], &self.overlay_buf);
@@ -2001,6 +2070,24 @@ impl eframe::App for EditorApp {
 
 // ------------------------------------------------------------------ raster ----
 
+/// The settings the window opens with.
+///
+/// Tuned on the fixtures in `testdata`: tracing at 2x with a little blur turns
+/// the pixel staircase of a curve into a smooth edge, and a tight fit error
+/// keeps the curve on the shape instead of floating over it. A large `min_area`
+/// and `despeckle` drop the slivers a hand-made drawing would not have. Every
+/// value is still a slider, and the user's own values survive a re-trace.
+fn tuned_cfg() -> Config {
+    let mut cfg = Config::default();
+    cfg.fit_error = 3.0;
+    cfg.corner_deg = 55.0;
+    cfg.splice_deg = 35.0;
+    cfg.length_threshold = 2.5;
+    cfg.min_area = 6.0;
+    cfg.despeckle = 6;
+    cfg
+}
+
 fn raster_from(ed: &Editor) -> Vec<u8> {
     let mut buf = vec![0u8; ed.width * ed.height * 4];
     for (i, &l) in ed.labels.iter().enumerate() {
@@ -2018,9 +2105,29 @@ fn raster_from(ed: &Editor) -> Vec<u8> {
     buf
 }
 
-/// Rasterise the traced layers with the SVG's even-odd rule.
-fn rasterize_layers(layers: &[Layer], w: usize, h: usize) -> Vec<u8> {
-    let mut buf = vec![0u8; w * h * 4];
+/// How much finer than the label map the vector preview is rasterised.
+///
+/// The preview is a raster of the traced paths, so at 1:1 a zoomed view shows
+/// the grid of that raster and the curves look like stairs even when the SVG is
+/// smooth. Three times the pixels keep the preview honest up to about 300 %,
+/// and the cap stops a large picture from eating memory.
+fn vector_scale(w: usize, h: usize) -> usize {
+    let px = (w * h).max(1);
+    if px * 9 <= 9_000_000 {
+        3
+    } else if px * 4 <= 9_000_000 {
+        2
+    } else {
+        1
+    }
+}
+
+/// Rasterise the traced layers with the SVG's even-odd rule, `scale` times
+/// finer than the label map.
+fn rasterize_layers(layers: &[Layer], w: usize, h: usize, scale: usize) -> Vec<u8> {
+    let s = scale.max(1);
+    let (tw, th) = (w * s, h * s);
+    let mut buf = vec![0u8; tw * th * 4];
     for layer in layers {
         let mut edges: Vec<(f64, f64, f64, f64)> = Vec::new();
         for ring in &layer.rings {
@@ -2039,8 +2146,8 @@ fn rasterize_layers(layers: &[Layer], w: usize, h: usize) -> Vec<u8> {
         if edges.is_empty() {
             continue;
         }
-        for y in 0..h {
-            let sy = y as f64 + 0.5;
+        for y in 0..th {
+            let sy = (y as f64 + 0.5) / s as f64;
             let mut xs: Vec<f64> = Vec::new();
             for &(x0, y0, x1, y1) in &edges {
                 if (y0 <= sy && y1 > sy) || (y1 <= sy && y0 > sy) {
@@ -2056,13 +2163,13 @@ fn rasterize_layers(layers: &[Layer], w: usize, h: usize) -> Vec<u8> {
                 if pair.len() < 2 {
                     break;
                 }
-                let x_from = pair[0].ceil().max(0.0) as usize;
-                let x_to = (pair[1].floor() as isize).min(w as isize - 1);
+                let x_from = (pair[0] * s as f64).ceil().max(0.0) as usize;
+                let x_to = ((pair[1] * s as f64).floor() as isize).min(tw as isize - 1);
                 if x_to < 0 {
                     continue;
                 }
-                for x in x_from..=(x_to as usize).min(w - 1) {
-                    let o = (y * w + x) * 4;
+                for x in x_from..=(x_to as usize).min(tw - 1) {
+                    let o = (y * tw + x) * 4;
                     if layer.color.a >= 255 {
                         buf[o] = layer.color.r;
                         buf[o + 1] = layer.color.g;
@@ -2224,10 +2331,39 @@ mod tests {
             color: Rgba::new(255, 0, 0, 255),
             rings: vec![ring],
         }];
-        let buf = rasterize_layers(&layers, 8, 8);
+        let buf = rasterize_layers(&layers, 8, 8, 1);
         let at = |x: usize, y: usize| buf[(y * 8 + x) * 4 + 3];
         assert_eq!(at(0, 0), 0, "outside stays transparent");
         assert_eq!(at(3, 3), 255, "inside is filled");
+    }
+
+    #[test]
+    fn a_finer_raster_keeps_the_shape_and_the_edges_sharper() {
+        // A 45 degree edge: at 1:1 it is one stair per pixel, at 3:1 the same
+        // edge has three times as many, smaller stairs.
+        let ring = Ring::Polygon(vec![
+            crate::trace::Point::from((0.0, 0.0)),
+            crate::trace::Point::from((8.0, 8.0)),
+            crate::trace::Point::from((0.0, 8.0)),
+        ]);
+        let layers = vec![Layer {
+            color: Rgba::new(0, 0, 255, 255),
+            rings: vec![ring],
+        }];
+        let coarse = rasterize_layers(&layers, 8, 8, 1);
+        let fine = rasterize_layers(&layers, 8, 8, 3);
+        assert_eq!(coarse.len(), 8 * 8 * 4);
+        assert_eq!(fine.len(), 24 * 24 * 4, "the buffer grows with the scale");
+        let filled = |buf: &[u8], w: usize| {
+            (0..w * w).filter(|i| buf[i * 4 + 3] == 255).count()
+        };
+        let c = filled(&coarse, 8) as f64;
+        let f = filled(&fine, 24) as f64;
+        // Same triangle, nine times the pixels.
+        assert!(
+            (f / c - 9.0).abs() < 1.5,
+            "area should scale with the square: {c} -> {f}"
+        );
     }
 
     #[test]

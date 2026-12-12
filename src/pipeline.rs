@@ -22,7 +22,6 @@ use crate::svg::{self, Layer, Options as SvgOptions};
 /// Batch and editor both go through here, so they cannot drift apart.
 pub fn prepare(img: &crate::image::Image, cfg: &Config) -> (crate::image::Image, Config) {
     let mut out = img.clone();
-    let mut c = cfg.clone();
 
     // Denoise first: it works in source pixels, and doing it before the
     // resample means the blur radius does not depend on the upscale factor.
@@ -32,8 +31,23 @@ pub fn prepare(img: &crate::image::Image, cfg: &Config) -> (crate::image::Image,
 
     let f = cfg.upscale.max(1);
     if f > 1 {
-        let ff = f as f64;
         out = crate::resample::upscale(&out, f);
+    }
+    let c = scale_cfg(cfg, f);
+    (out, c)
+}
+
+/// The same scaling that `prepare` applies to the settings, on its own.
+///
+/// The editor keeps the user's values in source pixels and needs the scaled
+/// copy after every slider change, but it must not resample the image again for
+/// that. Splitting the two keeps the rule in one place, so `prepare` and the
+/// editor can never disagree about what `--upscale 2` means.
+pub fn scale_cfg(cfg: &Config, factor: u32) -> Config {
+    let mut c = cfg.clone();
+    let f = factor.max(1);
+    if f > 1 {
+        let ff = f as f64;
         // The viewBox grows by f; dividing the output scale keeps the physical
         // size (and the `width`/`height` attributes) exactly where they were.
         c.scale /= ff;
@@ -50,11 +64,10 @@ pub fn prepare(img: &crate::image::Image, cfg: &Config) -> (crate::image::Image,
         c.min_area *= ff * ff;
         c.despeckle = (c.despeckle as f64 * ff * ff).round() as usize;
     }
-    // Idempotent: preparing an already prepared pair must not resample or
-    // blur a second time.
+    // Idempotent: a scaled configuration must not scale a second time.
     c.upscale = 1;
     c.denoise = 0.0;
-    (out, c)
+    c
 }
 
 /// Geometry statistics for a rendered document. The editor shows these live so
@@ -282,6 +295,34 @@ mod tests {
             smooth: 0,
             ..Config::default()
         }
+    }
+
+    #[test]
+    fn scaling_the_settings_matches_what_prepare_does() {
+        let cfg = Config {
+            upscale: 2,
+            denoise: 0.5,
+            min_area: 4.0,
+            despeckle: 3,
+            fit_error: 2.0,
+            ..Config::default()
+        };
+        let scaled = scale_cfg(&cfg, 2);
+        assert_eq!(scaled.upscale, 1, "a scaled copy must not scale again");
+        assert_eq!(scaled.denoise, 0.0);
+        assert_eq!(scaled.min_area, 16.0, "an area grows with the square");
+        assert_eq!(scaled.despeckle, 12, "a pixel count grows with the square");
+        assert_eq!(scaled.fit_error, 4.0);
+        // The user's own settings stay untouched, so the next slider change
+        // starts from them and not from an already scaled copy.
+        assert_eq!(cfg.min_area, 4.0);
+        assert_eq!(cfg.upscale, 2);
+
+        let image = img(4, 4, |_, _| Rgba::new(0, 0, 0, 255));
+        let (_, from_prepare) = prepare(&image, &cfg);
+        assert_eq!(from_prepare.min_area, scaled.min_area);
+        assert_eq!(from_prepare.despeckle, scaled.despeckle);
+        assert_eq!(from_prepare.fit_error, scaled.fit_error);
     }
 
     fn img(w: usize, h: usize, paint: impl Fn(usize, usize) -> Rgba) -> Image {
