@@ -1695,12 +1695,27 @@ fn apply_style(ctx: &egui::Context, dark: bool) {
 
 // -------------------------------------------------------------------- run ----
 
+/// 64 x 64 RGBA pixels, generated from assets/icon.ico. The window passes it to
+/// the taskbar button; the same icon is compiled into the executable, so
+/// Explorer shows it as well.
+const ICON_RGBA: &[u8] = include_bytes!("../assets/icon-64.rgba");
+const ICON_SIDE: usize = 64;
+
+fn window_icon() -> egui::IconData {
+    egui::IconData {
+        rgba: ICON_RGBA.to_vec(),
+        width: ICON_SIDE as u32,
+        height: ICON_SIDE as u32,
+    }
+}
+
 pub fn run(input: Option<PathBuf>) -> Result<(), String> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_maximized(true)
             .with_min_inner_size([800.0, 560.0])
-            .with_title("png2svg"),
+            .with_title("png2svg")
+            .with_icon(std::sync::Arc::new(window_icon())),
         ..Default::default()
     };
 
