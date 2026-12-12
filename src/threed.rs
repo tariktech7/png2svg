@@ -883,6 +883,9 @@ pub fn prepare(
         // 3D output is consumed by slicers, not humans: absolute coordinates
         // keep the file diffable and avoid any doubt about pen state.
         optimize: 0,
+        // A slicer builds closed solids; a seam-covering stroke would widen the
+        // walls instead of hiding a gap.
+        stroke: 0.0,
     };
     // A 3D document without width/height has no physical size at all, which is
     // the very defect this mode exists to fix, so the size attributes stay.

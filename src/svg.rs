@@ -66,6 +66,11 @@ pub struct Options {
     /// Output compactness, 0..=2 (see [`Optimize`]). `0` is the historical
     /// byte-identical output.
     pub optimize: u8,
+    /// Width of a same-colour stroke along every path, in user units. `0` keeps
+    /// the historical output. Two neighbouring layers meet along a shared edge,
+    /// and an anti-aliased renderer leaves a light hairline in that seam; a
+    /// stroke of this colour, half the width on each side, closes it.
+    pub stroke: f64,
 }
 
 fn fmt_num(v: f64, precision: usize) -> String {
@@ -277,12 +282,26 @@ pub fn render_styled(
         if d.is_empty() {
             continue;
         }
-        out.push_str(&format!(
-            "  <path fill=\"{}\" fill-rule=\"{}\" d=\"{}\"/>\n",
-            layer.color.to_hex(),
-            fill_rule.as_str(),
-            d
-        ));
+        let hex = layer.color.to_hex();
+        if opts.stroke > 0.0 {
+            // The stroke is the fill colour, so it only covers the seam the
+            // renderer leaves between two neighbouring paths.
+            out.push_str(&format!(
+                "  <path fill=\"{}\" stroke=\"{}\" stroke-width=\"{}\" stroke-linejoin=\"round\" fill-rule=\"{}\" d=\"{}\"/>\n",
+                hex,
+                hex,
+                fmt_num(opts.stroke, opts.precision),
+                fill_rule.as_str(),
+                d
+            ));
+        } else {
+            out.push_str(&format!(
+                "  <path fill=\"{}\" fill-rule=\"{}\" d=\"{}\"/>\n",
+                hex,
+                fill_rule.as_str(),
+                d
+            ));
+        }
     }
 
     out.push_str("</svg>\n");
@@ -312,8 +331,24 @@ mod tests {
             scale: 1.0,
             background: None,
             optimize: 0,
+            stroke: 0.0,
         };
         (layers, opts)
+    }
+
+    #[test]
+    fn a_stroke_closes_the_seam_and_zero_keeps_the_old_output() {
+        let (layers, mut opts) = sample();
+        let plain = render(&layers, &opts, None);
+        assert!(!plain.contains("stroke"), "no stroke by default");
+
+        opts.stroke = 0.4;
+        let covered = render(&layers, &opts, None);
+        assert!(covered.contains("stroke=\"#ff0000\""), "{covered}");
+        assert!(covered.contains("stroke-width=\"0.4\""), "{covered}");
+        assert!(covered.contains("stroke-linejoin=\"round\""), "{covered}");
+        // The geometry is untouched: the same path data on both sides.
+        assert_eq!(d_of(&plain), d_of(&covered));
     }
 
     #[test]

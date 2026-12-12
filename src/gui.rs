@@ -2115,7 +2115,9 @@ impl EditorApp {
                     changed |= f64_slider(ui, &mut self.cfg.length_threshold, 1.0, 12.0, "detail");
                     changed |= f64_slider(ui, &mut self.cfg.splice_deg, 10.0, 90.0, "splice");
                     changed |= f64_slider(ui, &mut self.cfg.fit_error, 1.0, 20.0, "fit error");
+                    changed |= f64_slider(ui, &mut self.cfg.simplify, 0.0, 2.0, "simplify");
                     changed |= f64_slider(ui, &mut self.cfg.min_area, 1.0, 200.0, "drop areas");
+                    changed |= f64_slider(ui, &mut self.cfg.seam_cover, 0.0, 1.5, "seam cover");
                     if matches!(self.cfg.fit, crate::cli::FitMode::Polygon) {
                         changed |= f64_slider(ui, &mut self.cfg.tolerance, 0.0, 6.0, "tolerance");
                         changed |= ui
@@ -3214,6 +3216,12 @@ fn title_case(s: &str) -> String {
 fn tuned_cfg() -> Config {
     let mut cfg = Config::default();
     cfg.fit_error = 3.0;
+    // Two neighbouring layers meet along a shared edge, and the renderer leaves
+    // a light hairline there; a same-colour stroke of under a pixel closes it.
+    cfg.seam_cover = 0.4;
+    // A tight fit error cuts a smooth arc into short curves. This puts the ones
+    // back together that one curve can hold to within a fifth of a pixel.
+    cfg.simplify = 0.2;
     cfg.corner_deg = 55.0;
     cfg.splice_deg = 35.0;
     cfg.length_threshold = 2.5;

@@ -33,7 +33,9 @@ use crate::preset::PresetKind;
 use crate::quantize::Mode;
 
 const MAGIC: &[u8; 4] = b"PSPJ";
-const VERSION: u16 = 1;
+/// 2 added the seam cover and the simplify tolerance to the settings block.
+/// Version 1 still loads, with the two new values at their defaults.
+const VERSION: u16 = 2;
 
 /// One saved session.
 #[derive(Clone)]
@@ -138,7 +140,9 @@ impl Project {
             return Err("not a png2svg project file".to_string());
         }
         let version = r.u16()?;
-        if version != VERSION {
+        // A file from an older build still loads: the settings block only grew,
+        // and the values it did not have fall back to their defaults.
+        if !(1..=VERSION).contains(&version) {
             return Err(format!(
                 "this project was written by another version (file {}, this build {})",
                 version, VERSION
@@ -180,7 +184,7 @@ impl Project {
             return Err("a label points at a colour the palette does not have".to_string());
         }
 
-        let (mut cfg, upscale, denoise) = read_settings(&mut r)?;
+        let (mut cfg, upscale, denoise) = read_settings(&mut r, version)?;
         cfg.palette = fixed;
         Ok(Project {
             input,
@@ -261,9 +265,13 @@ fn write_settings(out: &mut Vec<u8>, cfg: &Config, upscale: u32, denoise: f64) {
         Some(PresetKind::Scan) => 4,
         Some(PresetKind::Lineart) => 5,
     });
+    // Version 2 ends the block with these two, so a version 1 file is just
+    // sixteen bytes shorter and loads unchanged.
+    out.extend_from_slice(&cfg.seam_cover.to_le_bytes());
+    out.extend_from_slice(&cfg.simplify.to_le_bytes());
 }
 
-fn read_settings(r: &mut Reader<'_>) -> Result<(Config, u32, f64), String> {
+fn read_settings(r: &mut Reader<'_>, version: u16) -> Result<(Config, u32, f64), String> {
     let corner_deg = r.f64()?;
     let length_threshold = r.f64()?;
     let splice_deg = r.f64()?;
@@ -300,6 +308,12 @@ fn read_settings(r: &mut Reader<'_>) -> Result<(Config, u32, f64), String> {
         5 => Some(PresetKind::Lineart),
         _ => None,
     };
+    // Version 1 ends here, so its files simply have no values for these two.
+    let (seam_cover, simplify) = if version >= 2 {
+        (r.f64()?, r.f64()?)
+    } else {
+        (0.0, 0.0)
+    };
 
     let mut cfg = Config::default();
     cfg.corner_deg = corner_deg;
@@ -308,6 +322,8 @@ fn read_settings(r: &mut Reader<'_>) -> Result<(Config, u32, f64), String> {
     cfg.fit_error = fit_error;
     cfg.min_area = min_area;
     cfg.tolerance = tolerance;
+    cfg.seam_cover = seam_cover;
+    cfg.simplify = simplify;
     cfg.colors = colors.clamp(2, 254);
     cfg.smooth = smooth;
     cfg.despeckle = despeckle;
@@ -388,6 +404,8 @@ mod tests {
         let mut cfg = Config::default();
         cfg.colors = 8;
         cfg.corner_deg = 80.0;
+        cfg.seam_cover = 0.4;
+        cfg.simplify = 0.25;
         cfg.fit = FitMode::Polygon;
         cfg.palette = vec![Rgba { r: 9, g: 8, b: 7, a: 255 }];
         cfg.preset = Some(PresetKind::Logo);
@@ -423,6 +441,35 @@ mod tests {
         assert_eq!(back.cfg.preset, Some(PresetKind::Logo));
         assert_eq!(back.upscale, 2);
         assert!((back.denoise - 0.75).abs() < 1e-9);
+        assert!((back.cfg.seam_cover - 0.4).abs() < 1e-9);
+        assert!((back.cfg.simplify - 0.25).abs() < 1e-9);
+    }
+
+    /// A file from the build before the seam cover existed must still open: it
+    /// is the same bytes, sixteen shorter, with an older version number.
+    #[test]
+    fn a_version_1_file_still_opens() {
+        let bytes = sample().encode().unwrap();
+        let mut old = bytes[..bytes.len() - 16].to_vec();
+        old[4] = 1;
+        old[5] = 0;
+        let back = Project::decode(&old).expect("version 1 must load");
+        assert_eq!(back.cfg.seam_cover, 0.0, "an old file has no seam cover");
+        assert_eq!(back.cfg.simplify, 0.0, "and no simplify tolerance");
+        assert_eq!(back.labels.len(), 24);
+        assert_eq!(back.cfg.corner_deg, 80.0, "the rest is intact");
+    }
+
+    /// A version number from the future is refused with a sentence, not a
+    /// panic or a half-loaded session.
+    #[test]
+    fn a_newer_file_is_refused() {
+        let mut bytes = sample().encode().unwrap();
+        bytes[4..6].copy_from_slice(&(VERSION + 1).to_le_bytes());
+        match Project::decode(&bytes) {
+            Ok(_) => panic!("a newer file must not load"),
+            Err(err) => assert!(err.contains("version"), "{err}"),
+        }
     }
 
     /// Runs of one value must not cost four bytes per pixel: this is what makes

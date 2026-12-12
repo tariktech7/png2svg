@@ -53,6 +53,10 @@ pub fn scale_cfg(cfg: &Config, factor: u32) -> Config {
         c.scale /= ff;
         c.length_threshold *= ff;
         c.fit_error *= ff;
+        // The merge test runs in trace pixels, like the fit itself.
+        c.simplify *= ff;
+        // `seam_cover` stays as it is: it is a width in the written document,
+        // which keeps the source size whatever the trace factor is.
         c.tolerance *= ff;
         // 0 means "keep the curves", so it must stay 0 rather than scale to 0.
         if c.flatness > 0.0 {
@@ -134,6 +138,7 @@ pub fn build_layers_from(
             rings,
         });
     }
+    simplify_layers(&mut layers, cfg.simplify);
     layers
 }
 
@@ -267,6 +272,26 @@ fn svg_options(cfg: &Config, w: usize, h: usize) -> SvgOptions {
         scale: cfg.scale,
         background: cfg.background,
         optimize: cfg.optimize,
+        stroke: cfg.seam_cover,
+    }
+}
+
+/// Drop curves a single one can replace, within `cfg.simplify`.
+///
+/// Both layer builders go through here, so the cached path and the plain one
+/// produce the same chain. Polygon rings are left alone: their simplification
+/// is `--tolerance`, and a Douglas-Peucker pass over a closed polygon is a
+/// different job.
+pub fn simplify_layers(layers: &mut [Layer], tolerance: f64) {
+    if tolerance <= 0.0 {
+        return;
+    }
+    for layer in layers.iter_mut() {
+        for ring in layer.rings.iter_mut() {
+            if let svg::Ring::Cubic(chain) = ring {
+                *chain = crate::curve::simplify_chain(chain, tolerance);
+            }
+        }
     }
 }
 
@@ -373,6 +398,7 @@ pub fn build_layers_cached(
             rings: out,
         });
     }
+    simplify_layers(&mut layers, cfg.simplify);
     layers
 }
 
@@ -512,6 +538,40 @@ mod tests {
         let filtered = render_from_cached(&labels, &palette, w, h, &cfg, None, 11, &mut cache);
         assert_eq!(render_from(&labels, &palette, w, h, &cfg, None).0, filtered.0);
         assert_eq!(cache.scans(), 3, "the filter is not a rescan");
+    }
+
+    /// `--simplify` must spend fewer curves on the same outline, and a value of
+    /// 0 must change nothing at all.
+    #[test]
+    fn simplify_needs_fewer_curves_for_the_same_blob() {
+        let (w, h) = (90usize, 90usize);
+        let mut labels = vec![-1i32; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let dx = x as f64 - 45.0;
+                let dy = y as f64 - 45.0;
+                if dx * dx + dy * dy <= 35.0 * 35.0 {
+                    labels[y * w + x] = 0;
+                }
+            }
+        }
+        let palette = vec![Rgba::new(10, 20, 30, 255)];
+        let mut cfg = Config::default();
+        cfg.fit_error = 0.6; // tight: a disc becomes many short curves
+        let plain = build_layers_from(&labels, &palette, w, h, &cfg);
+        let (_, before) = geometry_counts(&plain);
+        assert!(before > 4, "the fixture needs several curves: {before}");
+
+        cfg.simplify = 0.5;
+        let merged = build_layers_from(&labels, &palette, w, h, &cfg);
+        let (rings, after) = geometry_counts(&merged);
+        assert_eq!(rings, 1, "the disc is still one ring with no hole");
+        assert!(after < before, "{before} curves stayed {after}");
+
+        // A zero tolerance is the old behaviour, byte for byte.
+        cfg.simplify = 0.0;
+        let again = build_layers_from(&labels, &palette, w, h, &cfg);
+        assert_eq!(geometry_counts(&again), (1, before));
     }
 
     /// Colour reduction that keeps exact colours (small palettes, no k-means

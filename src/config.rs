@@ -315,6 +315,20 @@ fn apply_key(
             }
             ov.smooth = Some(v as u32);
         }
+        "seam-cover" | "seam" => {
+            let v = as_f64(value)?;
+            if !(0.0..=2.0).contains(&v) {
+                return Err("seam-cover must be 0..2 px".into());
+            }
+            ov.seam_cover = Some(v);
+        }
+        "simplify" => {
+            let v = as_f64(value)?;
+            if !(0.0..=4.0).contains(&v) {
+                return Err("simplify must be 0..4 px".into());
+            }
+            ov.simplify = Some(v);
+        }
         "min-area" => {
             let v = as_f64(value)?;
             if v < 0.0 {

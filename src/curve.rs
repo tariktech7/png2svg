@@ -1380,3 +1380,162 @@ mod tests {
         }
     }
 }
+
+// ------------------------------------------------- stage 8: simplification ----
+
+/// Replace two neighbouring cubics by one, if one is enough.
+///
+/// A tight splice threshold cuts a smooth arc into many short curves; the SVG
+/// then carries a segment per small step. This samples both curves, fits a
+/// single cubic to the samples with the outer tangents fixed, and returns it
+/// only when it stays within `tolerance` of every sample. `None` means the pair
+/// really needs two curves.
+pub fn merge_cubics(a: &Cubic, b: &Cubic, tolerance: f64) -> Option<Cubic> {
+    // The chain is continuous by construction; a gap means the two are not
+    // neighbours, so merging them would move the outline.
+    if dist(a[3], b[0]) > 1e-6 {
+        return None;
+    }
+
+    const SAMPLES: usize = 8;
+    let mut points: Vec<Pt> = Vec::with_capacity(SAMPLES * 2 + 1);
+    for i in 0..SAMPLES {
+        points.push(cubic_at(a, i as f64 / SAMPLES as f64));
+    }
+    for i in 1..=SAMPLES {
+        points.push(cubic_at(b, i as f64 / SAMPLES as f64));
+    }
+
+    let left = direction(a[1].sub(a[0])).unwrap_or_else(|| direction(a[3].sub(a[0])).unwrap_or(Pt::new(1.0, 0.0)));
+    // The right tangent points *back* out of the end, the way
+    // `fit_cubic_rec` hands it over: the handle is `last + right * alpha`.
+    let right = direction(b[2].sub(b[3]))
+        .or_else(|| direction(b[0].sub(b[3])))
+        .unwrap_or(Pt::new(-1.0, 0.0));
+    let u = chord_length_parameterize(&points);
+    let candidate = generate_bezier(&points, &u, left, right);
+    let candidate = retract_handles(candidate[0], candidate[1], candidate[2], candidate[3]);
+
+    if find_max_error(&candidate, &points, &u).error <= tolerance {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+/// A normalised copy of `v`, or `None` when it has no usable length.
+fn direction(v: Pt) -> Option<Pt> {
+    if v.norm() > 1e-9 {
+        Some(v.normalized())
+    } else {
+        None
+    }
+}
+
+/// Fewer cubics for the same outline.
+///
+/// Each curve tries to absorb the ones after it for as long as one curve can
+/// hold them within `tolerance`. `tolerance <= 0` keeps the chain as it is, so
+/// the default output never changes.
+pub fn simplify_chain(chain: &[Cubic], tolerance: f64) -> Vec<Cubic> {
+    if tolerance <= 0.0 || chain.len() < 2 {
+        return chain.to_vec();
+    }
+    let mut out: Vec<Cubic> = Vec::with_capacity(chain.len());
+    let mut i = 0usize;
+    while i < chain.len() {
+        let mut current = chain[i];
+        while i + 1 < chain.len() {
+            match merge_cubics(&current, &chain[i + 1], tolerance) {
+                Some(merged) => {
+                    current = merged;
+                    i += 1;
+                }
+                None => break,
+            }
+        }
+        out.push(current);
+        i += 1;
+    }
+    out
+}
+
+#[cfg(test)]
+mod simplify_tests {
+    use super::*;
+
+    /// Three cubics that together are one smooth arc.
+    fn arc() -> Vec<Cubic> {
+        let mut chain = Vec::new();
+        let steps = 3;
+        for k in 0..steps {
+            let a = k as f64 / steps as f64 * std::f64::consts::FRAC_PI_2;
+            let b = (k + 1) as f64 / steps as f64 * std::f64::consts::FRAC_PI_2;
+            let p = |t: f64| Pt::new(50.0 * t.cos(), 50.0 * t.sin());
+            let d = |t: f64| Pt::new(-50.0 * t.sin(), 50.0 * t.cos());
+            let h = (b - a) / 3.0;
+            chain.push([p(a), p(a).add(d(a).scale(h)), p(b).add(d(b).scale(-h)), p(b)]);
+        }
+        chain
+    }
+
+    #[test]
+    fn a_smooth_arc_collapses_to_fewer_curves() {
+        let chain = arc();
+        let simplified = simplify_chain(&chain, 0.5);
+        assert!(!simplified.is_empty());
+        assert!(
+            simplified.len() < chain.len(),
+            "{} curves became {} - nothing was saved",
+            chain.len(),
+            simplified.len()
+        );
+        // The ends stay where they were: the ring must not move.
+        assert!(dist(simplified[0][0], chain[0][0]) < 1e-9);
+        assert!(dist(simplified.last().unwrap()[3], chain.last().unwrap()[3]) < 1e-9);
+    }
+
+    #[test]
+    fn the_simplified_curve_stays_on_the_original_one() {
+        let chain = arc();
+        let simplified = simplify_chain(&chain, 0.5);
+        // Every sample of the old chain must be within the tolerance of the new
+        // one.
+        for c in &chain {
+            for s in 0..=16 {
+                let p = cubic_at(c, s as f64 / 16.0);
+                let mut best = f64::MAX;
+                for m in &simplified {
+                    // Dense samples: the distance to the nearest sample is the
+                    // distance to the curve plus at most half the step.
+                    for t in 0..=200 {
+                        best = best.min(dist(p, cubic_at(m, t as f64 / 200.0)));
+                    }
+                }
+                assert!(best < 0.75, "a point moved {best:.3} px, tolerance 0.5");
+            }
+        }
+    }
+
+    #[test]
+    fn a_disjoint_pair_is_never_merged() {
+        let one = [Pt::new(0.0, 0.0), Pt::new(1.0, 0.0), Pt::new(2.0, 1.0), Pt::new(3.0, 1.0)];
+        let far = [Pt::new(9.0, 9.0), Pt::new(10.0, 9.0), Pt::new(11.0, 10.0), Pt::new(12.0, 10.0)];
+        assert!(merge_cubics(&one, &far, 10.0).is_none());
+    }
+
+    #[test]
+    fn zero_tolerance_changes_nothing() {
+        let chain = arc();
+        assert_eq!(simplify_chain(&chain, 0.0), chain);
+    }
+
+    #[test]
+    fn a_sharp_corner_survives_a_small_tolerance() {
+        // Two straight pieces that meet at a right angle: one cubic cannot hold
+        // both without cutting the corner, so the pair must stay split.
+        let a = [Pt::new(0.0, 0.0), Pt::new(5.0, 0.0), Pt::new(10.0, 0.0), Pt::new(10.0, 0.0)];
+        let b = [Pt::new(10.0, 0.0), Pt::new(10.0, 0.0), Pt::new(10.0, 5.0), Pt::new(10.0, 10.0)];
+        assert!(merge_cubics(&a, &b, 0.5).is_none(), "a corner was rounded off");
+    }
+}

@@ -102,6 +102,8 @@ pub struct FieldSources {
     pub fit_error: Source,
     pub min_area: Source,
     pub precision: Source,
+    pub seam_cover: Source,
+    pub simplify: Source,
     pub background: Source,
     pub include_size: Source,
     pub scale: Source,
@@ -180,6 +182,14 @@ pub struct Config {
     /// SVG compactness: 0 = absolute coordinates, 1 = relative, 2 = relative
     /// plus shorthand commands. Geometry is identical; only the text differs.
     pub optimize: u8,
+    /// Width of a same-colour stroke on every path, in px (0 = none). Two
+    /// neighbouring layers share an edge, and an anti-aliased renderer leaves a
+    /// light hairline in that seam; the stroke covers it without moving a
+    /// single coordinate.
+    pub seam_cover: f64,
+    /// Merge two neighbouring curves into one when a single curve stays within
+    /// this many px (0 = off). Fewer segments, same outline.
+    pub simplify: f64,
     pub background: Option<Rgba>,
     pub include_size: bool,
     pub scale: f64,
@@ -277,6 +287,8 @@ impl Default for Config {
             despeckle: 2,
             precision: 2,
             optimize: 0,
+            seam_cover: 0.0,
+            simplify: 0.0,
             background: None,
             include_size: true,
             scale: 1.0,
@@ -388,6 +400,8 @@ impl Config {
             fit_error,
             min_area,
             precision,
+            seam_cover,
+            simplify,
             include_size,
             scale,
             target,
@@ -454,6 +468,8 @@ impl Config {
             "--smooth" => smooth,
             "--min-area" => min_area,
             "--precision" => precision,
+            "--seam-cover" => seam_cover,
+            "--simplify" => simplify,
             "--background" => background,
             "--bg" => background,
             "--no-size" => include_size,
@@ -544,6 +560,16 @@ OUTPUT:
                                  repeated command letter is written once)
                              Geometry is identical at all three levels; only
                              the text differs. 2 is typically 20-40 % smaller.
+        --seam-cover <PX>    give every path a stroke of its own colour, PX wide,
+                             0..=2 (default 0). Two neighbouring layers share an
+                             edge, and a renderer that anti-aliases leaves a
+                             light hairline in that seam; the same-colour stroke
+                             covers it and moves no coordinate.
+        --simplify <PX>      merge two neighbouring curves into one when a single
+                             curve stays within PX of both, 0..=4 (default 0).
+                             Fewer segments in the file, same outline: a tight
+                             splice threshold cuts a smooth arc into many short
+                             curves, and this puts them back together.
 
 COLOUR REDUCTION:
         --mode <color|bw>    'color' = palette tracing, 'bw' = single ink colour
@@ -860,6 +886,26 @@ fn parse_serve(args: Vec<String>) -> Result<Config, CliError> {
                     return Err(CliError::Message("--optimize must be 0, 1 or 2".into()));
                 }
                 cfg.optimize = n;
+            }
+            "--seam-cover" | "--seam" => {
+                let v = take(inline.clone(), &mut it)?;
+                let n: f64 = v
+                    .parse()
+                    .map_err(|_| CliError::Message("--seam-cover expects a number".into()))?;
+                if !(0.0..=2.0).contains(&n) {
+                    return Err(CliError::Message("--seam-cover must be 0..2 px".into()));
+                }
+                cfg.seam_cover = n;
+            }
+            "--simplify" => {
+                let v = take(inline.clone(), &mut it)?;
+                let n: f64 = v
+                    .parse()
+                    .map_err(|_| CliError::Message("--simplify expects a number".into()))?;
+                if !(0.0..=4.0).contains(&n) {
+                    return Err(CliError::Message("--simplify must be 0..4 px".into()));
+                }
+                cfg.simplify = n;
             }
             "--blank" => {
                 input = Some(PathBuf::from(""));
@@ -1227,6 +1273,20 @@ pub fn parse(args: Vec<String>) -> Result<Config, CliError> {
                     return Err(CliError::Message("--optimize must be 0, 1 or 2".into()));
                 }
                 cfg.optimize = v;
+            }
+            "--seam-cover" | "--seam" => {
+                let v: f64 = number!(f64);
+                if !(0.0..=2.0).contains(&v) {
+                    return Err(CliError::Message("--seam-cover must be 0..2 px".into()));
+                }
+                cfg.seam_cover = v;
+            }
+            "--simplify" => {
+                let v: f64 = number!(f64);
+                if !(0.0..=4.0).contains(&v) {
+                    return Err(CliError::Message("--simplify must be 0..4 px".into()));
+                }
+                cfg.simplify = v;
             }
             "--background" | "--bg" => {
                 let v = value!();
