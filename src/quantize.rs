@@ -28,6 +28,12 @@ pub struct Options {
     /// Fixed palette to snap to. Empty means "derive one from the image".
     /// Takes priority over `colors`, like vtracer's `--palette`.
     pub palette: Vec<Rgba>,
+    /// Largest connected colour island (in pixels) that is absorbed into its
+    /// most frequent neighbour before tracing. The default is the historic
+    /// speckle filter; a larger value also removes the slivers that appear
+    /// between two areas or along a curve, which are what make an automatic
+    /// result look unprofessional. `0` keeps every island.
+    pub despeckle: usize,
     /// Binary mode: Bradley–Roth adaptive thresholding instead of one cutoff.
     /// Rescues uneven scans and phone photos of paper, where a single global
     /// cutoff turns one corner solid black and the opposite corner white.
@@ -49,6 +55,7 @@ impl Default for Options {
             kmeans_iterations: 4,
             color_precision: 8,
             palette: Vec::new(),
+            despeckle: SPECKLE_MAX_AREA,
             bw_adaptive: false,
             bw_adaptive_window: 0,
             bw_adaptive_t: 15.0,
@@ -223,7 +230,7 @@ pub fn quantize(img: &Image, opts: &Options) -> Quantized {
             }
         }
         let palette = if any { vec![fg] } else { Vec::new() };
-        remove_speckles(&mut labels, img.width, img.height, SPECKLE_MAX_AREA);
+        remove_speckles(&mut labels, img.width, img.height, opts.despeckle);
         return Quantized {
             palette,
             labels,
@@ -354,7 +361,7 @@ pub fn quantize(img: &Image, opts: &Options) -> Quantized {
 
     // Drop noise specks before tracing so a stray colour cannot survive as a
     // tiny inland island (see `remove_speckles`).
-    remove_speckles(&mut labels, img.width, img.height, SPECKLE_MAX_AREA);
+    remove_speckles(&mut labels, img.width, img.height, opts.despeckle);
 
     Quantized {
         palette: new_palette,
@@ -764,6 +771,28 @@ mod tests {
         assert_eq!(labels[12], 0, "green speck should be absorbed");
         assert_eq!(labels[24], 0, "background speck should be absorbed");
         assert!(labels.iter().all(|&l| l == 0));
+    }
+
+    #[test]
+    fn a_sliver_goes_when_the_speckle_limit_covers_it() {
+        // A 2x2 island of its own colour inside a solid field. This is the
+        // microscopic area that forms between two regions or on a curve; the
+        // old limit of 2 keeps it, the cleanup the MCP asks for removes it.
+        let (w, h) = (12usize, 12usize);
+        let mut labels = vec![0i32; w * h];
+        for y in 5..7 {
+            for x in 5..7 {
+                labels[y * w + x] = 1;
+            }
+        }
+        let mut untouched = labels.clone();
+        remove_speckles(&mut untouched, w, h, 2);
+        assert!(untouched.contains(&1), "a 4 px island survives a limit of 2");
+
+        let mut cleaned = labels.clone();
+        remove_speckles(&mut cleaned, w, h, 6);
+        assert!(!cleaned.contains(&1), "a 4 px island is absorbed at a limit of 6");
+        assert!(cleaned.iter().all(|&l| l == 0), "it takes the colour around it");
     }
 
     #[test]

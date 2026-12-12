@@ -77,6 +77,7 @@ pub fn inspect(input: &Path, cfg: &Config) -> Result<Inspected, String> {
         kmeans_iterations: cfg.kmeans,
         color_precision: cfg.color_precision,
         palette: cfg.palette.clone(),
+        despeckle: cfg.despeckle,
         bw_adaptive: cfg.bw_adaptive,
         bw_adaptive_window: cfg.bw_adaptive_window,
         bw_adaptive_t: cfg.bw_adaptive_t,

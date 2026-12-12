@@ -172,6 +172,10 @@ pub struct Config {
     pub splice_deg: f64,
     pub fit_error: f64,
     pub min_area: f64,
+    /// Absorb colour islands of up to this many pixels into their neighbours
+    /// before tracing. Removes the slivers that form between two areas or along
+    /// a curve, which a hand-made SVG would never contain.
+    pub despeckle: usize,
     pub precision: usize,
     /// SVG compactness: 0 = absolute coordinates, 1 = relative, 2 = relative
     /// plus shorthand commands. Geometry is identical; only the text differs.
@@ -266,6 +270,7 @@ impl Default for Config {
             splice_deg: 45.0,
             fit_error: 10.0,
             min_area: 2.0,
+            despeckle: 2,
             precision: 2,
             optimize: 0,
             background: None,
@@ -333,6 +338,7 @@ impl Config {
             kmeans_iterations: self.kmeans,
             color_precision: self.color_precision,
             palette: self.palette.clone(),
+            despeckle: self.despeckle,
             bw_adaptive: self.bw_adaptive,
             bw_adaptive_window: self.bw_adaptive_window,
             bw_adaptive_t: self.bw_adaptive_t,
@@ -670,6 +676,11 @@ INSPECTION (nothing is written, the exit code is the signal):
 COMMON:
         --min-area <F>       drop shapes smaller than N square pixels
                              (default 2; use 0 to keep everything)
+        --despeckle <N>      absorb colour islands of up to N pixels into their
+                             neighbours before tracing, which removes the slivers
+                             that form between two areas or along a curve
+                             (default 2; 8..24 is what a clean, hand-made SVG
+                             looks like; 0 keeps every island)
 
 MISC:
         --report             print a geometry quality report (ring and curve
@@ -1170,6 +1181,13 @@ pub fn parse(args: Vec<String>) -> Result<Config, CliError> {
                     return Err(CliError::Message("--min-area cannot be negative".into()));
                 }
                 cfg.min_area = v;
+            }
+            "--despeckle" => {
+                let v: usize = number!(usize);
+                if v > 4000 {
+                    return Err(CliError::Message("--despeckle must be 0..4000".into()));
+                }
+                cfg.despeckle = v;
             }
             "--precision" => {
                 let v: u32 = number!(u32);

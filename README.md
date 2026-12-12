@@ -27,6 +27,8 @@ produce a thousand tiny polygons. png2svg is a single Windows program that:
 | **Select** | Click an area to select it. Scroll zooms around the pointer; `Shift`+scroll grows or shrinks the selection. |
 | **Clean** | Merge selection, remove an area, remove a colour, remove the background — each one really edits the pixels, not just the preview. |
 | **Preview** | Raster, overlay and vector view of the same buffer, so what you see is what the SVG contains. |
+| **Compare** | Original on the left, result on the right, with one zoom and one pan: scroll either pane and both move. Toggle with *Compare* or in the *View* menu. |
+| **Clean up slivers** | `--despeckle N` absorbs colour islands of up to N pixels into the neighbouring colour before tracing, so no microscopic areas survive. |
 | **Export** | `Ctrl+S`, or *Save as…* for a chosen path. |
 
 Nothing is destructive: undo and redo cover every edit, including the remove
@@ -69,6 +71,7 @@ for CI:
 ```bash
 png2svg convert logo.png -o logo.svg --colors 8
 png2svg convert photo.jpg -o photo.svg --colors 16 --spline
+png2svg convert logo.png -o logo.svg --despeckle 12 --min-area 6
 png2svg --help
 ```
 

@@ -123,6 +123,9 @@ pub struct EditorApp {
     geometry: Geometry,
 
     view: ViewMode,
+    /// Two panes: the original on the left, the result on the right. Both use
+    /// one zoom and one pan, so they always show the same part of the image.
+    compare: bool,
     tool: Tool,
     wheel_mode: WheelMode,
     multi_select: bool,
@@ -171,6 +174,7 @@ impl EditorApp {
             svg: String::new(),
             geometry: Geometry::default(),
             view: ViewMode::Raster,
+            compare: true,
             tool: Tool::Select,
             wheel_mode: WheelMode::Touching,
             multi_select: false,
@@ -877,6 +881,18 @@ impl EditorApp {
                     }
 
                     ui.separator();
+                    if ui
+                        .selectable_label(self.compare, "Compare")
+                        .on_hover_text(
+                            "Original on the left, result on the right; both zoom together",
+                        )
+                        .clicked()
+                    {
+                        self.compare = !self.compare;
+                        self.fit_pending = true;
+                    }
+
+                    ui.separator();
                     if ui.button("\u{2212}").on_hover_text("Zoom out").clicked() {
                         self.zoom = (self.zoom / 1.25).clamp(0.02, 32.0);
                     }
@@ -994,6 +1010,12 @@ impl EditorApp {
             }
         });
         ui.menu_button("View", |ui| {
+            if ui.button(if self.compare { "Show one pane" } else { "Compare with original" }).clicked() {
+                self.compare = !self.compare;
+                self.fit_pending = true;
+                ui.close_menu();
+            }
+            ui.separator();
             for mode in [ViewMode::Raster, ViewMode::Overlay, ViewMode::Vector] {
                 if ui
                     .selectable_label(self.view == mode, mode.label())
@@ -1387,15 +1409,12 @@ impl EditorApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(BG))
             .show(ctx, |ui| {
-                let available = ui.available_size();
-                let (rect, response) =
-                    ui.allocate_exact_size(available, egui::Sense::click_and_drag());
-                let painter = ui.painter_at(rect);
-                painter.rect_filled(rect, 0.0, BG);
+                let full = ui.max_rect();
+                ui.painter().rect_filled(full, 0.0, BG);
 
                 let Some((iw, ih)) = self.editor.as_ref().map(|e| (e.width, e.height)) else {
-                    painter.text(
-                        rect.center(),
+                    ui.painter().text(
+                        full.center(),
                         egui::Align2::CENTER_CENTER,
                         "Open a PNG or JPEG to start",
                         egui::FontId::proportional(18.0),
@@ -1404,152 +1423,144 @@ impl EditorApp {
                     return;
                 };
                 let (w, h) = (iw as f32, ih as f32);
-                if self.fit_pending && rect.width() > 40.0 && rect.height() > 40.0 {
-                    self.zoom = ((rect.width() - 48.0) / w)
-                        .min((rect.height() - 48.0) / h)
+
+                // The original and the result are two panes with one zoom and
+                // one pan, so they always show the same place at the same size.
+                // Below 420 points there is no room for two pictures.
+                let split = self.compare && full.width() >= 420.0;
+                let gap = if split { 12.0 } else { 0.0 };
+                let pane_w = if split {
+                    (full.width() - gap) / 2.0
+                } else {
+                    full.width()
+                };
+                let left = egui::Rect::from_min_size(full.min, egui::vec2(pane_w, full.height()));
+                let right = if split {
+                    egui::Rect::from_min_size(
+                        egui::pos2(full.min.x + pane_w + gap, full.min.y),
+                        egui::vec2(pane_w, full.height()),
+                    )
+                } else {
+                    left
+                };
+
+                if self.fit_pending && pane_w > 40.0 && full.height() > 40.0 {
+                    self.zoom = ((pane_w - 40.0) / w)
+                        .min((full.height() - 40.0) / h)
                         .clamp(0.02, 32.0);
                     self.pan = egui::vec2(
-                        (rect.width() - w * self.zoom) / 2.0,
-                        (rect.height() - h * self.zoom) / 2.0,
+                        (pane_w - w * self.zoom) / 2.0,
+                        (full.height() - h * self.zoom) / 2.0,
                     );
                     self.fit_pending = false;
                 }
+                let size = egui::vec2(w, h) * self.zoom;
+                let left_img = egui::Rect::from_min_size(left.min + self.pan, size);
+                let right_img = egui::Rect::from_min_size(right.min + self.pan, size);
 
-                let origin = rect.min + self.pan;
-                let image_rect = egui::Rect::from_min_size(origin, egui::vec2(w, h) * self.zoom);
-
-                // Checkerboard, so transparency is visible.
-                let step = 12.0f32;
-                let mut y = image_rect.top();
-                let mut row = 0;
-                while y < image_rect.bottom() {
-                    let mut x = image_rect.left();
-                    let mut col = 0;
-                    while x < image_rect.right() {
-                        let c = if (row + col) % 2 == 0 {
-                            egui::Color32::from_rgb(34, 37, 43)
-                        } else {
-                            egui::Color32::from_rgb(42, 46, 53)
-                        };
-                        painter.rect_filled(
-                            egui::Rect::from_min_max(
-                                egui::pos2(x, y),
-                                egui::pos2(
-                                    (x + step).min(image_rect.right()),
-                                    (y + step).min(image_rect.bottom()),
-                                ),
-                            ),
-                            0.0,
-                            c,
-                        );
-                        x += step;
-                        col += 1;
-                    }
-                    y += step;
-                    row += 1;
-                }
-
+                // Textures first, so the painting below only reads them.
                 if self.raster_tex.is_none() && !self.raster_buf.is_empty() {
-                    let img = egui::ColorImage::from_rgba_unmultiplied(
-                        [iw, ih],
-                        &self.raster_buf,
-                    );
+                    let img = egui::ColorImage::from_rgba_unmultiplied([iw, ih], &self.raster_buf);
                     self.raster_tex =
                         Some(ui.ctx().load_texture("raster", img, egui::TextureOptions::NEAREST));
                 }
                 if self.vector_tex.is_none() && !self.vector_buf.is_empty() {
-                    let img = egui::ColorImage::from_rgba_unmultiplied(
-                        [iw, ih],
-                        &self.vector_buf,
-                    );
+                    let img = egui::ColorImage::from_rgba_unmultiplied([iw, ih], &self.vector_buf);
                     self.vector_tex =
                         Some(ui.ctx().load_texture("vector", img, egui::TextureOptions::NEAREST));
                 }
-
-                let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
-                match self.view {
-                    ViewMode::Raster => {
-                        if let Some(t) = &self.raster_tex {
-                            painter.image(t.id(), image_rect, uv, egui::Color32::WHITE);
-                        }
-                    }
-                    ViewMode::Vector => {
-                        if let Some(t) = &self.vector_tex {
-                            painter.image(t.id(), image_rect, uv, egui::Color32::WHITE);
-                        }
-                    }
-                    ViewMode::Overlay => {
-                        if let Some(t) = &self.raster_tex {
-                            painter.image(t.id(), image_rect, uv, egui::Color32::WHITE);
-                        }
-                        if let Some(t) = &self.vector_tex {
-                            painter.image(
-                                t.id(),
-                                image_rect,
-                                uv,
-                                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 140),
-                            );
-                        }
-                    }
+                if self.overlay_tex.is_none() && !self.overlay_buf.is_empty() {
+                    let img = egui::ColorImage::from_rgba_unmultiplied([iw, ih], &self.overlay_buf);
+                    self.overlay_tex = Some(ui.ctx().load_texture(
+                        "selection",
+                        img,
+                        egui::TextureOptions::NEAREST,
+                    ));
                 }
 
-                // Selection overlay.
-                if !self.selection.is_empty() {
-                    if self.overlay_tex.is_none() && !self.overlay_buf.is_empty() {
-                        let img = egui::ColorImage::from_rgba_unmultiplied(
-                            [iw, ih],
-                            &self.overlay_buf,
-                        );
-                        self.overlay_tex = Some(ui.ctx().load_texture(
-                            "selection",
-                            img,
-                            egui::TextureOptions::NEAREST,
-                        ));
-                    }
-                    if let Some(t) = &self.overlay_tex {
-                        painter.image(t.id(), image_rect, uv, egui::Color32::WHITE);
-                    }
+                self.paint_pane(ui, left, left_img, ViewMode::Raster, "Original");
+                if split {
+                    let caption = match self.view {
+                        ViewMode::Raster => "Result",
+                        ViewMode::Overlay => "Result \u{00b7} overlay",
+                        ViewMode::Vector => "Result \u{00b7} SVG",
+                    };
+                    self.paint_pane(ui, right, right_img, self.view, caption);
                 }
 
-                painter.rect_stroke(image_rect, 0.0f32, egui::Stroke::new(1.0f32, LINE));
+                let left_resp = ui.interact(
+                    left,
+                    ui.id().with("stage-original"),
+                    egui::Sense::click_and_drag(),
+                );
+                let right_resp = if split {
+                    ui.interact(
+                        right,
+                        ui.id().with("stage-result"),
+                        egui::Sense::click_and_drag(),
+                    )
+                } else {
+                    left_resp.clone()
+                };
 
-                let pointer = response.hover_pos();
                 let shift = ui.input(|i| i.modifiers.shift);
                 let alt = ui.input(|i| i.modifiers.alt);
+                let pointer = ui.input(|i| i.pointer.hover_pos());
 
                 // The wheel zooms around the pointer, the way every viewer and
                 // image editor does. Shift + wheel grows the selection instead
                 // (up for more areas, down for fewer). Windows turns
                 // Shift + wheel into horizontal scrolling on many machines, so
                 // both axes are read when Shift is held.
-                let (mut scroll, sideways) = ui.input(|i| (i.raw_scroll_delta.y, i.raw_scroll_delta.x));
+                let (mut scroll, sideways) =
+                    ui.input(|i| (i.raw_scroll_delta.y, i.raw_scroll_delta.x));
                 if shift && scroll.abs() < 0.5 && sideways.abs() > 0.5 {
                     scroll = sideways;
                 }
-                if response.hovered() && scroll.abs() > 0.5 {
-                    if shift {
-                        if scroll > 0.0 {
-                            self.grow(1, false);
-                        } else {
-                            self.grow(0, false);
-                        }
+                // Whichever pane is under the pointer takes the wheel; the
+                // shared zoom and pan carry the other pane along.
+                let hovered = pointer.and_then(|p| {
+                    if split && right.contains(p) {
+                        Some(right)
+                    } else if left.contains(p) {
+                        Some(left)
                     } else {
-                        let factor = if scroll > 0.0 { 1.15 } else { 1.0 / 1.15 };
-                        let old = self.zoom;
-                        self.zoom = (self.zoom * factor).clamp(0.02, 32.0);
-                        if let Some(p) = pointer {
-                            let local = p - origin;
-                            let k = self.zoom / old;
-                            self.pan = (p - rect.min) - local * k;
+                        None
+                    }
+                });
+                if let Some(pane) = hovered {
+                    if scroll.abs() > 0.5 {
+                        if shift {
+                            if scroll > 0.0 {
+                                self.grow(1, false);
+                            } else {
+                                self.grow(0, false);
+                            }
+                        } else {
+                            let factor = if scroll > 0.0 { 1.15 } else { 1.0 / 1.15 };
+                            let old = self.zoom;
+                            self.zoom = (self.zoom * factor).clamp(0.02, 32.0);
+                            if let Some(p) = pointer {
+                                let local = p - (pane.min + self.pan);
+                                let k = self.zoom / old;
+                                self.pan = (p - pane.min) - local * k;
+                            }
                         }
                     }
                 }
 
-                if response.clicked() {
-                    if let Some(p) = pointer {
-                        if image_rect.contains(p) {
-                            let x = ((p.x - origin.x) / self.zoom) as isize;
-                            let y = ((p.y - origin.y) / self.zoom) as isize;
+                let hit = if right_resp.clicked() {
+                    Some(right_img)
+                } else if left_resp.clicked() {
+                    Some(left_img)
+                } else {
+                    None
+                };
+                if let Some(hit) = hit {
+                    if let Some(p) = ui.input(|i| i.pointer.interact_pos()) {
+                        if hit.contains(p) {
+                            let x = ((p.x - hit.min.x) / self.zoom) as isize;
+                            let y = ((p.y - hit.min.y) / self.zoom) as isize;
                             if x >= 0 && y >= 0 && (x as usize) < iw && (y as usize) < ih {
                                 let (x, y) = (x as usize, y as usize);
                                 if self.tool == Tool::Circle {
@@ -1584,15 +1595,117 @@ impl EditorApp {
                     }
                 }
 
-                if response.dragged_by(egui::PointerButton::Middle) {
-                    self.pan += response.drag_delta();
-                }
-
-                // Panning with Space + drag.
-                if ui.input(|i| i.key_down(egui::Key::Space)) && response.dragged() {
-                    self.pan += response.drag_delta();
+                // Middle drag or Space + drag moves both panes together.
+                let drag = if right_resp.dragged() {
+                    Some(right_resp.drag_delta())
+                } else if left_resp.dragged() {
+                    Some(left_resp.drag_delta())
+                } else {
+                    None
+                };
+                if let Some(delta) = drag {
+                    let middle = right_resp.dragged_by(egui::PointerButton::Middle)
+                        || left_resp.dragged_by(egui::PointerButton::Middle);
+                    let space = ui.input(|i| i.key_down(egui::Key::Space));
+                    if middle || space {
+                        self.pan += delta;
+                    }
                 }
             });
+    }
+
+    /// Paint one pane: the sheet behind the picture, the picture itself, the
+    /// selection and a small caption that says what this pane shows.
+    fn paint_pane(
+        &self,
+        ui: &egui::Ui,
+        rect: egui::Rect,
+        image_rect: egui::Rect,
+        view: ViewMode,
+        caption: &str,
+    ) {
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 0.0, BG);
+
+        // Checkerboard, so transparency is visible.
+        let step = 12.0f32;
+        let mut y = image_rect.top();
+        let mut row = 0;
+        while y < image_rect.bottom() {
+            let mut x = image_rect.left();
+            let mut col = 0;
+            while x < image_rect.right() {
+                let c = if (row + col) % 2 == 0 {
+                    egui::Color32::from_rgb(34, 37, 43)
+                } else {
+                    egui::Color32::from_rgb(42, 46, 53)
+                };
+                painter.rect_filled(
+                    egui::Rect::from_min_max(
+                        egui::pos2(x.max(rect.left()), y.max(rect.top())),
+                        egui::pos2(
+                            (x + step).min(image_rect.right()).min(rect.right()),
+                            (y + step).min(image_rect.bottom()).min(rect.bottom()),
+                        ),
+                    ),
+                    0.0,
+                    c,
+                );
+                x += step;
+                col += 1;
+            }
+            y += step;
+            row += 1;
+        }
+
+        let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+        match view {
+            ViewMode::Raster => {
+                if let Some(t) = &self.raster_tex {
+                    painter.image(t.id(), image_rect, uv, egui::Color32::WHITE);
+                }
+            }
+            ViewMode::Vector => {
+                if let Some(t) = &self.vector_tex {
+                    painter.image(t.id(), image_rect, uv, egui::Color32::WHITE);
+                }
+            }
+            ViewMode::Overlay => {
+                if let Some(t) = &self.raster_tex {
+                    painter.image(t.id(), image_rect, uv, egui::Color32::WHITE);
+                }
+                if let Some(t) = &self.vector_tex {
+                    painter.image(
+                        t.id(),
+                        image_rect,
+                        uv,
+                        egui::Color32::from_rgba_unmultiplied(255, 255, 255, 140),
+                    );
+                }
+            }
+        }
+
+        if !self.selection.is_empty() {
+            if let Some(t) = &self.overlay_tex {
+                painter.image(t.id(), image_rect, uv, egui::Color32::WHITE);
+            }
+        }
+
+        painter.rect_stroke(image_rect, 0.0f32, egui::Stroke::new(1.0f32, LINE));
+
+        // The caption sits in the corner of the pane, on a dark plate so it
+        // stays readable over a bright picture.
+        let galley = painter.layout_no_wrap(
+            caption.to_string(),
+            egui::FontId::proportional(11.0),
+            DIM,
+        );
+        let plate = egui::Rect::from_min_size(
+            rect.min + egui::vec2(8.0, 8.0),
+            galley.size() + egui::vec2(12.0, 6.0),
+        );
+        painter.rect_filled(plate, 4.0f32, egui::Color32::from_rgba_unmultiplied(0, 0, 0, 150));
+        painter.galley(plate.min + egui::vec2(6.0, 3.0), galley, DIM);
     }
 
     fn rebuild_overlay(&mut self) {

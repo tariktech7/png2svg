@@ -44,8 +44,11 @@ pub fn prepare(img: &crate::image::Image, cfg: &Config) -> (crate::image::Image,
         if c.flatness > 0.0 {
             c.flatness *= ff;
         }
-        // An area grows with the square of the linear factor.
+        // An area grows with the square of the linear factor. The speckle
+        // limit is a pixel count, so it follows the same rule: `--despeckle 6`
+        // means six pixels of the source at any trace resolution.
         c.min_area *= ff * ff;
+        c.despeckle = (c.despeckle as f64 * ff * ff).round() as usize;
     }
     // Idempotent: preparing an already prepared pair must not resample or
     // blur a second time.
