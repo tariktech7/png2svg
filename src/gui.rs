@@ -107,6 +107,9 @@ struct UpdateUi {
     hidden: bool,
     busy: bool,
     error: Option<String>,
+    /// The user asked for a check from the Help menu, so the answer belongs in
+    /// the status line - even when there is nothing new to report.
+    asked: bool,
 }
 
 pub struct EditorApp {
@@ -686,17 +689,77 @@ impl EditorApp {
         });
     }
 
+    /// The Help-menu entry. It answers in the status line, because the banner
+    /// stays away when there is nothing newer.
+    fn check_for_update_now(&mut self, ctx: &egui::Context) {
+        if let Some(release) = self.update.release.clone() {
+            self.update.hidden = false;
+            self.note(format!(
+                "Version {} is available. The box in the corner installs it.",
+                release.version
+            ));
+            return;
+        }
+        if self.update_rx.is_some() {
+            self.note("Already asking GitHub for a newer version.");
+            return;
+        }
+        if std::env::var_os("PNG2SVG_NO_UPDATE").is_some() {
+            self.note(format!(
+                "Update checks are off (PNG2SVG_NO_UPDATE). This is version {}.",
+                crate::cli::VERSION
+            ));
+            return;
+        }
+        self.update.asked = true;
+        self.note("Asking GitHub for a newer version\u{2026}");
+        self.check_for_update(ctx);
+    }
+
     fn poll_update(&mut self, ctx: &egui::Context) {
-        let Some(rx) = &self.update_rx else { return };
+        let mut events = Vec::new();
+        let mut finished = false;
+        if let Some(rx) = &self.update_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(event) => events.push(event),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        finished = true;
+                        break;
+                    }
+                }
+            }
+        } else {
+            return;
+        }
+        // Dropping the finished channel is what lets the Help menu ask again
+        // later in the same run.
+        if finished {
+            self.update_rx = None;
+        }
         let mut any = false;
-        while let Ok(event) = rx.try_recv() {
+        for event in events {
             any = true;
             match event {
                 UpdateEvent::Checked(Some(release)) => {
-                    self.update.release = Some(release);
+                    let asked = self.update.asked;
+                    self.update.asked = false;
                     self.update.hidden = false;
+                    self.update.release = Some(release.clone());
+                    if asked {
+                        self.note(format!("Version {} is available.", release.version));
+                    }
                 }
-                UpdateEvent::Checked(None) => {}
+                UpdateEvent::Checked(None) => {
+                    if self.update.asked {
+                        self.update.asked = false;
+                        self.note(format!(
+                            "You have the newest version ({}).",
+                            crate::cli::VERSION
+                        ));
+                    }
+                }
                 // The downloaded copy waits for this process to end before it
                 // swaps the file, so leaving now is part of the install.
                 UpdateEvent::Installed(Ok(())) => std::process::exit(0),
@@ -1069,6 +1132,17 @@ impl EditorApp {
             if ui.button("About png2svg").clicked() {
                 self.show_about = true;
                 ui.close_menu();
+            }
+            ui.separator();
+            // The banner only appears when there is something new. This entry is
+            // for the other case: ask on purpose and get an answer either way.
+            if ui
+                .button("Check for updates\u{2026}")
+                .on_hover_text("Ask GitHub for a newer version")
+                .clicked()
+            {
+                ui.close_menu();
+                self.check_for_update_now(ui.ctx());
             }
         });
     }
