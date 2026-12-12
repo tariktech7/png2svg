@@ -19,6 +19,16 @@ pub fn open_image() -> Option<PathBuf> {
     )
 }
 
+/// Pick a palette file: one colour per line, or a comma-separated list.
+pub fn open_palette() -> Option<PathBuf> {
+    dialog(
+        false,
+        "Open a palette file",
+        "Palette files (*.txt;*.pal;*.csv)\0*.txt;*.pal;*.csv\0All files\0*.*\0\0",
+        "",
+    )
+}
+
 /// Choose where an SVG goes.
 pub fn save_svg(default_name: &str) -> Option<PathBuf> {
     dialog(

@@ -775,6 +775,21 @@ fn parse_palette_list(text: &str) -> Result<Vec<Rgba>, CliError> {
     Ok(out)
 }
 
+/// Read a palette file for the window's "From file\u{2026}" button.
+///
+/// Same format as `--palette-file`: one colour per line or a comma-separated
+/// list, with `#rgb`, `#rrggbb`, `#rrggbbaa` and `rgb(r,g,b)` all accepted. The
+/// error is a plain sentence, because it goes straight into the status line.
+pub fn read_palette_file(path: &std::path::Path) -> Result<Vec<Rgba>, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("Cannot read {}: {}", path.display(), e))?;
+    match parse_palette_list(&text) {
+        Ok(list) => Ok(list),
+        Err(CliError::Message(m)) => Err(m),
+        Err(_) => Err("That file holds no colours.".to_string()),
+    }
+}
+
 fn parse_serve(args: Vec<String>) -> Result<Config, CliError> {
     let mut cfg = Config::default();
     let mut input: Option<PathBuf> = None;
@@ -1674,5 +1689,30 @@ mod tests {
         assert_eq!(cfg.inputs.len(), 2);
         assert_eq!(cfg.inputs[0], PathBuf::from("a.png"));
         assert_eq!(cfg.inputs[1], PathBuf::from("b.png"));
+    }
+
+    /// The window's "From file…" button reads the same format as
+    /// `--palette-file`: one colour per line, or comma separated.
+    #[test]
+    fn a_palette_file_gives_the_colours_it_lists() {
+        let path = std::env::temp_dir().join("png2svg-palette-test.txt");
+        std::fs::write(&path, "#000000\n#ffffff, #e3001b\n").unwrap();
+        let list = read_palette_file(&path).unwrap();
+        assert_eq!(list.len(), 3);
+        assert_eq!(
+            (list[2].r, list[2].g, list[2].b, list[2].a),
+            (0xe3, 0x00, 0x1b, 255)
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_bad_palette_file_is_a_sentence_not_a_panic() {
+        let path = std::env::temp_dir().join("png2svg-palette-bad.txt");
+        std::fs::write(&path, "not-a-colour\n").unwrap();
+        let err = read_palette_file(&path).unwrap_err();
+        assert!(err.contains("not-a-colour"), "got {err}");
+        let _ = std::fs::remove_file(&path);
+        assert!(read_palette_file(&std::env::temp_dir().join("no-such-palette.toml")).is_err());
     }
 }

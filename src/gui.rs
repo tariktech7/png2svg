@@ -14,8 +14,9 @@ use std::path::{Path, PathBuf};
 
 use eframe::egui;
 
-use crate::cli::Config;
+use crate::cli::{Config, Source};
 use crate::curve::Cubic;
+use crate::preset::PresetKind;
 use crate::editor::{Editor, Expand};
 use crate::image::Image;
 use crate::pipeline::Geometry;
@@ -166,6 +167,11 @@ pub struct EditorApp {
     last_ms: u128,
     update: UpdateUi,
     update_rx: Option<std::sync::mpsc::Receiver<UpdateEvent>>,
+    /// When the window was built. The first seconds repaint on their own, so a
+    /// start that leaves the GL surface blank recovers without a click.
+    started: std::time::Instant,
+    /// The file the fixed palette came from, for the label under the palette.
+    palette_path: Option<PathBuf>,
 }
 
 impl EditorApp {
@@ -211,6 +217,8 @@ impl EditorApp {
             last_ms: 0,
             update: UpdateUi::default(),
             update_rx: None,
+            started: std::time::Instant::now(),
+            palette_path: None,
         };
         if let Some(path) = input {
             app.load(&path);
@@ -640,6 +648,88 @@ impl EditorApp {
                 self.note(format!("Folded every smaller colour into the {} kept ones.", n));
             }
             Err(e) => self.fail(e),
+        }
+    }
+
+    // --------------------------------------------------------------- presets ----
+
+
+    /// Apply one of the documented flag bundles (docs/SETTINGS.md \u{00a7}1).
+    ///
+    /// A preset that only touches the curves keeps the label map, so the user's
+    /// merges survive. One that changes the palette or the colour count has to
+    /// quantise again, and that drops the merge history - the status line says
+    /// which of the two happened.
+    fn apply_preset(&mut self, kind: PresetKind) {
+        if self.original.is_none() {
+            self.fail("Open an image first.".to_string());
+            return;
+        }
+        let before = quantise_key(&self.cfg);
+        self.cfg.apply_overlay(&kind.bundle(), Source::Preset);
+        self.cfg.preset = Some(kind);
+        if quantise_key(&self.cfg) == before && self.editor.is_some() {
+            self.trace_cfg = crate::pipeline::scale_cfg(&self.cfg, self.upscale);
+            self.render();
+            self.note(format!(
+                "Preset {} applied to the curves; the edits stay.",
+                kind.name()
+            ));
+            return;
+        }
+        let had_edits = self.editor.as_ref().map(|e| e.can_undo()).unwrap_or(false);
+        if let Some(img) = self.original.clone() {
+            self.rebuild_from(&img);
+        }
+        if had_edits {
+            self.note(format!(
+                "Preset {} applied. It needs a new palette, so the merge history is gone.",
+                kind.name()
+            ));
+        } else {
+            self.note(format!("Preset {} applied.", kind.name()));
+        }
+    }
+
+    /// Fix the palette to the colours in a file, so nothing else can appear.
+    fn load_palette(&mut self) {
+        let Some(path) = crate::dialog::open_palette() else {
+            return;
+        };
+        match crate::cli::read_palette_file(&path) {
+            Ok(colours) => {
+                self.cfg.palette = colours;
+                self.palette_path = Some(path.clone());
+                let n = self.cfg.palette.len();
+                let name = path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                if let Some(img) = self.original.clone() {
+                    self.rebuild_from(&img);
+                    self.note(format!(
+                        "Palette fixed to {} colours from {}. Only those can appear now.",
+                        n, name
+                    ));
+                } else {
+                    self.note(format!("Palette fixed to {} colours from {}.", n, name));
+                }
+            }
+            Err(e) => self.fail(e),
+        }
+    }
+
+    /// Drop the fixed palette; the colours come from the image again.
+    fn clear_palette(&mut self) {
+        if self.cfg.palette.is_empty() {
+            return;
+        }
+        self.cfg.palette.clear();
+        self.palette_path = None;
+        if let Some(img) = self.original.clone() {
+            self.rebuild_from(&img);
+            self.note("Palette freed: the colours come from the image again.");
         }
     }
 
@@ -1354,6 +1444,36 @@ impl EditorApp {
                     let used = self.used_colours();
                     ui.label(egui::RichText::new(format!("{} colours", used)).color(DIM));
                     self.palette_grid(ui);
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button("From file\u{2026}")
+                            .on_hover_text(
+                                "Fix the palette to the colours in a file: one per line, or comma separated (#rgb, #rrggbb)",
+                            )
+                            .clicked()
+                        {
+                            self.load_palette();
+                        }
+                        if !self.cfg.palette.is_empty() && ui.button("Clear").clicked() {
+                            self.clear_palette();
+                        }
+                    });
+                    if !self.cfg.palette.is_empty() {
+                        let from = self
+                            .palette_path
+                            .as_ref()
+                            .map(|p| p.file_name().unwrap_or_default().to_string_lossy().into_owned());
+                        let text = match from {
+                            Some(name) => format!(
+                                "fixed to {} colours from {}",
+                                self.cfg.palette.len(),
+                                name
+                            ),
+                            None => format!("fixed to {} colours", self.cfg.palette.len()),
+                        };
+                        ui.label(egui::RichText::new(text).size(11.0).color(DIM));
+                    }
 
                     self.section_header(ui, "Fold");
                     ui.horizontal(|ui| {
@@ -1372,6 +1492,33 @@ impl EditorApp {
                         .size(11.0)
                         .color(DIM),
                     );
+
+                    self.section_header(ui, "Preset");
+                    ui.horizontal_wrapped(|ui| {
+                        for kind in [
+                            PresetKind::Logo,
+                            PresetKind::Icon,
+                            PresetKind::Photo,
+                            PresetKind::Scan,
+                            PresetKind::Lineart,
+                        ] {
+                            let on = self.cfg.preset == Some(kind);
+                            let hint = match kind {
+                                PresetKind::Logo => "Sharp corners, small palette",
+                                PresetKind::Icon => "Tiny palette, strong anti-aliasing filter",
+                                PresetKind::Photo => "Many colours, highest curve fidelity",
+                                PresetKind::Scan => "One ink colour, polygon edges, small file",
+                                PresetKind::Lineart => "One ink colour, faithful strokes, no background",
+                            };
+                            if ui
+                                .selectable_label(on, title_case(kind.name()))
+                                .on_hover_text(hint)
+                                .clicked()
+                            {
+                                self.apply_preset(kind);
+                            }
+                        }
+                    });
 
                     self.section_header(ui, "Vectorize");
                     let mut changed = false;
@@ -1408,6 +1555,40 @@ impl EditorApp {
                         // `prepare` would apply.
                         self.trace_cfg = crate::pipeline::scale_cfg(&self.cfg, self.upscale);
                         self.render();
+                    }
+                    ui.add_space(6.0);
+                    let mut pick: Option<u8> = None;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(egui::RichText::new("file").size(12.0).color(DIM));
+                        for (value, name, hint) in [
+                            (0u8, "Plain", "Absolute coordinates: the biggest text"),
+                            (1u8, "Relative", "Relative coordinates: smaller text"),
+                            (2u8, "Compact", "Relative plus shorthand: the smallest text"),
+                        ] {
+                            if ui
+                                .selectable_label(self.cfg.optimize == value, name)
+                                .on_hover_text(hint)
+                                .clicked()
+                            {
+                                pick = Some(value);
+                            }
+                        }
+                    });
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "the SVG is {} KB",
+                            (self.svg.len() as f64 / 1024.0).round() as usize
+                        ))
+                        .size(11.0)
+                        .color(DIM),
+                    );
+                    if let Some(value) = pick {
+                        self.cfg.optimize = value;
+                        self.render();
+                        self.note(format!(
+                            "File size mode changed; the SVG is {} KB now.",
+                            (self.svg.len() as f64 / 1024.0).round() as usize
+                        ));
                     }
 
                     self.section_header(ui, "Trace quality");
@@ -2176,6 +2357,12 @@ impl eframe::App for EditorApp {
             self.window_title = title.clone();
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
         }
+        // Two starts after a hard kill once left the window white until the
+        // user clicked. A repaint that runs on its own for the first seconds
+        // covers that case, then stops - it costs nothing when all is well.
+        if self.started.elapsed() < std::time::Duration::from_secs(3) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(120));
+        }
         self.shortcuts(ctx);
         self.poll_update(ctx);
 
@@ -2205,6 +2392,41 @@ impl eframe::App for EditorApp {
 /// keeps the curve on the shape instead of floating over it. A large `min_area`
 /// and `despeckle` drop the slivers a hand-made drawing would not have. Every
 /// value is still a slider, and the user's own values survive a re-trace.
+/// The settings that decide the label map.
+///
+/// A preset whose bundle leaves all of these alone is a pure re-trace: the
+/// components stay, so every merge the user made stays too.
+fn quantise_key(
+    cfg: &Config,
+) -> (
+    crate::quantize::Mode,
+    usize,
+    u8,
+    u32,
+    u8,
+    usize,
+    Vec<crate::image::Rgba>,
+) {
+    (
+        cfg.mode,
+        cfg.colors,
+        cfg.alpha_threshold,
+        cfg.kmeans,
+        cfg.color_precision,
+        cfg.despeckle,
+        cfg.palette.clone(),
+    )
+}
+
+/// `logo` -> `Logo`: the preset buttons are sentence case, like the panel.
+fn title_case(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
 fn tuned_cfg() -> Config {
     let mut cfg = Config::default();
     cfg.fit_error = 3.0;
@@ -2507,5 +2729,48 @@ mod tests {
         assert!((points[0].0).abs() < 1e-9);
         assert!((points[7].0 - 2.0).abs() < 1e-9);
         assert!((points[7].1 - 2.0).abs() < 1e-9);
+    }
+
+    /// A preset that only moves the curve settings must not ask for a new
+    /// palette: that is what keeps the merge history alive.
+    #[test]
+    fn a_curve_only_preset_keeps_the_label_map() {
+        let mut cfg = Config::default();
+        cfg.mode = crate::quantize::Mode::Color;
+        cfg.colors = 8;
+        cfg.kmeans = 8;
+        cfg.alpha_threshold = 4;
+        let before = quantise_key(&cfg);
+        cfg.apply_overlay(&PresetKind::Logo.bundle(), Source::Preset);
+        assert_eq!(quantise_key(&cfg), before, "logo on 8 colours keeps the label map");
+        assert_eq!(cfg.corner_deg, 80.0, "the curves still change");
+    }
+
+    /// A preset that changes the palette size does need one, and the window has
+    /// to say that the history goes.
+    #[test]
+    fn a_palette_preset_needs_a_new_label_map() {
+        let mut cfg = Config::default();
+        assert_eq!(cfg.colors, 16);
+        let before = quantise_key(&cfg);
+        cfg.apply_overlay(&PresetKind::Photo.bundle(), Source::Preset);
+        assert_ne!(quantise_key(&cfg), before);
+        assert_eq!(cfg.colors, 64);
+    }
+
+    /// A fixed palette is part of the label map, so swapping it has to count.
+    #[test]
+    fn a_fixed_palette_is_part_of_the_key() {
+        let mut cfg = Config::default();
+        let before = quantise_key(&cfg);
+        cfg.palette = vec![crate::image::Rgba { r: 1, g: 2, b: 3, a: 255 }];
+        assert_ne!(quantise_key(&cfg), before);
+    }
+
+    #[test]
+    fn preset_names_are_sentence_case() {
+        assert_eq!(title_case("logo"), "Logo");
+        assert_eq!(title_case("lineart"), "Lineart");
+        assert_eq!(title_case(""), "");
     }
 }
