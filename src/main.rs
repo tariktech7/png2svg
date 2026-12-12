@@ -22,6 +22,7 @@ mod png;
 mod pick;
 mod preset;
 mod project;
+mod quality;
 mod quantize;
 mod resample;
 mod server;

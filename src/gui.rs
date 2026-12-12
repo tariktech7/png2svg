@@ -185,6 +185,16 @@ pub struct EditorApp {
     /// The question about the last session is asked on the first frame, when
     /// there is a window to ask in.
     restore_checked: bool,
+    /// How far the result strays from the picture, and where it looks worst.
+    quality: crate::quality::Report,
+    /// The weak spot the user clicked; the canvas jumps to it and marks it.
+    spot: Option<(f32, f32)>,
+    spot_pending: bool,
+    /// Where the seam between original and result sits, as a share of the
+    /// stage: 0 shows the original only, 1 the result only.
+    wipe: f32,
+    /// Compare with two panes instead of the one seam.
+    compare_side: bool,
 }
 
 impl EditorApp {
@@ -238,6 +248,11 @@ impl EditorApp {
             autosave_at: std::time::Instant::now(),
             autosave_warned: false,
             restore_checked: false,
+            quality: crate::quality::Report::default(),
+            spot: None,
+            spot_pending: false,
+            wipe: 0.5,
+            compare_side: false,
         };
         if let Some(path) = input {
             app.load(&path);
@@ -267,6 +282,8 @@ impl EditorApp {
         self.input = Some(path.to_path_buf());
         self.rebuild_from(&image);
         self.fit_pending = true;
+        self.spot = None;
+        self.spot_pending = false;
         self.status = format!(
             "{} \u{00b7} {} x {}",
             path.file_name().unwrap_or_default().to_string_lossy(),
@@ -355,6 +372,15 @@ impl EditorApp {
         let vs = vector_scale(ed.width, ed.height);
         self.vector_buf = rasterize_layers(&layers, ed.width, ed.height, vs);
         self.vector_size = (ed.width * vs, ed.height * vs);
+        // Judge the result against the pixels it came from. Only what the SVG
+        // paints counts, so a background the user removed on purpose is not an
+        // error, and a palette change shows up as the difference it is.
+        self.quality = match &self.source {
+            Some(src) => {
+                crate::quality::compare(&src.pixels, &self.vector_buf, ed.width, ed.height, vs)
+            }
+            None => crate::quality::Report::default(),
+        };
         self.raster_tex = None;
         self.vector_tex = None;
         self.overlay_tex = None;
@@ -1339,11 +1365,20 @@ impl EditorApp {
                     if ui
                         .selectable_label(self.compare, "Compare")
                         .on_hover_text(
-                            "Original on the left, result on the right; both zoom together",
+                            "Original and result over one picture, with a seam you can drag",
                         )
                         .clicked()
                     {
                         self.compare = !self.compare;
+                        self.fit_pending = true;
+                    }
+                    if self.compare
+                        && ui
+                            .selectable_label(self.compare_side, "Split")
+                            .on_hover_text("Two panes side by side instead of one seam")
+                            .clicked()
+                    {
+                        self.compare_side = !self.compare_side;
                         self.fit_pending = true;
                     }
 
@@ -1506,6 +1541,15 @@ impl EditorApp {
         ui.menu_button("View", |ui| {
             if ui.button(if self.compare { "Show one pane" } else { "Compare with original" }).clicked() {
                 self.compare = !self.compare;
+                self.fit_pending = true;
+                ui.close_menu();
+            }
+            if self.compare
+                && ui
+                    .selectable_label(self.compare_side, "Split view")
+                    .clicked()
+            {
+                self.compare_side = !self.compare_side;
                 self.fit_pending = true;
                 ui.close_menu();
             }
@@ -2004,27 +2048,54 @@ impl EditorApp {
         }
     }
 
-    fn quality_rows(&self, ui: &mut egui::Ui) {
+    /// Geometry and the measured difference from the picture, and the list of
+    /// the places that look worst. A click on one of them jumps there.
+    fn quality_rows(&mut self, ui: &mut egui::Ui) {
         let g = self.geometry;
+        let q = self.quality.clone();
+        let measured = q.checked > 0;
+        let dash = || "\u{2014}".to_string();
         let rows = [
-            ("rings", format!("{}", g.rings)),
-            ("curves / vertices", format!("{}", g.segments)),
-            ("mean kink", format!("{:.2}\u{00b0}", g.mean_kink_deg)),
-            ("worst kink", format!("{:.2}\u{00b0}", g.worst_kink_deg)),
-            ("self-crossings", format!("{}", g.self_crossings)),
-            ("dropped areas", format!("{}", g.excluded)),
+            ("rings", format!("{}", g.rings), false),
+            ("curves / vertices", format!("{}", g.segments), false),
+            ("mean kink", format!("{:.2}\u{00b0}", g.mean_kink_deg), false),
+            (
+                "worst kink",
+                format!("{:.2}\u{00b0}", g.worst_kink_deg),
+                g.worst_kink_deg > 25.0,
+            ),
+            (
+                "self-crossings",
+                format!("{}", g.self_crossings),
+                g.self_crossings > 0,
+            ),
+            ("dropped areas", format!("{}", g.excluded), false),
+            (
+                "deviation",
+                if measured {
+                    format!("{:.1} / 255", q.mean_error)
+                } else {
+                    dash()
+                },
+                measured && q.mean_error > 24.0,
+            ),
+            (
+                "off pixels",
+                if measured {
+                    format!("{:.1} %", q.off_share * 100.0)
+                } else {
+                    dash()
+                },
+                measured && q.off_share > 0.1,
+            ),
         ];
         egui::Grid::new("quality")
             .num_columns(2)
             .spacing([12.0, 4.0])
             .show(ui, |ui| {
-                for (k, v) in rows {
+                for (k, v, loud) in rows {
                     ui.label(egui::RichText::new(k).size(12.0).color(DIM));
-                    let colour = if k == "worst kink" && g.worst_kink_deg > 25.0 {
-                        WARN
-                    } else {
-                        TEXT
-                    };
+                    let colour = if loud { WARN } else { TEXT };
                     ui.label(egui::RichText::new(v).size(12.0).color(colour));
                     ui.end_row();
                 }
@@ -2036,6 +2107,51 @@ impl EditorApp {
                     .color(DIM),
             );
         }
+
+        ui.add_space(8.0);
+        ui.label(egui::RichText::new("worst spots").size(11.0).color(DIM));
+        if !measured {
+            ui.label(
+                egui::RichText::new("Open an image to measure it.")
+                    .size(11.0)
+                    .color(DIM),
+            );
+            return;
+        }
+        if q.spots.is_empty() {
+            ui.label(
+                egui::RichText::new("Nothing stands out: every area is close to the picture.")
+                    .size(11.0)
+                    .color(DIM),
+            );
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            for (i, s) in q.spots.iter().enumerate() {
+                let text = format!("{} \u{00b7} {:.0}", i + 1, s.error);
+                let hint = format!(
+                    "x {:.0}, y {:.0} \u{00b7} mean difference {:.0} of 255 over {} pixels. Click to jump there.",
+                    s.x, s.y, s.error, s.pixels
+                );
+                if ui
+                    .add(egui::Button::new(egui::RichText::new(text).size(11.0)))
+                    .on_hover_text(hint)
+                    .clicked()
+                {
+                    self.spot = Some((s.x as f32, s.y as f32));
+                    self.spot_pending = true;
+                    self.note(format!(
+                        "Jumped to a weak spot at x {:.0}, y {:.0} \u{00b7} {:.0} of 255.",
+                        s.x, s.y, s.error
+                    ));
+                }
+            }
+        });
+        ui.label(
+            egui::RichText::new("Difference between the picture and the SVG, per 24 px cell.")
+                .size(10.5)
+                .color(DIM),
+        );
     }
 
     // ---------------------------------------------------------------- canvas ----
@@ -2082,18 +2198,21 @@ impl EditorApp {
                 };
                 let (w, h) = (iw as f32, ih as f32);
 
-                // The original and the result are two panes with one zoom and
-                // one pan, so they always show the same place at the same size.
-                // Below 420 points there is no room for two pictures.
-                let split = self.compare && full.width() >= 420.0;
-                let gap = if split { 12.0 } else { 0.0 };
-                let pane_w = if split {
+                // Two ways to compare, with one zoom and one pan either way, so
+                // original and result always show the same place at the same
+                // size: one seam the user drags over a single picture (the
+                // default), or two panes. Below 420 points there is no room for
+                // two panes, below 320 not even for the seam.
+                let side = self.compare && self.compare_side && full.width() >= 420.0;
+                let wipe = self.compare && !self.compare_side && full.width() >= 320.0;
+                let gap = if side { 12.0 } else { 0.0 };
+                let pane_w = if side {
                     (full.width() - gap) / 2.0
                 } else {
                     full.width()
                 };
                 let left = egui::Rect::from_min_size(full.min, egui::vec2(pane_w, full.height()));
-                let right = if split {
+                let right = if side {
                     egui::Rect::from_min_size(
                         egui::pos2(full.min.x + pane_w + gap, full.min.y),
                         egui::vec2(pane_w, full.height()),
@@ -2111,6 +2230,19 @@ impl EditorApp {
                         (full.height() - h * self.zoom) / 2.0,
                     );
                     self.fit_pending = false;
+                }
+                // A spot from the report lands in the middle of the pane that
+                // shows the result, at a zoom where an edge fills the eye. A
+                // view that is already closer stays, so the click never zooms
+                // out on the user.
+                if self.spot_pending {
+                    if let Some(spot) = self.spot {
+                        let pane = if side { right } else { full };
+                        self.zoom = self.zoom.max(3.0).min(32.0);
+                        self.pan = pan_to_centre(pane.size(), spot, self.zoom);
+                        self.fit_pending = false;
+                    }
+                    self.spot_pending = false;
                 }
                 let size = egui::vec2(w, h) * self.zoom;
                 let left_img = egui::Rect::from_min_size(left.min + self.pan, size);
@@ -2139,14 +2271,74 @@ impl EditorApp {
                     ));
                 }
 
-                self.paint_pane(ui, left, left_img, ViewMode::Raster, "Original");
-                if split {
-                    let caption = match self.view {
-                        ViewMode::Raster => "Result",
-                        ViewMode::Overlay => "Result \u{00b7} overlay",
-                        ViewMode::Vector => "Result \u{00b7} SVG",
-                    };
+                let caption = match self.view {
+                    ViewMode::Raster => "Result",
+                    ViewMode::Overlay => "Result \u{00b7} overlay",
+                    ViewMode::Vector => "Result \u{00b7} SVG",
+                };
+                // Where the seam sits on screen. Both halves read the same
+                // image rect, so the seam cuts through one picture instead of
+                // standing between two.
+                let seam = (full.min.x + full.width() * self.wipe).clamp(full.min.x, full.max.x);
+                if wipe {
+                    let left_half =
+                        egui::Rect::from_min_max(full.min, egui::pos2(seam, full.max.y));
+                    let right_half =
+                        egui::Rect::from_min_max(egui::pos2(seam, full.min.y), full.max);
+                    self.paint_pane(ui, left_half, left_img, ViewMode::Raster, "Original");
+                    self.paint_pane(ui, right_half, left_img, self.view, caption);
+                } else if side {
+                    self.paint_pane(ui, left, left_img, ViewMode::Raster, "Original");
                     self.paint_pane(ui, right, right_img, self.view, caption);
+                } else {
+                    self.paint_pane(ui, left, left_img, self.view, caption);
+                }
+
+                if wipe {
+                    let painter = ui.painter_at(full);
+                    painter.rect_filled(
+                        egui::Rect::from_min_max(
+                            egui::pos2(seam - 1.0, full.min.y),
+                            egui::pos2(seam + 1.0, full.max.y),
+                        ),
+                        0.0f32,
+                        egui::Color32::from_rgba_unmultiplied(255, 255, 255, 200),
+                    );
+                    let handle = egui::pos2(seam, full.center().y);
+                    painter.circle_filled(handle, 15.0, egui::Color32::from_black_alpha(200));
+                    painter.circle_stroke(
+                        handle,
+                        15.0,
+                        egui::Stroke::new(
+                            1.5f32,
+                            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 200),
+                        ),
+                    );
+                    // Two small arrows, drawn as triangles: the default font
+                    // has no arrow glyph at this size.
+                    for dir in [-1.0f32, 1.0] {
+                        painter.add(egui::Shape::convex_polygon(
+                            vec![
+                                handle + egui::vec2(dir * 7.0, 0.0),
+                                handle + egui::vec2(dir * 2.0, -4.0),
+                                handle + egui::vec2(dir * 2.0, 4.0),
+                            ],
+                            TEXT,
+                            egui::Stroke::NONE,
+                        ));
+                    }
+                }
+
+                // The weak spot the report sent the user to.
+                if let Some((sx, sy)) = self.spot {
+                    let marked = if side { right_img } else { left_img };
+                    let halo = egui::Rect::from_min_size(
+                        marked.min + egui::vec2(sx, sy) * self.zoom,
+                        egui::vec2(crate::quality::CELL as f32, crate::quality::CELL as f32)
+                            * self.zoom,
+                    );
+                    ui.painter_at(if side { right } else { full })
+                        .rect_stroke(halo, 2.0f32, egui::Stroke::new(2.0f32, WARN));
                 }
 
                 let left_resp = ui.interact(
@@ -2154,7 +2346,7 @@ impl EditorApp {
                     ui.id().with("stage-original"),
                     egui::Sense::click_and_drag(),
                 );
-                let right_resp = if split {
+                let right_resp = if side {
                     ui.interact(
                         right,
                         ui.id().with("stage-result"),
@@ -2167,6 +2359,32 @@ impl EditorApp {
                 let shift = ui.input(|i| i.modifiers.shift);
                 let alt = ui.input(|i| i.modifiers.alt);
                 let pointer = ui.input(|i| i.pointer.hover_pos());
+
+                // The seam is dragged by a strip around it: wide enough to hit,
+                // narrow enough to leave the picture alone.
+                let grip = if wipe {
+                    egui::Rect::from_min_max(
+                        egui::pos2(seam - 9.0, full.min.y),
+                        egui::pos2(seam + 9.0, full.max.y),
+                    )
+                } else {
+                    egui::Rect::NOTHING
+                };
+                let grip_resp = ui.interact(
+                    grip,
+                    ui.id().with("compare-seam"),
+                    egui::Sense::click_and_drag(),
+                );
+                if wipe && (grip_resp.hovered() || grip_resp.dragged()) {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                }
+                if wipe && grip_resp.dragged() {
+                    if let Some(p) = ui.input(|i| i.pointer.interact_pos()) {
+                        self.wipe = ((p.x - full.min.x) / full.width().max(1.0)).clamp(0.03, 0.97);
+                    }
+                }
+                // A drag on the seam must not also paint a selection or pan.
+                let seam_used = wipe && (grip_resp.dragged() || grip_resp.clicked());
 
                 // The wheel zooms around the pointer, the way every viewer and
                 // image editor does. Shift + wheel grows the selection instead
@@ -2181,7 +2399,7 @@ impl EditorApp {
                 // Whichever pane is under the pointer takes the wheel; the
                 // shared zoom and pan carry the other pane along.
                 let hovered = pointer.and_then(|p| {
-                    if split && right.contains(p) {
+                    if side && right.contains(p) {
                         Some(right)
                     } else if left.contains(p) {
                         Some(left)
@@ -2210,7 +2428,9 @@ impl EditorApp {
                     }
                 }
 
-                let hit = if right_resp.clicked() {
+                let hit = if seam_used {
+                    None
+                } else if right_resp.clicked() {
                     Some(right_img)
                 } else if left_resp.clicked() {
                     Some(left_img)
@@ -2273,7 +2493,7 @@ impl EditorApp {
                     let middle = right_resp.dragged_by(egui::PointerButton::Middle)
                         || left_resp.dragged_by(egui::PointerButton::Middle);
                     let space = ui.input(|i| i.key_down(egui::Key::Space));
-                    if right || middle || space {
+                    if !seam_used && (right || middle || space) {
                         self.pan += delta;
                     }
                 }
@@ -2492,6 +2712,7 @@ impl EditorApp {
                             ("scroll", "zoom around the pointer"),
                             ("shift + scroll", "grow / shrink the selection"),
                             ("right drag", "pan"),
+                            ("drag the seam", "compare original and result"),
                             ("space + drag", "pan"),
                             ("middle drag", "pan"),
                         ],
@@ -2743,6 +2964,16 @@ fn tuned_cfg() -> Config {
     cfg.min_area = 6.0;
     cfg.despeckle = 6;
     cfg
+}
+
+/// The pan that puts `spot` (in image pixels) in the middle of a pane.
+///
+/// The image starts at `pane.min + pan`, so a point sits at
+/// `pan + spot * zoom` from the pane corner; the middle of the pane is half its
+/// size. Split out of the canvas so the arithmetic can be checked without a
+/// window.
+fn pan_to_centre(pane: egui::Vec2, spot: (f32, f32), zoom: f32) -> egui::Vec2 {
+    pane / 2.0 - egui::vec2(spot.0, spot.1) * zoom
 }
 
 fn raster_from(ed: &Editor) -> Vec<u8> {
@@ -3072,6 +3303,18 @@ mod tests {
         let before = quantise_key(&cfg);
         cfg.palette = vec![crate::image::Rgba { r: 1, g: 2, b: 3, a: 255 }];
         assert_ne!(quantise_key(&cfg), before);
+    }
+
+    /// A click on a weak spot must land that spot in the middle of the pane.
+    #[test]
+    fn a_spot_lands_in_the_middle_of_the_pane() {
+        let pane = egui::vec2(200.0, 100.0);
+        let spot = (10.0f32, 5.0f32);
+        let zoom = 4.0f32;
+        let pan = pan_to_centre(pane, spot, zoom);
+        let on_screen = egui::vec2(spot.0, spot.1) * zoom + pan;
+        assert!((on_screen.x - pane.x / 2.0).abs() < 1e-4, "{on_screen:?}");
+        assert!((on_screen.y - pane.y / 2.0).abs() < 1e-4, "{on_screen:?}");
     }
 
     #[test]

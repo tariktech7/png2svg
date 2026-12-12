@@ -30,7 +30,8 @@ produce a thousand tiny polygons. png2svg is a single Windows program that:
 | **Select** | Click an area to select it. Scroll zooms around the pointer, and a right drag moves the picture (`Space`+drag and the middle button do the same). `Shift`+scroll grows or shrinks the selection. *Select holes* (`H`) adds every area that sits completely inside the selection — the specks a big field leaves behind — so one *Merge selection* or *Remove area* takes the whole field. |
 | **Clean** | Merge selection, remove an area, remove a colour, remove the background — each one really edits the pixels, not just the preview. |
 | **Preview** | Raster, overlay and vector view of the same buffer, so what you see is what the SVG contains. |
-| **Compare** | Original on the left, result on the right, with one zoom and one pan: scroll either pane and both move. Toggle with *Compare* or in the *View* menu. |
+| **Compare** | Original and result over one picture with a seam: drag the seam to wipe between them. *Split* shows two panes instead, with one zoom and one pan for both. Toggle with *Compare* or in the *View* menu. |
+| **Quality report** | *Quality* in the side panel measures how far the SVG strays from the picture: mean difference (`0` to `255`), the share of pixels that are clearly off, and the six worst 24 px cells. Click one of them and the view jumps to that place, at 3× or closer. |
 | **Clean up slivers** | `--despeckle N` absorbs colour islands of up to N pixels into the neighbouring colour before tracing, so no microscopic areas survive. |
 | **Drop the background** | `--remove-background` makes every area that touches the image edge transparent. The white *inside* a logo (letters, inner frame) stays, and so does a frame or outline around the picture — it only *surrounds* the picture instead of filling it. |
 | **Export** | `Ctrl+S`, or *Save as…* for a chosen path. |
