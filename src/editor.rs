@@ -223,6 +223,91 @@ impl Editor {
         out
     }
 
+    /// Which areas the selection closes in completely.
+    ///
+    /// A click selects one area, but a big field almost always carries small
+    /// islands inside it: specks from anti-aliasing, a stray pixel of another
+    /// colour, a bit of dirt. They are separate components even though they sit
+    /// inside the field, so they stay unselected and the user has to click each
+    /// one. This returns every unselected component that the selection blocks
+    /// off from the image edge: the fill below walks the *unselected* pixels in
+    /// from the border, and whatever it cannot reach is enclosed.
+    pub fn holes_inside(&self, sel: &[u32]) -> Vec<u32> {
+        let (w, h) = (self.width, self.height);
+        if w == 0 || h == 0 || sel.is_empty() {
+            return Vec::new();
+        }
+        let mut in_sel = vec![false; self.components.len()];
+        for &c in sel {
+            if (c as usize) < in_sel.len() {
+                in_sel[c as usize] = true;
+            }
+        }
+
+        // Flood fill the unselected pixels in from every edge pixel.
+        let mut reached = vec![false; w * h];
+        let mut stack: Vec<usize> = Vec::new();
+        {
+            let seed = |i: usize, stack: &mut Vec<usize>, reached: &mut Vec<bool>| {
+                let id = self.comp_of[i];
+                if !reached[i] && (id == NO_COMPONENT || !in_sel[id as usize]) {
+                    reached[i] = true;
+                    stack.push(i);
+                }
+            };
+            for x in 0..w {
+                seed(x, &mut stack, &mut reached);
+                seed((h - 1) * w + x, &mut stack, &mut reached);
+            }
+            for y in 0..h {
+                seed(y * w, &mut stack, &mut reached);
+                seed(y * w + w - 1, &mut stack, &mut reached);
+            }
+        }
+        while let Some(p) = stack.pop() {
+            let (x, y) = (p % w, p / w);
+            let visit = |nx: usize, ny: usize, stack: &mut Vec<usize>, reached: &mut Vec<bool>| {
+                    let q = ny * w + nx;
+                    if reached[q] {
+                        return;
+                    }
+                    let id = self.comp_of[q];
+                    if id != NO_COMPONENT && in_sel[id as usize] {
+                        return;
+                    }
+                    reached[q] = true;
+                    stack.push(q);
+                };
+            if x > 0 {
+                visit(x - 1, y, &mut stack, &mut reached);
+            }
+            if x + 1 < w {
+                visit(x + 1, y, &mut stack, &mut reached);
+            }
+            if y > 0 {
+                visit(x, y - 1, &mut stack, &mut reached);
+            }
+            if y + 1 < h {
+                visit(x, y + 1, &mut stack, &mut reached);
+            }
+        }
+
+        // Everything the fill never saw sits behind the selection.
+        let mut hole = vec![false; self.components.len()];
+        for (i, &r) in reached.iter().enumerate() {
+            if r {
+                continue;
+            }
+            let id = self.comp_of[i];
+            if id != NO_COMPONENT && !in_sel[id as usize] {
+                hole[id as usize] = true;
+            }
+        }
+        (0..hole.len() as u32)
+            .filter(|&i| hole[i as usize])
+            .collect()
+    }
+
     /// Edge-Fix: which components would one absorb-step take in next?
     ///
     /// The selection's frontier components are grouped by palette colour and
@@ -1237,6 +1322,46 @@ mod tests {
                 assert_eq!(marked, expected, "pixel ({x},{y})");
             }
         }
+    }
+
+    /// A click selects the field, not the specks inside it. "Select holes"
+    /// reaches those, and leaves anything that still touches the edge alone.
+    #[test]
+    fn holes_inside_finds_the_islands_a_field_encloses() {
+        let (w, h) = (9usize, 5usize);
+        let mut labels = vec![2i32; w * h];
+        for y in 1..4 {
+            for x in 1..8 {
+                labels[y * w + x] = 0;
+            }
+        }
+        // Two specks inside the black field.
+        labels[2 * w + 2] = 1;
+        labels[2 * w + 6] = 1;
+        // A channel of the background colour that cuts through the field from
+        // the top edge to the bottom edge: it sits inside the field but still
+        // reaches the border, so it is no hole.
+        for y in 0..4 {
+            labels[y * w + 4] = 2;
+        }
+        let ed = Editor::new(&quantized(labels, palette(), w, h));
+        let left = ed.component_at(1, 1).unwrap();
+        let right = ed.component_at(7, 1).unwrap();
+        assert_ne!(left, right, "the channel splits the field in two");
+
+        let holes = ed.holes_inside(&[left]);
+        assert_eq!(holes.len(), 1, "only the speck on the left side");
+        let speck = ed.component(holes[0]).unwrap();
+        assert_eq!(speck.label, 1);
+        assert_eq!((speck.bbox.x0, speck.bbox.y0), (2, 2));
+
+        // Both specks once the whole field is selected - and never the channel.
+        let holes = ed.holes_inside(&[left, right]);
+        assert_eq!(holes.len(), 2, "one speck per half");
+
+        // A speck encloses nothing, and an empty selection asks for nothing.
+        assert!(ed.holes_inside(&[ed.component_at(2, 2).unwrap()]).is_empty());
+        assert!(ed.holes_inside(&[]).is_empty());
     }
 
     /// End-to-end: quantise a real image, then edit it.

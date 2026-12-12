@@ -449,6 +449,39 @@ impl EditorApp {
     /// merging would change nothing, so the colour the selection shares most
     /// border with is used instead - that is what "merge this into its
     /// surroundings" means to the person clicking the button.
+    /// Add every area that sits completely inside the selection.
+    ///
+    /// A click grabs one field, but the specks inside it are their own
+    /// components and stay behind. One press of *Select holes* takes them all,
+    /// so a following *Merge selection* or *Remove area* acts on the whole
+    /// field at once.
+    fn select_holes(&mut self) {
+        if self.selection.is_empty() {
+            self.fail("Select an area first.".to_string());
+            return;
+        }
+        let Some(ed) = &self.editor else { return };
+        let holes = ed.holes_inside(&self.selection);
+        let pixels: usize = holes
+            .iter()
+            .filter_map(|&c| ed.component(c))
+            .map(|c| c.area)
+            .sum();
+        if holes.is_empty() {
+            self.note("Nothing sits completely inside the selection.".to_string());
+            return;
+        }
+        let count = holes.len();
+        self.selection.extend(holes);
+        self.selection.sort_unstable();
+        self.selection.dedup();
+        self.overlay_tex = None;
+        self.note(format!(
+            "Selected {} more area(s) inside the selection \u{00b7} {} pixels.",
+            count, pixels
+        ));
+    }
+
     fn merge_target(&self, selection: &[u32]) -> Option<i32> {
         let explicit = self.marked.or_else(|| self.seed_label());
         let ed = self.editor.as_ref()?;
@@ -1073,6 +1106,14 @@ impl EditorApp {
                 ui.close_menu();
             }
             if ui
+                .add_enabled(!self.selection.is_empty(), egui::Button::new("Select holes"))
+                .on_hover_text("Also select every area that sits inside the selection (H)")
+                .clicked()
+            {
+                self.select_holes();
+                ui.close_menu();
+            }
+            if ui
                 .add_enabled(!self.selection.is_empty(), egui::Button::new("Remove selection"))
                 .clicked()
             {
@@ -1257,6 +1298,15 @@ impl EditorApp {
                         .color(DIM),
                     );
                     ui.add_space(6.0);
+                    if ui
+                        .add_enabled(!self.selection.is_empty(), egui::Button::new("Select holes"))
+                        .on_hover_text(
+                            "Also select every area that sits completely inside the selection (H)",
+                        )
+                        .clicked()
+                    {
+                        self.select_holes();
+                    }
                     ui.horizontal(|ui| {
                         if ui
                             .add_enabled(!self.selection.is_empty(), egui::Button::new("Merge selection"))
@@ -1976,6 +2026,7 @@ impl EditorApp {
                         "Keys",
                         &[
                             ("M", "merge the selection"),
+                            ("H", "select the holes inside the selection"),
                             ("delete", "remove the selected areas"),
                             ("shift + delete", "remove the marked colour"),
                             ("ctrl + Z", "undo"),
@@ -2083,6 +2134,9 @@ impl EditorApp {
         }
         if ctx.input(|i| i.key_pressed(egui::Key::M)) {
             self.merge_selection();
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::H)) {
+            self.select_holes();
         }
         if ctx.input(|i| i.key_pressed(egui::Key::Delete)) {
             if shift {
