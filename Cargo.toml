@@ -6,7 +6,7 @@ rust-version = "1.70"
 description = "Fully local PNG/JPEG -> SVG vectorizer with a native editor window. No server, no account, no cloud."
 license = "MIT"
 authors = ["Tarik"]
-repository = "https://github.com/tarik/png2svg"
+repository = "https://github.com/tariktech7/png2svg"
 
 [[bin]]
 name = "png2svg"

@@ -34,18 +34,18 @@ tools.
 
 ## Install
 
-**Installer (recommended)** — `png2svg-setup.exe` from the releases page.
+**Installer (recommended)** — [`png2svg-setup.exe`](https://github.com/tariktech7/png2svg/releases/latest/download/png2svg-setup.exe).
 Per-user, no administrator rights, no console window. It installs to
 `%LOCALAPPDATA%\Programs\png2svg`, adds an *Open with* entry for `.png`, `.jpg`
 and `.jpeg`, and uninstalls from *Settings → Apps*.
 
-**Portable** — `png2svg-portable.zip`. Unzip anywhere and run `png2svg.exe`.
+**Portable** — [`png2svg-portable.zip`](https://github.com/tariktech7/png2svg/releases/latest/download/png2svg-portable.zip). Unzip anywhere and run `png2svg.exe`.
 Nothing is written outside the folder you export to.
 
 **From source**
 
 ```bash
-git clone https://github.com/tarik/png2svg
+git clone https://github.com/tariktech7/png2svg
 cd png2svg
 cargo build --release
 ```
