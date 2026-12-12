@@ -1,0 +1,552 @@
+//! Shared conversion pipeline: quantised labels -> SVG layers -> document.
+//!
+//! Both the batch converter (`png2svg file.png`) and the interactive editor
+//! (`png2svg serve file.png`) go through here, so the editor's live preview
+//! can never drift from what the command line would write.
+
+use crate::cli::{Config, FitMode};
+use crate::curve;
+use crate::image::Rgba;
+use crate::quantize::Quantized;
+use crate::svg::{self, Layer, Options as SvgOptions};
+
+/// Resample the source and rescale the pixel-based tolerances to match.
+///
+/// `--upscale` is a pure *quality* knob: the image is traced at N× and written
+/// at the original size, so the only thing that changes is how finely the
+/// boundary can be followed. That only holds if every tolerance measured in
+/// pixels grows with it — otherwise raising the factor would quietly change
+/// the look of the result as well, and `--upscale 2` would no longer be "the
+/// same conversion, done more carefully".
+///
+/// Batch and editor both go through here, so they cannot drift apart.
+pub fn prepare(img: &crate::image::Image, cfg: &Config) -> (crate::image::Image, Config) {
+    let mut out = img.clone();
+    let mut c = cfg.clone();
+
+    // Denoise first: it works in source pixels, and doing it before the
+    // resample means the blur radius does not depend on the upscale factor.
+    if cfg.denoise > 0.0 {
+        out = crate::resample::blur(&out, cfg.denoise);
+    }
+
+    let f = cfg.upscale.max(1);
+    if f > 1 {
+        let ff = f as f64;
+        out = crate::resample::upscale(&out, f);
+        // The viewBox grows by f; dividing the output scale keeps the physical
+        // size (and the `width`/`height` attributes) exactly where they were.
+        c.scale /= ff;
+        c.length_threshold *= ff;
+        c.fit_error *= ff;
+        c.tolerance *= ff;
+        // 0 means "keep the curves", so it must stay 0 rather than scale to 0.
+        if c.flatness > 0.0 {
+            c.flatness *= ff;
+        }
+        // An area grows with the square of the linear factor.
+        c.min_area *= ff * ff;
+    }
+    // Idempotent: preparing an already prepared pair must not resample or
+    // blur a second time.
+    c.upscale = 1;
+    c.denoise = 0.0;
+    (out, c)
+}
+
+/// Geometry statistics for a rendered document. The editor shows these live so
+/// a slider change can be judged by a number as well as by eye.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Geometry {
+    pub rings: usize,
+    pub segments: usize,
+    pub mean_kink_deg: f64,
+    pub worst_kink_deg: f64,
+    pub self_crossings: usize,
+    /// Rings left out of the statistics because they are just the canvas
+    /// border (whose four intentional 90° corners would dominate everything).
+    pub excluded: usize,
+}
+
+/// Trace one mask per palette entry into SVG layers, straight from a label map.
+///
+/// The editor edits the label map in place and renders through here, so it
+/// never has to clone it.
+pub fn build_layers_from(
+    labels: &[i32],
+    palette: &[Rgba],
+    w: usize,
+    h: usize,
+    cfg: &Config,
+) -> Vec<Layer> {
+    let mut buckets: Vec<Vec<u32>> = vec![Vec::new(); palette.len()];
+    for (i, &l) in labels.iter().enumerate() {
+        if l >= 0 && (l as usize) < buckets.len() {
+            buckets[l as usize].push(i as u32);
+        }
+    }
+
+    let fit = cfg.fit_params();
+    let mut layers = Vec::new();
+    for (pi, color) in palette.iter().enumerate() {
+        if buckets[pi].is_empty() {
+            continue;
+        }
+        let mut mask = vec![false; w * h];
+        for &i in &buckets[pi] {
+            mask[i as usize] = true;
+        }
+
+        let rings: Vec<svg::Ring> = match cfg.fit {
+            FitMode::Spline => crate::trace::trace_mask_spline(&mask, w, h, &fit, cfg.min_area)
+                .into_iter()
+                .map(svg::Ring::Cubic)
+                .collect(),
+            FitMode::Polygon => {
+                crate::trace::trace_mask(&mask, w, h, cfg.tolerance, cfg.smooth, cfg.min_area)
+                    .into_iter()
+                    .map(svg::Ring::Polygon)
+                    .collect()
+            }
+        };
+
+        if rings.is_empty() {
+            continue;
+        }
+        layers.push(Layer {
+            color: *color,
+            rings,
+        });
+    }
+    layers
+}
+
+/// Ring and segment counts for the report: `(rings, segments)` where a segment
+/// is a vertex in polygon mode and a cubic curve in spline mode.
+pub fn geometry_counts(layers: &[Layer]) -> (usize, usize) {
+    let mut rings = 0usize;
+    let mut segments = 0usize;
+    for l in layers {
+        for r in &l.rings {
+            rings += 1;
+            match r {
+                svg::Ring::Polygon(p) => segments += p.len(),
+                svg::Ring::Cubic(c) => segments += c.len(),
+            }
+        }
+    }
+    (rings, segments)
+}
+
+/// Bounding box of a ring, as `(minx, miny, maxx, maxy)`.
+fn ring_bbox(r: &svg::Ring) -> (f64, f64, f64, f64) {
+    let mut bb = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+    let mut visit = |x: f64, y: f64| {
+        bb.0 = bb.0.min(x);
+        bb.1 = bb.1.min(y);
+        bb.2 = bb.2.max(x);
+        bb.3 = bb.3.max(y);
+    };
+    match r {
+        svg::Ring::Polygon(p) => {
+            for q in p {
+                visit(q.0, q.1);
+            }
+        }
+        svg::Ring::Cubic(c) => {
+            for k in c {
+                for q in k {
+                    visit(q.x, q.y);
+                }
+            }
+        }
+    }
+    bb
+}
+
+/// True when a ring is just the canvas border. The background layer of an
+/// opaque image is always a full-canvas rectangle with 90° corners; counting it
+/// would drown out every other measurement with intentional corners.
+pub fn is_canvas_border(r: &svg::Ring, w: usize, h: usize) -> bool {
+    let (x0, y0, x1, y1) = ring_bbox(r);
+    x0 <= 0.5 && y0 <= 0.5 && x1 >= w as f64 - 0.5 && y1 >= h as f64 - 0.5
+}
+
+/// Measure a rendered document.
+///
+/// `kink` is the direction change per pixel of arc length, sampled uniformly.
+/// The mean says how smooth the outline is overall; the worst single kink is
+/// what the eye sees as a facet, because a polygon turns by its whole corner
+/// angle inside one pixel step. `self-crossings` counts places where a fitted
+/// ring loops through itself, the artifact the handle-retraction pass exists to
+/// prevent.
+pub fn analyse(layers: &[Layer], w: usize, h: usize) -> Geometry {
+    let (rings, segments) = geometry_counts(layers);
+    let mut g = Geometry {
+        rings,
+        segments,
+        ..Default::default()
+    };
+
+    let mut mean_sum = 0.0f64;
+    let mut mean_n = 0usize;
+    for l in layers {
+        for r in &l.rings {
+            if is_canvas_border(r, w, h) {
+                g.excluded += 1;
+                continue;
+            }
+            match r {
+                svg::Ring::Cubic(c) => {
+                    let (mean, max) = curve::cubic_kink(c, 1.0);
+                    mean_sum += mean;
+                    mean_n += 1;
+                    g.worst_kink_deg = g.worst_kink_deg.max(max);
+                    g.self_crossings += curve::count_self_intersections(c, 8);
+                }
+                svg::Ring::Polygon(p) => {
+                    let pts: Vec<curve::Pt> = p.iter().map(|&q| curve::Pt::from(q)).collect();
+                    let (mean, max) = curve::polyline_kink(&pts, 1.0);
+                    mean_sum += mean;
+                    mean_n += 1;
+                    g.worst_kink_deg = g.worst_kink_deg.max(max);
+                }
+            }
+        }
+    }
+    g.mean_kink_deg = if mean_n > 0 {
+        mean_sum / mean_n as f64
+    } else {
+        0.0
+    };
+    g
+}
+
+/// Render the whole document and return it together with its layers.
+pub fn render(q: &Quantized, cfg: &Config, title: Option<&str>) -> (String, Vec<Layer>) {
+    render_from(&q.labels, &q.palette, q.width, q.height, cfg, title)
+}
+
+/// As [`render`], but straight from a label map.
+pub fn render_from(
+    labels: &[i32],
+    palette: &[Rgba],
+    w: usize,
+    h: usize,
+    cfg: &Config,
+    title: Option<&str>,
+) -> (String, Vec<Layer>) {
+    let layers = build_layers_from(labels, palette, w, h, cfg);
+    let opts = SvgOptions {
+        width: w,
+        height: h,
+        precision: cfg.precision,
+        include_size: cfg.include_size,
+        scale: cfg.scale,
+        background: cfg.background,
+        optimize: cfg.optimize,
+    };
+    (svg::render(&layers, &opts, title), layers)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::image::{Image, Rgba};
+    use crate::quantize::{self, Mode, Options as QOptions};
+    use crate::trace::Point;
+
+    /// Colour reduction that keeps exact colours (small palettes, no k-means
+    /// drift), so a synthetic image's regions survive conversion untouched.
+    fn qopts() -> QOptions {
+        QOptions {
+            mode: Mode::Color,
+            colors: 8,
+            alpha_threshold: 8,
+            bw_threshold: 128.0,
+            fg: None,
+            kmeans_iterations: 0,
+            ..QOptions::default()
+        }
+    }
+
+    /// Polygon backend with tolerance 0: the traced rings stay the exact
+    /// pixel-lattice outlines, so geometry assertions are exact.
+    fn cfg_polygon() -> Config {
+        Config {
+            fit: FitMode::Polygon,
+            tolerance: 0.0,
+            smooth: 0,
+            ..Config::default()
+        }
+    }
+
+    fn img(w: usize, h: usize, paint: impl Fn(usize, usize) -> Rgba) -> Image {
+        let mut image = Image::blank(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                image.set(x, y, paint(x, y));
+            }
+        }
+        image
+    }
+
+    /// Image -> labels -> SVG, the whole conversion path.
+    fn convert(image: &Image, cfg: &Config) -> (String, Vec<Layer>) {
+        let q = quantize::quantize(image, &qopts());
+        render(&q, cfg, None)
+    }
+
+    fn layer_of<'a>(layers: &'a [Layer], color: Rgba) -> Option<&'a Layer> {
+        layers.iter().find(|l| l.color == color)
+    }
+
+    fn fill_count(svg: &str) -> usize {
+        svg.matches("fill=\"").count()
+    }
+
+    fn poly_points(ring: &svg::Ring) -> &[Point] {
+        match ring {
+            svg::Ring::Polygon(p) => p,
+            svg::Ring::Cubic(_) => panic!("expected a polygon ring"),
+        }
+    }
+
+    /// The tracer's own duplicate rule (same length, every point of a rotation
+    /// within 0.5 px): end behaviour proof that no contour is emitted twice.
+    fn coincide(a: &[Point], b: &[Point]) -> bool {
+        if a.len() != b.len() {
+            return false;
+        }
+        (0..b.len()).any(|start| {
+            a.iter().enumerate().all(|(i, &(x1, y1))| {
+                let (x2, y2) = b[(start + i) % b.len()];
+                (x1 - x2).abs() <= 0.5 && (y1 - y2).abs() <= 0.5
+            })
+        })
+    }
+
+    fn assert_unique_rings(layer: &Layer) {
+        for (i, r1) in layer.rings.iter().enumerate() {
+            for (j, r2) in layer.rings.iter().enumerate().skip(i + 1) {
+                assert!(
+                    !coincide(poly_points(r1), poly_points(r2)),
+                    "rings {} and {} of layer {} are duplicates",
+                    i,
+                    j,
+                    layer.color.to_hex()
+                );
+            }
+        }
+    }
+
+    /// §7 end behaviour: salt-and-pepper specks must not survive as islands.
+    /// The rendered document must contain exactly one fill — the solid field —
+    /// no matter how many stray pixels the source has.
+    #[test]
+    fn end_to_end_specks_do_not_survive_as_islands() {
+        let (w, h) = (40usize, 40usize);
+        let speck = Rgba::new(240, 10, 10, 255);
+        let image = img(w, h, |x, y| {
+            if [(5, 5), (20, 12), (33, 30), (10, 35), (37, 7)].contains(&(x, y)) {
+                speck
+            } else {
+                Rgba::new(50, 100, 150, 255)
+            }
+        });
+        // Default settings, default (spline) backend: the real end-to-end path.
+        let (svg, layers) = convert(&image, &Config::default());
+        assert_eq!(
+            layers.len(),
+            1,
+            "isolated specks must not survive as islands: {:?}",
+            layers.iter().map(|l| l.color.to_hex()).collect::<Vec<_>>()
+        );
+        assert_eq!(fill_count(&svg), 1, "exactly one fill expected:\n{}", svg);
+        assert!(svg.contains("#326496"), "the field colour must survive:\n{}", svg);
+    }
+
+    /// §5 end behaviour: an isolated soft-alpha pixel must collapse into the
+    /// surrounding region instead of becoming its own colour and path.
+    #[test]
+    fn end_to_end_soft_alpha_pixel_collapses_into_its_region() {
+        let image = img(20, 20, |x, y| {
+            if (x, y) == (10, 10) {
+                Rgba::new(0, 0, 0, 128) // half-transparent speck inside the field
+            } else {
+                Rgba::new(200, 30, 30, 255)
+            }
+        });
+        let (svg, layers) = convert(&image, &Config::default());
+        assert_eq!(layers.len(), 1, "soft pixel must join the field: {:?}", layers.len());
+        assert_eq!(fill_count(&svg), 1);
+    }
+
+    /// §3 end behaviour: a 1-px line survives a `min_area` far above its own
+    /// area, and survives it with its raster geometry intact (1 px wide, full
+    /// length) — the elongated rescue in `keep_ring`, end to end.
+    #[test]
+    fn end_to_end_one_pixel_line_survives_above_min_area() {
+        let line = Rgba::new(10, 10, 10, 255);
+        let (w, h) = (34usize, 7usize);
+        let mut cfg = cfg_polygon();
+        cfg.min_area = 40.0; // the line's area is 30, its perimeter 62
+
+        let image = img(w, h, |x, y| if y == 3 && (2..32).contains(&x) { line } else { Rgba::new(240, 240, 240, 255) });
+        let (_svg, layers) = convert(&image, &cfg);
+
+        let black = layer_of(&layers, line).expect("1-px line must survive min_area 40");
+        assert_eq!(black.rings.len(), 1, "one staircase contour");
+        assert_unique_rings(black);
+        let bb = ring_bbox(&black.rings[0]);
+        assert!((bb.0 - 2.0).abs() < 1e-9 && (bb.2 - 32.0).abs() < 1e-9, "x span {:?}", bb);
+        assert!((bb.1 - 3.0).abs() < 1e-9 && (bb.3 - 4.0).abs() < 1e-9, "1 px tall: {:?}", bb);
+
+        // Control: a 2x2 blob has the same failure mode as a speck (its
+        // perimeter cannot clear min_area) and must not produce a layer.
+        let blob = img(w, h, |x, y| {
+            if (20..22).contains(&x) && (4..6).contains(&y) {
+                line
+            } else {
+                Rgba::new(240, 240, 240, 255)
+            }
+        });
+        let (_svg, layers) = convert(&blob, &cfg);
+        assert!(
+            layer_of(&layers, line).is_none(),
+            "2x2 blob must be dropped under min_area 40"
+        );
+    }
+
+    /// §9 end behaviour: several shapes of one colour — including one with a
+    /// hole — must render as exactly one ring per contour.  No contour may be
+    /// emitted twice, on any layer.
+    #[test]
+    fn end_to_end_shapes_keep_holes_without_doubling_rings() {
+        let blue = Rgba::new(20, 60, 200, 255);
+        let (w, h) = (60usize, 60usize);
+        let image = img(w, h, |x, y| {
+            let square_a = (4..12).contains(&x) && (4..12).contains(&y);
+            let square_b = (20..28).contains(&x) && (4..12).contains(&y);
+            let ring_outer = (4..20).contains(&x) && (20..36).contains(&y);
+            let ring_hole = (8..16).contains(&x) && (24..32).contains(&y);
+            if square_a || square_b || (ring_outer && !ring_hole) {
+                blue
+            } else {
+                Rgba::new(240, 240, 240, 255)
+            }
+        });
+        let (svg, layers) = convert(&image, &cfg_polygon());
+
+        let blue_layer = layer_of(&layers, blue).expect("blue layer must exist");
+        // two squares + annulus outer + annulus hole = exactly four contours.
+        assert_eq!(blue_layer.rings.len(), 4, "blue contours: {}", blue_layer.rings.len());
+        assert_unique_rings(blue_layer);
+
+        // The background keeps its own canvas border plus one hole per blue
+        // footprint, plus the island inside the annulus hole (a separate
+        // connected component of the background mask) — and none of them
+        // doubled either.
+        let bg = layer_of(&layers, Rgba::new(240, 240, 240, 255)).expect("background layer");
+        assert_eq!(bg.rings.len(), 5, "background contours: {}", bg.rings.len());
+        assert_unique_rings(bg);
+
+        // The document itself carries both colours and nothing else.
+        assert_eq!(fill_count(&svg), 2);
+        assert!(svg.contains("#143cc8") && svg.contains("#f0f0f0"));
+    }
+
+    /// §9 cross-region measurement, pinned: exact coincidences between
+    /// different-coloured regions *do* occur — 27 pairs across the fixture
+    /// set, every one of them the hole boundary of one colour exactly
+    /// matching the island boundary of the colour inside that hole.  Both
+    /// rings are semantically required: drop the hole ring and the ring shape
+    /// fills its hole; drop the island ring and the island disappears.  That
+    /// is why `dedupe_rings` deliberately stays intra-region.
+    #[test]
+    fn cross_region_coincidences_are_required_not_redundant() {
+        let blue = Rgba::new(20, 60, 200, 255);
+        let white = Rgba::new(240, 240, 240, 255);
+        let (w, h) = (24usize, 24usize);
+        let image = img(w, h, |x, y| {
+            let in_ring = (2..22).contains(&x) && (2..22).contains(&y)
+                && !((5..19).contains(&x) && (5..19).contains(&y));
+            if in_ring {
+                blue
+            } else {
+                white
+            }
+        });
+        let (svg, layers) = convert(&image, &cfg_polygon());
+
+        let blue_layer = layer_of(&layers, blue).expect("blue layer");
+        let white_layer = layer_of(&layers, white).expect("background layer");
+        assert_eq!(blue_layer.rings.len(), 2, "donut: outer + hole contour");
+        assert_eq!(
+            white_layer.rings.len(),
+            3,
+            "background: canvas + annulus footprint + island"
+        );
+
+        let hole = blue_layer
+            .rings
+            .iter()
+            .find(|r| !is_canvas_border(r, w, h))
+            .expect("hole ring");
+        let island = white_layer
+            .rings
+            .iter()
+            .find(|r| !is_canvas_border(r, w, h))
+            .expect("island ring");
+        // The two contours are exactly coincident across the region boundary...
+        assert!(
+            coincide(poly_points(hole), poly_points(island)),
+            "expected an exact cross-region coincidence (hole vs island)"
+        );
+        // ...and each colour still carries its own closed boundary, because
+        // evenodd needs every hole/island obligation on its own path.
+        assert!(svg.contains("#143cc8"), "blue keeps its path");
+        assert!(svg.contains("#f0f0f0"), "background keeps its path");
+        assert_eq!(svg.matches('M').count(), 5, "five subpaths in total");
+    }
+
+    #[test]
+    fn prepare_without_quality_flags_changes_nothing() {
+        let image = img(6, 4, |x, _| Rgba::new(x as u8 * 10, 0, 0, 255));
+        let cfg = Config::default();
+        let (out, c) = prepare(&image, &cfg);
+        assert_eq!((out.width, out.height), (6, 4));
+        assert_eq!(out.pixels, image.pixels);
+        assert_eq!(c.scale, cfg.scale);
+        assert_eq!(c.min_area, cfg.min_area);
+    }
+
+    #[test]
+    fn prepare_upscales_the_trace_but_keeps_the_output_size() {
+        let image = img(6, 4, |x, _| Rgba::new(x as u8 * 10, 0, 0, 255));
+        let mut cfg = Config::default();
+        cfg.upscale = 3;
+        cfg.min_area = 4.0;
+        cfg.length_threshold = 5.0;
+        cfg.fit_error = 7.0;
+        let (out, c) = prepare(&image, &cfg);
+
+        assert_eq!((out.width, out.height), (18, 12), "traced at 3x");
+        // viewBox grows by 3, scale shrinks by 3: the written size is unchanged.
+        assert!((c.scale - 1.0 / 3.0).abs() < 1e-12);
+        assert_eq!(c.length_threshold, 15.0);
+        assert_eq!(c.fit_error, 21.0);
+        assert_eq!(c.min_area, 36.0, "area grows with the square");
+        assert_eq!(c.upscale, 1, "prepare must be idempotent");
+    }
+
+    #[test]
+    fn prepare_denoise_does_not_blur_twice() {
+        let image = img(8, 8, |x, y| Rgba::new((x * 20) as u8, (y * 20) as u8, 0, 255));
+        let mut cfg = Config::default();
+        cfg.denoise = 2.0;
+        let (once, c) = prepare(&image, &cfg);
+        let (twice, _) = prepare(&once, &c);
+        assert_eq!(once.pixels, twice.pixels, "second prepare must be a no-op");
+    }
+}

@@ -1,0 +1,1750 @@
+//! Native editor window.
+//!
+//! One process, one window: no HTTP server, no helper scripts, no browser. The
+//! engine is unchanged - `quantize`, `trace`, `curve`, `editor`, `pipeline` and
+//! `svg` do exactly what the command line does, so the window and `png2svg
+//! convert` produce the same document from the same label map.
+//!
+//! The window shows the result of the *vector* pipeline, not just the
+//! quantised raster: every layer's rings are rasterised here (`rasterize`)
+//! with the same even-odd rule the SVG uses. What you see in "Vector" is what
+//! the file contains.
+
+use std::path::{Path, PathBuf};
+
+use eframe::egui;
+
+use crate::cli::Config;
+use crate::curve::Cubic;
+use crate::editor::{Editor, Expand};
+use crate::image::Image;
+use crate::pipeline::Geometry;
+use crate::svg::{Layer, Ring};
+
+// ------------------------------------------------------------------ palette ----
+
+const BG: egui::Color32 = egui::Color32::from_rgb(16, 18, 22);
+const PANEL: egui::Color32 = egui::Color32::from_rgb(24, 27, 33);
+const CARD: egui::Color32 = egui::Color32::from_rgb(31, 35, 42);
+const LINE: egui::Color32 = egui::Color32::from_rgb(45, 50, 60);
+const TEXT: egui::Color32 = egui::Color32::from_rgb(226, 231, 238);
+const DIM: egui::Color32 = egui::Color32::from_rgb(138, 147, 160);
+const ACCENT: egui::Color32 = egui::Color32::from_rgb(86, 156, 255);
+const WARN: egui::Color32 = egui::Color32::from_rgb(255, 138, 76);
+const DANGER: egui::Color32 = egui::Color32::from_rgb(255, 107, 107);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tool {
+    Select,
+    Circle,
+    EdgeFix,
+    Remove,
+}
+
+impl Tool {
+    fn label(self) -> &'static str {
+        match self {
+            Tool::Select => "Select",
+            Tool::Circle => "Circle colour",
+            Tool::EdgeFix => "Edge-Fix",
+            Tool::Remove => "Remove",
+        }
+    }
+    fn glyph(self) -> &'static str {
+        // Plain letters: the default font has no icon glyphs, and a box glyph
+        // in a tool rail is worse than a letter that matches the shortcut.
+        match self {
+            Tool::Select => "V",
+            Tool::Circle => "B",
+            Tool::EdgeFix => "E",
+            Tool::Remove => "X",
+        }
+    }
+    fn hint(self) -> &'static str {
+        match self {
+            Tool::Select => "Click an area, scroll to grow it. Shift+scroll takes small fragments.",
+            Tool::Circle => "Pick a palette colour, then click to add matching areas in a circle.",
+            Tool::EdgeFix => "Scroll absorbs the smallest frontier colour first.",
+            Tool::Remove => "Delete removes the selection, Shift+Delete the marked colour.",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ViewMode {
+    Raster,
+    Overlay,
+    Vector,
+}
+
+impl ViewMode {
+    fn label(self) -> &'static str {
+        match self {
+            ViewMode::Raster => "Raster",
+            ViewMode::Overlay => "Overlay",
+            ViewMode::Vector => "Vector",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WheelMode {
+    Touching,
+    Fragments,
+}
+
+pub struct EditorApp {
+    input: Option<PathBuf>,
+    /// Untouched source pixels; a re-trace starts from here.
+    original: Option<Image>,
+    /// Prepared pixels (upscale/denoise applied), what the label map came from.
+    source: Option<Image>,
+    /// Trace settings as given on the command line, before prepare() edits them.
+    base_cfg: Config,
+    cfg: Config,
+    editor: Option<Editor>,
+    svg: String,
+    geometry: Geometry,
+
+    view: ViewMode,
+    tool: Tool,
+    wheel_mode: WheelMode,
+    multi_select: bool,
+    brush_label: Option<i32>,
+
+    selection: Vec<u32>,
+    seed: Option<u32>,
+    growth: Vec<Vec<u32>>,
+
+    zoom: f32,
+    pan: egui::Vec2,
+    fit_pending: bool,
+
+    raster_buf: Vec<u8>,
+    vector_buf: Vec<u8>,
+    overlay_buf: Vec<u8>,
+
+    raster_tex: Option<egui::TextureHandle>,
+    vector_tex: Option<egui::TextureHandle>,
+    overlay_tex: Option<egui::TextureHandle>,
+
+    marked: Option<i32>,
+    status: String,
+    warn: Option<String>,
+    upscale: u32,
+    denoise: f64,
+    fold_n: usize,
+    show_help: bool,
+    show_about: bool,
+    window_title: String,
+    show_preview: bool,
+    dark: bool,
+    last_ms: u128,
+}
+
+impl EditorApp {
+    fn new(cc: &eframe::CreationContext<'_>, input: Option<PathBuf>) -> Self {
+        apply_style(&cc.egui_ctx, true);
+        let mut app = EditorApp {
+            input: None,
+            original: None,
+            source: None,
+            base_cfg: Config::default(),
+            cfg: Config::default(),
+            editor: None,
+            svg: String::new(),
+            geometry: Geometry::default(),
+            view: ViewMode::Raster,
+            tool: Tool::Select,
+            wheel_mode: WheelMode::Touching,
+            multi_select: false,
+            brush_label: None,
+            selection: Vec::new(),
+            seed: None,
+            growth: Vec::new(),
+            zoom: 1.0,
+            pan: egui::Vec2::ZERO,
+            fit_pending: true,
+            raster_buf: Vec::new(),
+            vector_buf: Vec::new(),
+            overlay_buf: Vec::new(),
+            raster_tex: None,
+            vector_tex: None,
+            overlay_tex: None,
+            marked: None,
+            status: "Open a PNG or JPEG to begin.".to_string(),
+            warn: None,
+            upscale: 1,
+            denoise: 0.0,
+            fold_n: 5,
+            show_help: false,
+            show_about: false,
+            window_title: String::new(),
+            show_preview: true,
+            dark: true,
+            last_ms: 0,
+        };
+        if let Some(path) = input {
+            app.load(&path);
+        }
+        app
+    }
+
+    // ------------------------------------------------------------- document ----
+
+    fn load(&mut self, path: &Path) {
+        let bytes = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(e) => {
+                self.fail(format!("Cannot read {}: {}", path.display(), e));
+                return;
+            }
+        };
+        let image = match crate::decode::decode_image(&bytes) {
+            Ok(i) => i,
+            Err(e) => {
+                self.fail(format!("Not a PNG or JPEG: {}", e));
+                return;
+            }
+        };
+        self.original = Some(image.clone());
+        self.input = Some(path.to_path_buf());
+        self.base_cfg = self.cfg.clone();
+        self.rebuild_from(&image);
+        self.fit_pending = true;
+        self.status = format!(
+            "{} \u{00b7} {} x {}",
+            path.file_name().unwrap_or_default().to_string_lossy(),
+            image.width,
+            image.height
+        );
+    }
+
+    /// Full rebuild from source pixels: prepare -> quantise -> render.
+    fn rebuild_from(&mut self, image: &Image) {
+        let started = std::time::Instant::now();
+        let mut cfg = self.base_cfg.clone();
+        cfg.upscale = self.upscale;
+        cfg.denoise = self.denoise;
+        let (source, prepared_cfg) = crate::pipeline::prepare(image, &cfg);
+        let colors = prepared_cfg.colors.clamp(2, 254);
+        let q = crate::quantize::quantize(&source, &prepared_cfg.qopts(colors));
+        self.editor = Some(Editor::new(&q));
+        self.source = Some(source);
+        self.cfg = prepared_cfg;
+        self.selection.clear();
+        self.seed = None;
+        self.growth.clear();
+        self.marked = None;
+        self.render();
+        self.last_ms = started.elapsed().as_millis();
+    }
+
+    fn requantize(&mut self, colors: usize) {
+        let Some(source) = self.source.clone() else { return };
+        let started = std::time::Instant::now();
+        let q = crate::quantize::quantize(&source, &self.cfg.qopts(colors));
+        self.editor = Some(Editor::new(&q));
+        self.cfg.colors = colors;
+        self.selection.clear();
+        self.seed = None;
+        self.growth.clear();
+        self.marked = None;
+        self.render();
+        self.last_ms = started.elapsed().as_millis();
+    }
+
+    /// Re-trace the label map into SVG, raster and vector preview.
+    fn render(&mut self) {
+        let Some(ed) = &self.editor else { return };
+        let title = self
+            .input
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned());
+        let (svg, layers) = crate::pipeline::render_from(
+            &ed.labels,
+            &ed.palette,
+            ed.width,
+            ed.height,
+            &self.cfg,
+            title.as_deref(),
+        );
+        self.geometry = crate::pipeline::analyse(&layers, ed.width, ed.height);
+        self.svg = svg;
+        self.raster_buf = raster_from(ed);
+        self.vector_buf = rasterize_layers(&layers, ed.width, ed.height);
+        self.raster_tex = None;
+        self.vector_tex = None;
+        self.overlay_tex = None;
+    }
+
+    fn fail(&mut self, message: String) {
+        self.warn = Some(message.clone());
+        self.status = message;
+    }
+
+    fn note(&mut self, message: impl Into<String>) {
+        self.status = message.into();
+        self.warn = None;
+    }
+
+    // ------------------------------------------------------------ selection ----
+
+    fn select_at(&mut self, x: usize, y: usize, add: bool, toggle: bool) {
+        let Some(ed) = &self.editor else { return };
+        let Some(id) = ed.component_at(x, y) else {
+            if !add && !toggle {
+                self.selection.clear();
+                self.seed = None;
+                self.growth.clear();
+                self.overlay_tex = None;
+            }
+            return;
+        };
+        let label = ed.component(id).map(|c| c.label).unwrap_or(-1);
+
+        if toggle {
+            if let Some(pos) = self.selection.iter().position(|&c| c == id) {
+                self.selection.remove(pos);
+            } else {
+                                let hits = self.circle_hits(label, x as f64 + 0.5, y as f64 + 0.5);
+                        self.selection.extend(hits);
+            }
+        } else if add || self.multi_select {
+            if !self.selection.contains(&id) {
+                self.selection.push(id);
+            }
+        } else {
+            self.selection.clear();
+            self.selection.push(id);
+        }
+        if self.seed.is_none() {
+            self.seed = Some(id);
+        }
+        self.marked = Some(label);
+        self.growth.clear();
+        self.selection.sort_unstable();
+        self.selection.dedup();
+        self.overlay_tex = None;
+    }
+
+    fn circle_hits(&mut self, label: i32, cx: f64, cy: f64) -> Vec<u32> {
+        let Some(ed) = &self.editor else {
+            return Vec::new();
+        };
+        let radius = (self.brush_radius() as f64).max(1.0);
+        ed.components_with_label_in_circle(label, cx, cy, radius)
+    }
+
+    fn brush_radius(&self) -> u32 {
+        12
+    }
+
+    fn grow(&mut self, rings: usize, shift: bool) {
+        let Some(ed) = &self.editor else { return };
+        if self.selection.is_empty() {
+            return;
+        }
+        let mode = match (self.wheel_mode, shift) {
+            (WheelMode::Fragments, false) | (WheelMode::Touching, true) => Expand::FragmentsOnly,
+            _ => Expand::Touching,
+        };
+        if self.tool == Tool::EdgeFix {
+            let focus = self.selection.iter().filter_map(|&c| ed.component(c)).last().map(|c| {
+                (
+                    (c.bbox.x0 + c.bbox.x1) as f64 / 2.0,
+                    (c.bbox.y0 + c.bbox.y1) as f64 / 2.0,
+                )
+            });
+            let next = ed.edge_fix_frontier(&self.selection, focus);
+            if !next.is_empty() {
+                for id in next {
+                    if !self.selection.contains(&id) {
+                        self.selection.push(id);
+                    }
+                }
+                self.selection.sort_unstable();
+                self.overlay_tex = None;
+            }
+            return;
+        }
+        let seed_area = self
+            .seed
+            .and_then(|c| ed.component(c))
+            .map(|c| c.area)
+            .unwrap_or(1);
+        if rings > 0 {
+            self.growth.push(self.selection.clone());
+            let grown = ed.grow(&self.selection, rings, mode, seed_area);
+            if grown.len() > self.selection.len() {
+                self.selection = grown;
+                self.overlay_tex = None;
+            } else {
+                self.growth.pop();
+            }
+        } else if let Some(prev) = self.growth.pop() {
+            self.selection = prev;
+            self.overlay_tex = None;
+        }
+    }
+
+    fn seed_label(&self) -> Option<i32> {
+        self.seed
+            .and_then(|c| self.editor.as_ref().and_then(|e| e.component(c)))
+            .map(|c| c.label)
+    }
+
+    // ---------------------------------------------------------------- edits ----
+
+    fn merge_selection(&mut self) {
+        let target = self
+            .marked
+            .or_else(|| self.seed_label())
+            .unwrap_or(-1);
+        let Some(ed) = &mut self.editor else { return };
+        if self.selection.is_empty() {
+            self.fail("Nothing is selected.".to_string());
+            return;
+        }
+        if target < 0 {
+            self.fail("Click a palette colour to choose the merge target.".to_string());
+            return;
+        }
+        match ed.merge(&self.selection, target) {
+            Ok(()) => {
+                self.selection.clear();
+                self.seed = None;
+                self.growth.clear();
+                self.render();
+                self.note("Merged the selection.");
+            }
+            Err(e) => self.fail(e),
+        }
+    }
+
+    fn remove_selection(&mut self) {
+        let Some(ed) = &mut self.editor else { return };
+        if self.selection.is_empty() {
+            self.fail("Nothing is selected.".to_string());
+            return;
+        }
+        let sel = self.selection.clone();
+        match ed.remove_components(&sel) {
+            Ok(0) => self.fail("Nothing to remove.".to_string()),
+            Ok(n) => {
+                self.selection.clear();
+                self.seed = None;
+                self.growth.clear();
+                self.render();
+                self.note(format!("Removed {} pixels \u{2014} now transparent.", n));
+            }
+            Err(e) => self.fail(e),
+        }
+    }
+
+    fn remove_colour(&mut self) {
+        let Some(label) = self.marked.or_else(|| self.seed_label()) else {
+            self.fail("Click a palette colour first.".to_string());
+            return;
+        };
+        let Some(ed) = &mut self.editor else { return };
+        match ed.remove_label(label) {
+            Ok(0) => self.fail("This colour has no pixels left.".to_string()),
+            Ok(n) => {
+                self.selection.clear();
+                self.seed = None;
+                self.growth.clear();
+                self.render();
+                self.note(format!("Removed {} pixels of that colour.", n));
+            }
+            Err(e) => self.fail(e),
+        }
+    }
+
+    fn remove_background(&mut self) {
+        let Some(ed) = &mut self.editor else { return };
+        let targets = ed.border_components();
+        if targets.is_empty() {
+            self.fail("No area touches the image edge.".to_string());
+            return;
+        }
+        match ed.remove_components(&targets) {
+            Ok(0) => self.fail("Nothing to remove.".to_string()),
+            Ok(n) => {
+                self.selection.clear();
+                self.seed = None;
+                self.growth.clear();
+                self.render();
+                self.note(format!(
+                    "Removed the background ({} pixels at the image edge).",
+                    n
+                ));
+            }
+            Err(e) => self.fail(e),
+        }
+    }
+
+    fn fold(&mut self) {
+        let n = self.fold_n;
+        let Some(ed) = &mut self.editor else { return };
+        let areas = ed.label_areas();
+        let used = areas.iter().filter(|&&a| a > 0).count();
+        if used <= n || n < 2 {
+            self.fail("That is already the number of colours.".to_string());
+            return;
+        }
+        let mut order: Vec<usize> = (0..areas.len()).filter(|&i| areas[i] > 0).collect();
+        order.sort_unstable_by(|&a, &b| areas[b].cmp(&areas[a]).then(a.cmp(&b)));
+        let mut kept = vec![false; areas.len()];
+        for &i in &order[..n] {
+            kept[i] = true;
+        }
+        match ed.fold_to(&kept) {
+            Ok(()) => {
+                self.selection.clear();
+                self.seed = None;
+                self.render();
+                self.note(format!("Folded every smaller colour into the {} kept ones.", n));
+            }
+            Err(e) => self.fail(e),
+        }
+    }
+
+    fn undo(&mut self) {
+        let Some(ed) = &mut self.editor else { return };
+        if ed.undo() {
+            self.selection.clear();
+            self.seed = None;
+            self.growth.clear();
+            self.render();
+            self.note("Undone.");
+        }
+    }
+
+    fn redo(&mut self) {
+        let Some(ed) = &mut self.editor else { return };
+        if ed.redo() {
+            self.selection.clear();
+            self.seed = None;
+            self.growth.clear();
+            self.render();
+            self.note("Redone.");
+        }
+    }
+
+    fn export(&mut self) {
+        if self.editor.is_none() {
+            self.fail("Open an image first.".to_string());
+            return;
+        }
+        let name = self
+            .input
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .map(|s| format!("{}.svg", s.to_string_lossy()))
+            .unwrap_or_else(|| "vector.svg".to_string());
+        let Some(path) = crate::dialog::save_svg(&name) else {
+            return;
+        };
+        match std::fs::write(&path, self.svg.as_bytes()) {
+            Ok(()) => self.note(format!("Wrote {}", path.display())),
+            Err(e) => self.fail(format!("Cannot write {}: {}", path.display(), e)),
+        }
+    }
+
+    fn quick_export(&mut self) {
+        if self.editor.is_none() {
+            return;
+        }
+        let path = self
+            .input
+            .clone()
+            .map(|p| p.with_extension("svg"))
+            .unwrap_or_else(|| PathBuf::from("vector.svg"));
+        match std::fs::write(&path, self.svg.as_bytes()) {
+            Ok(()) => self.note(format!("Wrote {}", path.display())),
+            Err(e) => self.fail(format!("Cannot write {}: {}", path.display(), e)),
+        }
+    }
+
+    fn undo_state(&self) -> (bool, bool) {
+        match &self.editor {
+            Some(e) => (e.can_undo(), e.can_redo()),
+            None => (false, false),
+        }
+    }
+
+    // ---------------------------------------------------------------- layout ----
+
+    fn top_bar(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::top("top")
+            .exact_height(52.0)
+            .frame(egui::Frame::none().fill(PANEL))
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.add_space(6.0);
+                    self.menu_bar(ui);
+                    ui.separator();
+                    ui.add_space(4.0);
+
+                    if ui
+                        .add(egui::Button::new(egui::RichText::new("Open").color(TEXT)))
+                        .on_hover_text("Open a PNG or JPEG (Ctrl+O)")
+                        .clicked()
+                    {
+                        self.open_dialog();
+                    }
+
+                    let (can_undo, can_redo) = self.undo_state();
+                    if ui
+                        .add_enabled(can_undo, egui::Button::new("Undo"))
+                        .on_hover_text("Undo (Ctrl+Z)")
+                        .clicked()
+                    {
+                        self.undo();
+                    }
+                    if ui
+                        .add_enabled(can_redo, egui::Button::new("Redo"))
+                        .on_hover_text("Redo (Ctrl+Shift+Z)")
+                        .clicked()
+                    {
+                        self.redo();
+                    }
+
+                    ui.separator();
+
+                    for mode in [ViewMode::Raster, ViewMode::Overlay, ViewMode::Vector] {
+                        if ui
+                            .selectable_label(self.view == mode, mode.label())
+                            .clicked()
+                        {
+                            self.view = mode;
+                        }
+                    }
+
+                    ui.separator();
+                    if ui.button("\u{2212}").on_hover_text("Zoom out").clicked() {
+                        self.zoom = (self.zoom / 1.25).clamp(0.02, 32.0);
+                    }
+                    ui.label(
+                        egui::RichText::new(format!("{:.0}%", self.zoom * 100.0)).color(DIM),
+                    );
+                    if ui.button("+").on_hover_text("Zoom in").clicked() {
+                        self.zoom = (self.zoom * 1.25).clamp(0.02, 32.0);
+                    }
+                    if ui.button("Fit").on_hover_text("Fit to window (0)").clicked() {
+                        self.fit_pending = true;
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add_space(10.0);
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("Export SVG").strong().color(egui::Color32::WHITE),
+                                )
+                                .fill(ACCENT)
+                                .rounding(6.0),
+                            )
+                            .on_hover_text("Write the SVG next to the image (Ctrl+S)")
+                            .clicked()
+                        {
+                            self.quick_export();
+                        }
+                        if ui
+                            .add(egui::Button::new(egui::RichText::new("Save as\u{2026}")))
+                            .on_hover_text("Choose where the SVG goes")
+                            .clicked()
+                        {
+                            self.export();
+                        }
+                        if ui.button("?").on_hover_text("Keyboard shortcuts").clicked() {
+                            self.show_help = true;
+                        }
+                    });
+                });
+            });
+    }
+
+    fn menu_bar(&mut self, ui: &mut egui::Ui) {
+        ui.menu_button("File", |ui| {
+            if ui.button("Open\u{2026}").clicked() {
+                self.open_dialog();
+                ui.close_menu();
+            }
+            ui.separator();
+            if ui.add_enabled(self.editor.is_some(), egui::Button::new("Export SVG")) .clicked() {
+                self.quick_export();
+                ui.close_menu();
+            }
+            if ui.add_enabled(self.editor.is_some(), egui::Button::new("Save as\u{2026}")).clicked() {
+                self.export();
+                ui.close_menu();
+            }
+            ui.separator();
+            if ui.button("Exit").clicked() {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        });
+        ui.menu_button("Edit", |ui| {
+            let (can_undo, can_redo) = self.undo_state();
+            if ui.add_enabled(can_undo, egui::Button::new("Undo")).clicked() {
+                self.undo();
+                ui.close_menu();
+            }
+            if ui.add_enabled(can_redo, egui::Button::new("Redo")).clicked() {
+                self.redo();
+                ui.close_menu();
+            }
+            ui.separator();
+            if ui
+                .add_enabled(!self.selection.is_empty(), egui::Button::new("Merge selection"))
+                .clicked()
+            {
+                self.merge_selection();
+                ui.close_menu();
+            }
+            if ui
+                .add_enabled(!self.selection.is_empty(), egui::Button::new("Remove selection"))
+                .clicked()
+            {
+                self.remove_selection();
+                ui.close_menu();
+            }
+            if ui
+                .add_enabled(self.marked.is_some(), egui::Button::new("Remove colour"))
+                .clicked()
+            {
+                self.remove_colour();
+                ui.close_menu();
+            }
+            if ui
+                .add_enabled(self.editor.is_some(), egui::Button::new("Remove background"))
+                .clicked()
+            {
+                self.remove_background();
+                ui.close_menu();
+            }
+        });
+        ui.menu_button("View", |ui| {
+            for mode in [ViewMode::Raster, ViewMode::Overlay, ViewMode::Vector] {
+                if ui
+                    .selectable_label(self.view == mode, mode.label())
+                    .clicked()
+                {
+                    self.view = mode;
+                    ui.close_menu();
+                }
+            }
+            ui.separator();
+            if ui.button("Fit to window").clicked() {
+                self.fit_pending = true;
+                ui.close_menu();
+            }
+            if ui.button("Zoom in").clicked() {
+                self.zoom = (self.zoom * 1.25).clamp(0.02, 32.0);
+                ui.close_menu();
+            }
+            if ui.button("Zoom out").clicked() {
+                self.zoom = (self.zoom / 1.25).clamp(0.02, 32.0);
+                ui.close_menu();
+            }
+        });
+        ui.menu_button("Help", |ui| {
+            if ui.button("Keyboard & mouse").clicked() {
+                self.show_help = true;
+                ui.close_menu();
+            }
+            if ui.button("About png2svg").clicked() {
+                self.show_about = true;
+                ui.close_menu();
+            }
+        });
+    }
+
+    fn open_dialog(&mut self) {
+        if let Some(path) = crate::dialog::open_image() {
+            self.load(&path);
+        }
+    }
+
+    fn tool_rail(&mut self, ctx: &egui::Context) {
+        egui::SidePanel::left("tools")
+            .exact_width(58.0)
+            .resizable(false)
+            .frame(egui::Frame::none().fill(PANEL))
+            .show(ctx, |ui| {
+                ui.add_space(10.0);
+                for (tool, key) in [
+                    (Tool::Select, "V"),
+                    (Tool::Circle, "B"),
+                    (Tool::EdgeFix, "E"),
+                    (Tool::Remove, "X"),
+                ] {
+                    let on = self.tool == tool;
+                    let button = egui::Button::new(
+                        egui::RichText::new(tool.glyph())
+                            .size(15.0)
+                            .strong()
+                            .color(if on { egui::Color32::WHITE } else { DIM }),
+                    )
+                    .fill(if on { ACCENT } else { CARD })
+                    .rounding(8.0)
+                    .min_size(egui::vec2(38.0, 38.0));
+                    if ui
+                        .add(button)
+                        .on_hover_text(format!("{} ({})", tool.label(), key))
+                        .clicked()
+                    {
+                        self.tool = tool;
+                    }
+                    ui.add_space(6.0);
+                }
+                ui.separator();
+                if ui
+                    .add(egui::Button::new(egui::RichText::new("BG").size(12.0)))
+                    .on_hover_text("Remove every area that touches the image edge")
+                    .clicked()
+                {
+                    self.remove_background();
+                }
+            });
+    }
+
+    fn side_panel(&mut self, ctx: &egui::Context) {
+        egui::SidePanel::right("props")
+            .exact_width(330.0)
+            .resizable(false)
+            .frame(egui::Frame::none().fill(PANEL))
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.add_space(10.0);
+                    self.section_header(ui, "Selection");
+                    ui.label(
+                        egui::RichText::new(if self.selection.is_empty() {
+                            "Nothing selected".to_string()
+                        } else {
+                            let pixels: usize = self
+                                .selection
+                                .iter()
+                                .filter_map(|&c| self.editor.as_ref()?.component(c))
+                                .map(|c| c.area)
+                                .sum::<usize>();
+                            if pixels == 0 {
+                                "Nothing selected".to_string()
+                            } else {
+                                format!("{} area(s) \u{00b7} {} pixels", self.selection.len(), pixels)
+                            }
+                        })
+                        .color(DIM),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(!self.selection.is_empty(), egui::Button::new("Merge selection"))
+                            .on_hover_text("Merge into the marked palette colour (M)")
+                            .clicked()
+                        {
+                            self.merge_selection();
+                        }
+                        if ui
+                            .add_enabled(!self.selection.is_empty(), egui::Button::new("Remove area"))
+                            .on_hover_text("Make the selected areas transparent (Delete)")
+                            .clicked()
+                        {
+                            self.remove_selection();
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(self.marked.is_some(), egui::Button::new("Remove colour"))
+                            .on_hover_text("Make every pixel of the marked colour transparent (Shift+Delete)")
+                            .clicked()
+                        {
+                            self.remove_colour();
+                        }
+                        if ui
+                            .add_enabled(
+                                self.editor.is_some(),
+                                egui::Button::new("Remove background"),
+                            )
+                            .on_hover_text("Everything that touches the image edge")
+                            .clicked()
+                        {
+                            self.remove_background();
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.checkbox(&mut self.multi_select, "Multi-select");
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut self.wheel_mode, WheelMode::Touching, "Any neighbour");
+                        ui.selectable_value(&mut self.wheel_mode, WheelMode::Fragments, "Fragments");
+                    });
+                    ui.label(egui::RichText::new(self.tool.hint()).size(11.0).color(DIM));
+
+                    ui.add_space(10.0);
+                    self.section_header(ui, "Palette");
+                    ui.horizontal(|ui| {
+                        let used = self.used_colours();
+                        ui.label(egui::RichText::new(format!("{} colours", used)).color(DIM));
+                        if ui
+                            .add_enabled(self.marked.is_some(), egui::Button::new("Merge into\u{2026}"))
+                            .clicked()
+                        {}
+                    });
+                    self.palette_grid(ui);
+
+                    ui.add_space(10.0);
+                    self.section_header(ui, "Fold");
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::Slider::new(&mut self.fold_n, 2..=16).text("keep"),
+                        );
+                        if ui.button("Fold").clicked() {
+                            self.fold();
+                        }
+                    });
+                    ui.label(
+                        egui::RichText::new(
+                            "Each smaller colour folds into the surface it sits on. One undo step.",
+                        )
+                        .size(11.0)
+                        .color(DIM),
+                    );
+
+                    ui.add_space(10.0);
+                    self.section_header(ui, "Vectorize");
+                    let mut changed = false;
+                    let mut fit = self.cfg.fit;
+                    ui.horizontal(|ui| {
+                        let spline = matches!(fit, crate::cli::FitMode::Spline);
+                        if ui.selectable_label(spline, "Spline").clicked() && !spline {
+                            fit = crate::cli::FitMode::Spline;
+                            changed = true;
+                        }
+                        if ui.selectable_label(!spline, "Polygon").clicked() && spline {
+                            fit = crate::cli::FitMode::Polygon;
+                            changed = true;
+                        }
+                    });
+                    self.cfg.fit = fit;
+                    changed |= ui
+                        .add(egui::Slider::new(&mut self.cfg.corner_deg, 10.0..=120.0).text("corner"))
+                        .changed();
+                    changed |= ui
+                        .add(egui::Slider::new(&mut self.cfg.length_threshold, 1.0..=12.0).text("detail"))
+                        .changed();
+                    changed |= ui
+                        .add(egui::Slider::new(&mut self.cfg.splice_deg, 10.0..=90.0).text("splice"))
+                        .changed();
+                    changed |= ui
+                        .add(egui::Slider::new(&mut self.cfg.fit_error, 1.0..=20.0).text("fit error"))
+                        .changed();
+                    changed |= ui
+                        .add(egui::Slider::new(&mut self.cfg.min_area, 1.0..=200.0).text("drop areas"))
+                        .changed();
+                    if matches!(self.cfg.fit, crate::cli::FitMode::Polygon) {
+                        changed |= ui
+                            .add(egui::Slider::new(&mut self.cfg.tolerance, 0.0..=6.0).text("tolerance"))
+                            .changed();
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(&mut self.cfg.smooth, 0..=5)
+                                    .text("smooth"),
+                            )
+                            .changed();
+                    }
+                    if changed {
+                        self.render();
+                    }
+
+                    ui.add_space(10.0);
+                    self.section_header(ui, "Trace quality");
+                    let mut up = self.upscale;
+                    let mut dn = self.denoise;
+                    ui.add(egui::Slider::new(&mut up, 1..=4).text("trace at").suffix("\u{00d7}"));
+                    ui.add(egui::Slider::new(&mut dn, 0.0..=4.0).text("blur").step_by(0.25));
+                    if up != self.upscale || dn != self.denoise {
+                        self.upscale = up;
+                        self.denoise = dn;
+                    }
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(
+                                self.original.is_some(),
+                                egui::Button::new("Re-trace"),
+                            )
+                            .on_hover_text("Start over from the original pixels; edits are discarded")
+                            .clicked()
+                        {
+                            if let Some(img) = self.original.clone() {
+                                self.rebuild_from(&img);
+                                self.note("Re-traced from the original image.");
+                            }
+                        }
+                    });
+
+                    ui.add_space(10.0);
+                    self.section_header(ui, "Colours");
+                    let mut colors = self.cfg.colors;
+                    let response = ui.add(
+                        egui::Slider::new(&mut colors, 2..=64).text("palette"),
+                    );
+                    if response.drag_stopped() || response.lost_focus() {
+                        if colors != self.cfg.colors {
+                            self.requantize(colors);
+                            self.note(format!("Re-quantised to {} colours; merges were discarded.", colors));
+                        }
+                    }
+
+                    ui.add_space(10.0);
+                    self.section_header(ui, "Quality");
+                    self.quality_rows(ui);
+
+                    ui.add_space(16.0);
+                });
+            });
+    }
+
+    fn section_header(&self, ui: &mut egui::Ui, text: &str) {
+        ui.add_space(6.0);
+        ui.label(
+            egui::RichText::new(text.to_uppercase())
+                .size(10.5)
+                .strong()
+                .color(DIM),
+        );
+        ui.add_space(2.0);
+    }
+
+    fn used_colours(&self) -> usize {
+        self.editor
+            .as_ref()
+            .map(|e| e.label_areas().iter().filter(|&&a| a > 0).count())
+            .unwrap_or(0)
+    }
+
+    fn palette_grid(&mut self, ui: &mut egui::Ui) {
+        let Some(ed) = &self.editor else { return };
+        let areas = ed.label_areas();
+        let colours = ed.palette.clone();
+        let mut clicked: Option<i32> = None;
+        ui.horizontal_wrapped(|ui| {
+            for (i, colour) in colours.iter().enumerate() {
+                if areas.get(i).copied().unwrap_or(0) == 0 {
+                    continue;
+                }
+                let c = egui::Color32::from_rgba_unmultiplied(colour.r, colour.g, colour.b, colour.a);
+                let size = egui::vec2(26.0, 26.0);
+                let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+                ui.painter().rect_filled(rect, 4.0, c);
+                let stroke = if self.marked == Some(i as i32) {
+                    egui::Stroke::new(2.0, DANGER)
+                } else if self.seed_label() == Some(i as i32) {
+                    egui::Stroke::new(2.0, ACCENT)
+                } else {
+                    egui::Stroke::new(1.0, LINE)
+                };
+                ui.painter()
+                    .rect_stroke(rect, 4.0, stroke);
+                if response.clicked() {
+                    clicked = Some(i as i32);
+                }
+                response.on_hover_text(format!(
+                    "{} \u{00b7} {} px",
+                    colour.to_hex(),
+                    areas.get(i).copied().unwrap_or(0)
+                ));
+            }
+        });
+        if let Some(label) = clicked {
+            if self.tool == Tool::Circle {
+                self.brush_label = Some(label);
+                self.note(format!("Circle colour set to {}", colours[label as usize].to_hex()));
+            }
+            self.marked = Some(label);
+            if let Some(ed) = &mut self.editor {
+                if let Some(seed) = self.seed {
+                    if ed.component(seed).map(|c| c.label) == Some(label) {
+                        // keep
+                    }
+                }
+            }
+        }
+    }
+
+    fn quality_rows(&self, ui: &mut egui::Ui) {
+        let g = self.geometry;
+        let rows = [
+            ("rings", format!("{}", g.rings)),
+            ("curves / vertices", format!("{}", g.segments)),
+            ("mean kink", format!("{:.2}\u{00b0}", g.mean_kink_deg)),
+            ("worst kink", format!("{:.2}\u{00b0}", g.worst_kink_deg)),
+            ("self-crossings", format!("{}", g.self_crossings)),
+            ("dropped areas", format!("{}", g.excluded)),
+        ];
+        egui::Grid::new("quality")
+            .num_columns(2)
+            .spacing([12.0, 4.0])
+            .show(ui, |ui| {
+                for (k, v) in rows {
+                    ui.label(egui::RichText::new(k).size(12.0).color(DIM));
+                    let colour = if k == "worst kink" && g.worst_kink_deg > 25.0 {
+                        WARN
+                    } else {
+                        TEXT
+                    };
+                    ui.label(egui::RichText::new(v).size(12.0).color(colour));
+                    ui.end_row();
+                }
+            });
+        if self.last_ms > 0 {
+            ui.label(
+                egui::RichText::new(format!("last render: {} ms", self.last_ms))
+                    .size(11.0)
+                    .color(DIM),
+            );
+        }
+    }
+
+    // ---------------------------------------------------------------- canvas ----
+
+    fn canvas(&mut self, ctx: &egui::Context) {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(BG))
+            .show(ctx, |ui| {
+                let available = ui.available_size();
+                let (rect, response) =
+                    ui.allocate_exact_size(available, egui::Sense::click_and_drag());
+                let painter = ui.painter_at(rect);
+                painter.rect_filled(rect, 0.0, BG);
+
+                let Some((iw, ih)) = self.editor.as_ref().map(|e| (e.width, e.height)) else {
+                    painter.text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "Open a PNG or JPEG to start",
+                        egui::FontId::proportional(18.0),
+                        DIM,
+                    );
+                    return;
+                };
+                let (w, h) = (iw as f32, ih as f32);
+                if self.fit_pending && rect.width() > 40.0 && rect.height() > 40.0 {
+                    self.zoom = ((rect.width() - 48.0) / w)
+                        .min((rect.height() - 48.0) / h)
+                        .clamp(0.02, 32.0);
+                    self.pan = egui::vec2(
+                        (rect.width() - w * self.zoom) / 2.0,
+                        (rect.height() - h * self.zoom) / 2.0,
+                    );
+                    self.fit_pending = false;
+                }
+
+                let origin = rect.min + self.pan;
+                let image_rect = egui::Rect::from_min_size(origin, egui::vec2(w, h) * self.zoom);
+
+                // Checkerboard, so transparency is visible.
+                let step = 12.0f32;
+                let mut y = image_rect.top();
+                let mut row = 0;
+                while y < image_rect.bottom() {
+                    let mut x = image_rect.left();
+                    let mut col = 0;
+                    while x < image_rect.right() {
+                        let c = if (row + col) % 2 == 0 {
+                            egui::Color32::from_rgb(34, 37, 43)
+                        } else {
+                            egui::Color32::from_rgb(42, 46, 53)
+                        };
+                        painter.rect_filled(
+                            egui::Rect::from_min_max(
+                                egui::pos2(x, y),
+                                egui::pos2(
+                                    (x + step).min(image_rect.right()),
+                                    (y + step).min(image_rect.bottom()),
+                                ),
+                            ),
+                            0.0,
+                            c,
+                        );
+                        x += step;
+                        col += 1;
+                    }
+                    y += step;
+                    row += 1;
+                }
+
+                if self.raster_tex.is_none() && !self.raster_buf.is_empty() {
+                    let img = egui::ColorImage::from_rgba_unmultiplied(
+                        [iw, ih],
+                        &self.raster_buf,
+                    );
+                    self.raster_tex =
+                        Some(ui.ctx().load_texture("raster", img, egui::TextureOptions::NEAREST));
+                }
+                if self.vector_tex.is_none() && !self.vector_buf.is_empty() {
+                    let img = egui::ColorImage::from_rgba_unmultiplied(
+                        [iw, ih],
+                        &self.vector_buf,
+                    );
+                    self.vector_tex =
+                        Some(ui.ctx().load_texture("vector", img, egui::TextureOptions::NEAREST));
+                }
+
+                let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+                match self.view {
+                    ViewMode::Raster => {
+                        if let Some(t) = &self.raster_tex {
+                            painter.image(t.id(), image_rect, uv, egui::Color32::WHITE);
+                        }
+                    }
+                    ViewMode::Vector => {
+                        if let Some(t) = &self.vector_tex {
+                            painter.image(t.id(), image_rect, uv, egui::Color32::WHITE);
+                        }
+                    }
+                    ViewMode::Overlay => {
+                        if let Some(t) = &self.raster_tex {
+                            painter.image(t.id(), image_rect, uv, egui::Color32::WHITE);
+                        }
+                        if let Some(t) = &self.vector_tex {
+                            painter.image(
+                                t.id(),
+                                image_rect,
+                                uv,
+                                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 140),
+                            );
+                        }
+                    }
+                }
+
+                // Selection overlay.
+                if !self.selection.is_empty() {
+                    if self.overlay_tex.is_none() && !self.overlay_buf.is_empty() {
+                        let img = egui::ColorImage::from_rgba_unmultiplied(
+                            [iw, ih],
+                            &self.overlay_buf,
+                        );
+                        self.overlay_tex = Some(ui.ctx().load_texture(
+                            "selection",
+                            img,
+                            egui::TextureOptions::NEAREST,
+                        ));
+                    }
+                    if let Some(t) = &self.overlay_tex {
+                        painter.image(t.id(), image_rect, uv, egui::Color32::WHITE);
+                    }
+                }
+
+                painter.rect_stroke(image_rect, 0.0, egui::Stroke::new(1.0, LINE));
+
+                let pointer = response.hover_pos();
+                let ctrl = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
+                let shift = ui.input(|i| i.modifiers.shift);
+                let alt = ui.input(|i| i.modifiers.alt);
+
+                // Zoom with Ctrl + wheel, grow otherwise.
+                let scroll = ui.input(|i| i.raw_scroll_delta.y);
+                if response.hovered() && scroll.abs() > 0.5 {
+                    if ctrl {
+                        let factor = if scroll > 0.0 { 1.15 } else { 1.0 / 1.15 };
+                        let old = self.zoom;
+                        self.zoom = (self.zoom * factor).clamp(0.02, 32.0);
+                        if let Some(p) = pointer {
+                            let local = p - origin;
+                            let k = self.zoom / old;
+                            self.pan = (p - rect.min) - local * k;
+                        }
+                    } else if scroll > 0.0 {
+                        self.grow(1, shift);
+                    } else {
+                        self.grow(0, shift);
+                    }
+                }
+
+                if response.clicked() {
+                    if let Some(p) = pointer {
+                        if image_rect.contains(p) {
+                            let x = ((p.x - origin.x) / self.zoom) as isize;
+                            let y = ((p.y - origin.y) / self.zoom) as isize;
+                            if x >= 0 && y >= 0 && (x as usize) < iw && (y as usize) < ih {
+                                let (x, y) = (x as usize, y as usize);
+                                if self.tool == Tool::Circle {
+                                    if let Some(label) = self.brush_label.or(self.marked) {
+                                        let cx = x as f64 + 0.5;
+                                        let cy = y as f64 + 0.5;
+                                        if let Some(ed) = &self.editor {
+                                            let hits = ed.components_with_label_in_circle(
+                                                label,
+                                                cx,
+                                                cy,
+                                                self.brush_radius() as f64,
+                                            );
+                                            for id in hits {
+                                                if !self.selection.contains(&id) {
+                                                    self.selection.push(id);
+                                                }
+                                            }
+                                            self.selection.sort_unstable();
+                                        }
+                                        self.overlay_tex = None;
+                                        self.note("Added matching areas in the circle.");
+                                    } else {
+                                        self.fail("Click a palette colour first.".to_string());
+                                    }
+                                } else {
+                                    self.select_at(x, y, shift, alt);
+                                    self.rebuild_overlay();
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if response.dragged_by(egui::PointerButton::Middle) {
+                    self.pan += response.drag_delta();
+                }
+
+                // Panning with Space + drag.
+                if ui.input(|i| i.key_down(egui::Key::Space)) && response.dragged() {
+                    self.pan += response.drag_delta();
+                }
+            });
+    }
+
+    fn rebuild_overlay(&mut self) {
+        let Some(ed) = &self.editor else { return };
+        let (w, h) = (ed.width, ed.height);
+        let mut buf = vec![0u8; w * h * 4];
+        if self.selection.is_empty() {
+            self.overlay_buf = buf;
+            self.overlay_tex = None;
+            return;
+        }
+        let mut include = vec![false; ed.components().len()];
+        for &c in &self.selection {
+            if (c as usize) < include.len() {
+                include[c as usize] = true;
+            }
+        }
+        for y in 0..h {
+            for x in 0..w {
+                let Some(id) = ed.component_at(x, y) else { continue };
+                if !include[id as usize] {
+                    continue;
+                }
+                let edge = x == 0
+                    || y == 0
+                    || x + 1 >= w
+                    || y + 1 >= h
+                    || ed.component_at(x - 1, y) != Some(id)
+                    || ed.component_at(x + 1, y) != Some(id)
+                    || ed.component_at(x, y - 1) != Some(id)
+                    || ed.component_at(x, y + 1) != Some(id);
+                let o = (y * w + x) * 4;
+                if edge {
+                    buf[o] = 150;
+                    buf[o + 1] = 249;
+                    buf[o + 2] = 255;
+                    buf[o + 3] = 255;
+                } else {
+                    buf[o] = 52;
+                    buf[o + 1] = 224;
+                    buf[o + 2] = 240;
+                    buf[o + 3] = 60;
+                }
+            }
+        }
+        self.overlay_buf = buf;
+        self.overlay_tex = None;
+    }
+
+    fn status_bar(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::bottom("status")
+            .exact_height(26.0)
+            .frame(egui::Frame::none().fill(PANEL))
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.add_space(10.0);
+                    let colour = if self.warn.is_some() { DANGER } else { DIM };
+                    ui.label(egui::RichText::new(&self.status).size(11.5).color(colour));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add_space(10.0);
+                        ui.label(
+                            egui::RichText::new("Local \u{00b7} nothing leaves this machine")
+                                .size(11.0)
+                                .color(DIM),
+                        );
+                    });
+                });
+            });
+    }
+
+    fn help_window(&mut self, ctx: &egui::Context) {
+        if !self.show_help {
+            return;
+        }
+        egui::Window::new("Keyboard & mouse")
+            .open(&mut self.show_help)
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                let rows = [
+                    ("Select / Circle / Edge-Fix / Remove", "V / B / E / X"),
+                    ("Click", "select an area"),
+                    ("Shift + click", "add an area"),
+                    ("Alt + click", "remove an area"),
+                    ("Scroll", "grow the selection"),
+                    ("Shift + scroll", "grow into small fragments"),
+                    ("Ctrl + scroll", "zoom"),
+                    ("Space + drag / middle drag", "pan"),
+                    ("+ / \u{2212} / 0", "zoom in / out / fit"),
+                    ("M", "merge the selection"),
+                    ("Delete", "remove the selected areas"),
+                    ("Shift + Delete", "remove the marked colour"),
+                    ("Ctrl + Z / Ctrl + Shift + Z", "undo / redo"),
+                    ("Ctrl + O / Ctrl + S", "open / export SVG"),
+                    ("Esc", "clear the selection"),
+                ];
+                egui::Grid::new("shortcuts")
+                    .num_columns(2)
+                    .spacing([24.0, 6.0])
+                    .show(ui, |ui| {
+                        for (a, b) in rows {
+                            ui.label(egui::RichText::new(a).size(12.5).color(TEXT));
+                            ui.label(egui::RichText::new(b).size(12.5).color(DIM));
+                            ui.end_row();
+                        }
+                    });
+            });
+    }
+
+    fn about_window(&mut self, ctx: &egui::Context) {
+        if !self.show_about {
+            return;
+        }
+        egui::Window::new("About png2svg")
+            .open(&mut self.show_about)
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.label(egui::RichText::new("png2svg").size(20.0).strong());
+                ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
+                ui.add_space(8.0);
+                ui.label("PNG and JPEG to SVG, entirely on this machine.");
+                ui.label("No upload, no account, no telemetry.");
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new("MIT license \u{00b7} made with Rust")
+                        .size(11.5)
+                        .color(DIM),
+                );
+            });
+    }
+
+    fn shortcuts(&mut self, ctx: &egui::Context) {
+        let (ctrl, shift) = ctx.input(|i| (i.modifiers.ctrl, i.modifiers.shift));
+        if ctrl {
+            if ctx.input(|i| i.key_pressed(egui::Key::Z)) {
+                if shift {
+                    self.redo();
+                } else {
+                    self.undo();
+                }
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::Y)) {
+                self.redo();
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::O)) {
+                self.open_dialog();
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::S)) {
+                self.quick_export();
+            }
+            return;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::V)) {
+            self.tool = Tool::Select;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::B)) {
+            self.tool = Tool::Circle;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::E)) {
+            self.tool = Tool::EdgeFix;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::X)) {
+            self.tool = Tool::Remove;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::M)) {
+            self.merge_selection();
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Delete)) {
+            if shift {
+                self.remove_colour();
+            } else {
+                self.remove_selection();
+            }
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.selection.clear();
+            self.seed = None;
+            self.growth.clear();
+            self.overlay_tex = None;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals)) {
+            self.zoom = (self.zoom * 1.25).clamp(0.02, 32.0);
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Minus)) {
+            self.zoom = (self.zoom / 1.25).clamp(0.02, 32.0);
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Num0)) {
+            self.fit_pending = true;
+        }
+    }
+}
+
+impl eframe::App for EditorApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let title = match &self.input {
+            Some(path) => format!(
+                "{} \u{2014} png2svg",
+                path.file_name().unwrap_or_default().to_string_lossy()
+            ),
+            None => "png2svg".to_string(),
+        };
+        if self.window_title != title {
+            self.window_title = title.clone();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        }
+        self.shortcuts(ctx);
+
+        // Drag and drop from Explorer.
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        if let Some(path) = dropped.iter().find_map(|f| f.path.clone()) {
+            self.load(&path);
+        }
+
+        self.top_bar(ctx);
+        self.status_bar(ctx);
+        self.tool_rail(ctx);
+        self.side_panel(ctx);
+        self.canvas(ctx);
+        self.help_window(ctx);
+        self.about_window(ctx);
+    }
+}
+
+// ------------------------------------------------------------------ raster ----
+
+fn raster_from(ed: &Editor) -> Vec<u8> {
+    let mut buf = vec![0u8; ed.width * ed.height * 4];
+    for (i, &l) in ed.labels.iter().enumerate() {
+        if l < 0 {
+            continue;
+        }
+        if let Some(c) = ed.palette.get(l as usize) {
+            let o = i * 4;
+            buf[o] = c.r;
+            buf[o + 1] = c.g;
+            buf[o + 2] = c.b;
+            buf[o + 3] = c.a;
+        }
+    }
+    buf
+}
+
+/// Rasterise the traced layers with the SVG's even-odd rule.
+fn rasterize_layers(layers: &[Layer], w: usize, h: usize) -> Vec<u8> {
+    let mut buf = vec![0u8; w * h * 4];
+    for layer in layers {
+        let mut edges: Vec<(f64, f64, f64, f64)> = Vec::new();
+        for ring in &layer.rings {
+            let points = flatten_ring(ring);
+            if points.len() < 2 {
+                continue;
+            }
+            for i in 0..points.len() {
+                let a = points[i];
+                let b = points[(i + 1) % points.len()];
+                if (a.1 - b.1).abs() > f64::EPSILON {
+                    edges.push((a.0, a.1, b.0, b.1));
+                }
+            }
+        }
+        if edges.is_empty() {
+            continue;
+        }
+        for y in 0..h {
+            let sy = y as f64 + 0.5;
+            let mut xs: Vec<f64> = Vec::new();
+            for &(x0, y0, x1, y1) in &edges {
+                if (y0 <= sy && y1 > sy) || (y1 <= sy && y0 > sy) {
+                    let t = (sy - y0) / (y1 - y0);
+                    xs.push(x0 + t * (x1 - x0));
+                }
+            }
+            if xs.len() < 2 {
+                continue;
+            }
+            xs.sort_by(|a, b| a.total_cmp(b));
+            for pair in xs.chunks(2) {
+                if pair.len() < 2 {
+                    break;
+                }
+                let x_from = pair[0].ceil().max(0.0) as usize;
+                let x_to = (pair[1].floor() as isize).min(w as isize - 1);
+                if x_to < 0 {
+                    continue;
+                }
+                for x in x_from..=(x_to as usize).min(w - 1) {
+                    let o = (y * w + x) * 4;
+                    if layer.color.a >= 255 {
+                        buf[o] = layer.color.r;
+                        buf[o + 1] = layer.color.g;
+                        buf[o + 2] = layer.color.b;
+                        buf[o + 3] = 255;
+                    } else {
+                        let a = layer.color.a as u32;
+                        let inv = 255 - a;
+                        buf[o] = ((layer.color.r as u32 * a + buf[o] as u32 * inv) / 255) as u8;
+                        buf[o + 1] =
+                            ((layer.color.g as u32 * a + buf[o + 1] as u32 * inv) / 255) as u8;
+                        buf[o + 2] =
+                            ((layer.color.b as u32 * a + buf[o + 2] as u32 * inv) / 255) as u8;
+                        buf[o + 3] = 255;
+                    }
+                }
+            }
+        }
+    }
+    buf
+}
+
+fn flatten_ring(ring: &Ring) -> Vec<(f64, f64)> {
+    match ring {
+        Ring::Polygon(points) => points.iter().map(|p| (p.0, p.1)).collect(),
+        Ring::Cubic(chain) => {
+            let mut out: Vec<(f64, f64)> = Vec::with_capacity(chain.len() * 8);
+            for cubic in chain {
+                let pts = flatten_cubic(cubic);
+                for p in pts.iter().take(8) {
+                    out.push(*p);
+                }
+            }
+            out
+        }
+    }
+}
+
+fn flatten_cubic(c: &Cubic) -> [(f64, f64); 8] {
+    let [p0, p1, p2, p3] = *c;
+    let mut out = [(0.0, 0.0); 8];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let t = i as f64 / 8.0;
+        let u = 1.0 - t;
+        let x = u * u * u * p0.x + 3.0 * u * u * t * p1.x + 3.0 * u * t * t * p2.x + t * t * t * p3.x;
+        let y = u * u * u * p0.y + 3.0 * u * u * t * p1.y + 3.0 * u * t * t * p2.y + t * t * t * p3.y;
+        *slot = (x, y);
+    }
+    out
+}
+
+fn apply_style(ctx: &egui::Context, dark: bool) {
+    let mut style = (*ctx.style()).clone();
+    let visuals = if dark {
+        let mut v = egui::Visuals::dark();
+        v.panel_fill = PANEL;
+        v.window_fill = PANEL;
+        v.extreme_bg_color = BG;
+        v.faint_bg_color = CARD;
+        v.widgets.inactive.bg_fill = CARD;
+        v.widgets.inactive.weak_bg_fill = CARD;
+        v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, LINE);
+        v.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, TEXT);
+        v.widgets.hovered.bg_fill = egui::Color32::from_rgb(42, 48, 58);
+        v.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(42, 48, 58);
+        v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, ACCENT);
+        v.widgets.active.bg_fill = ACCENT;
+        v.selection.bg_fill = ACCENT.linear_multiply(0.45);
+        v.selection.stroke = egui::Stroke::new(1.0, TEXT);
+        v.window_stroke = egui::Stroke::new(1.0, LINE);
+        v
+    } else {
+        let mut v = egui::Visuals::light();
+        v.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(30, 34, 40));
+        v
+    };
+    style.visuals = visuals;
+    style.spacing.item_spacing = egui::vec2(8.0, 7.0);
+    style.spacing.button_padding = egui::vec2(10.0, 5.0);
+    style.spacing.slider_width = 150.0;
+    style.text_styles.insert(
+        egui::TextStyle::Body,
+        egui::FontId::proportional(13.0),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Button,
+        egui::FontId::proportional(13.0),
+    );
+    ctx.set_style(style);
+}
+
+// -------------------------------------------------------------------- run ----
+
+pub fn run(input: Option<PathBuf>) -> Result<(), String> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_maximized(true)
+            .with_min_inner_size([800.0, 560.0])
+            .with_title("png2svg"),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "png2svg",
+        options,
+        Box::new(move |cc| Box::new(EditorApp::new(cc, input))),
+    )
+    .map_err(|e| format!("cannot start the window: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::curve::Pt;
+    use crate::image::Rgba;
+
+    #[test]
+    fn a_polygon_ring_is_rasterised_with_the_even_odd_rule() {
+        let ring = Ring::Polygon(vec![
+            crate::trace::Point(1.0, 1.0),
+            crate::trace::Point(5.0, 1.0),
+            crate::trace::Point(5.0, 5.0),
+            crate::trace::Point(1.0, 5.0),
+        ]);
+        let layers = vec![Layer {
+            color: Rgba::new(255, 0, 0, 255),
+            rings: vec![ring],
+        }];
+        let buf = rasterize_layers(&layers, 8, 8);
+        let at = |x: usize, y: usize| buf[(y * 8 + x) * 4 + 3];
+        assert_eq!(at(0, 0), 0, "outside stays transparent");
+        assert_eq!(at(3, 3), 255, "inside is filled");
+    }
+
+    #[test]
+    fn a_cubic_chain_is_flattened_into_points() {
+        let chain: Vec<Cubic> = vec![[
+            Pt::new(0.0, 0.0),
+            Pt::new(1.0, 0.0),
+            Pt::new(2.0, 1.0),
+            Pt::new(2.0, 2.0),
+        ]];
+        let points = flatten_ring(&Ring::Cubic(chain));
+        assert_eq!(points.len(), 8);
+        assert!((points[0].0).abs() < 1e-9);
+        assert!((points[7].0 - 2.0).abs() < 1e-9);
+    }
+}

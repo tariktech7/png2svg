@@ -1,0 +1,639 @@
+//! SVG document rendering.
+//!
+//! A ring is either a polygon (straight `L` segments) or a chain of cubic
+//! Béziers (`C` segments). Both are emitted into a single `<path>` per colour
+//! with `fill-rule="evenodd"`, so outer contours and holes nest correctly
+//! without any explicit orientation bookkeeping.
+//!
+//! For the 3D target (`--target 3d`) the writer instead emits millimetres on
+//! the root element plus an explicit `fill-rule` (usually `nonzero`, with the
+//! hole orientation fixed up by `crate::threed` beforehand). Both shapes go
+//! through [`render_styled`]; [`render`] is the unchanged screen path.
+
+use crate::curve::Cubic;
+use crate::image::Rgba;
+use crate::trace::Point;
+
+/// How the subpaths of one `<path>` combine into a filled region.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FillRule {
+    /// Ray crossings count with their winding sign; holes must wind opposite
+    /// to their outer contour. Robust against overlapping subpaths.
+    Nonzero,
+    /// Ray crossings count by parity; winding direction is irrelevant.
+    EvenOdd,
+}
+
+impl FillRule {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FillRule::Nonzero => "nonzero",
+            FillRule::EvenOdd => "evenodd",
+        }
+    }
+}
+
+/// Output shaping beyond the base [`Options`]: physical units and fill rule.
+/// `style = None` in [`render_styled`] reproduces the legacy screen output.
+#[derive(Clone, Debug)]
+pub struct RenderStyle {
+    /// Millimetres per image pixel; `None` keeps the legacy px output.
+    pub mm_per_px: Option<f64>,
+    pub fill_rule: FillRule,
+}
+
+/// One closed contour: either straight-edged or curve-fitted.
+#[derive(Clone, Debug)]
+pub enum Ring {
+    Polygon(Vec<Point>),
+    Cubic(Vec<Cubic>),
+}
+
+#[derive(Clone, Debug)]
+pub struct Layer {
+    pub color: Rgba,
+    pub rings: Vec<Ring>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Options {
+    pub width: usize,
+    pub height: usize,
+    pub precision: usize,
+    pub include_size: bool,
+    pub scale: f64,
+    pub background: Option<Rgba>,
+    /// Output compactness, 0..=2 (see [`Optimize`]). `0` is the historical
+    /// byte-identical output.
+    pub optimize: u8,
+}
+
+fn fmt_num(v: f64, precision: usize) -> String {
+    let mut s = format!("{:.*}", precision, v);
+    if s.contains('.') {
+        while s.ends_with('0') {
+            s.pop();
+        }
+        if s.ends_with('.') {
+            s.pop();
+        }
+    }
+    if s.is_empty() || s == "-" || s == "-0" {
+        s = "0".to_string();
+    }
+    s
+}
+
+fn escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn push_point(d: &mut String, p: Point, precision: usize) {
+    d.push_str(&fmt_num(p.0, precision));
+    d.push(',');
+    d.push_str(&fmt_num(p.1, precision));
+}
+
+/// How compact the path data is written.
+///
+/// `Absolute` is the historical output and stays the default, so existing
+/// documents and tests are byte-identical. The two relative levels trade a
+/// little readability for a smaller file with the same geometry.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Optimize {
+    /// `M x,y L x,y …` — one coordinate pair per point, always absolute.
+    Absolute,
+    /// `m x,y l dx,dy …` — deltas from the previous point. Roughly 10-25 %
+    /// smaller, because a delta is usually a small number.
+    Relative,
+    /// Relative plus shorthand commands: a purely vertical step becomes `v`,
+    /// a purely horizontal one `h`, and a repeated command letter is dropped.
+    /// This is what vtracer's `--optimize 2` does.
+    Shorthand,
+}
+
+impl Optimize {
+    pub fn from_level(level: u8) -> Self {
+        match level {
+            0 => Optimize::Absolute,
+            1 => Optimize::Relative,
+            _ => Optimize::Shorthand,
+        }
+    }
+}
+
+fn polygon_path(d: &mut String, poly: &[Point], precision: usize, mode: Optimize) {
+    if poly.len() < 3 {
+        return;
+    }
+    if mode == Optimize::Absolute {
+        d.push('M');
+        push_point(d, poly[0], precision);
+        d.push('L');
+        push_point(d, poly[1], precision);
+        for p in &poly[2..] {
+            d.push(' ');
+            push_point(d, *p, precision);
+        }
+        d.push('Z');
+        return;
+    }
+
+    // Relative: the first point is absolute, every later one is a delta.
+    d.push('m');
+    push_point(d, poly[0], precision);
+    let mut last = poly[0];
+    let mut last_cmd = ' ';
+    for p in &poly[1..] {
+        let dx = p.0 - last.0;
+        let dy = p.1 - last.1;
+        last = *p;
+
+        let (cmd, x, y) = if mode == Optimize::Shorthand && dy == 0.0 && dx != 0.0 {
+            ('h', dx, 0.0)
+        } else if mode == Optimize::Shorthand && dx == 0.0 && dy != 0.0 {
+            ('v', 0.0, dy)
+        } else {
+            ('l', dx, dy)
+        };
+        if cmd != last_cmd {
+            d.push(cmd);
+            last_cmd = cmd;
+        } else {
+            d.push(' ');
+        }
+        if cmd == 'h' {
+            d.push_str(&fmt_num(x, precision));
+        } else if cmd == 'v' {
+            d.push_str(&fmt_num(y, precision));
+        } else {
+            push_point(d, (x, y), precision);
+        }
+    }
+    d.push('z');
+}
+
+fn cubic_path(d: &mut String, chain: &[Cubic], precision: usize, mode: Optimize) {
+    if chain.is_empty() {
+        return;
+    }
+    let relative = mode != Optimize::Absolute;
+    d.push(if relative { 'm' } else { 'M' });
+    push_point(d, (chain[0][0].x, chain[0][0].y), precision);
+
+    // The pen position the deltas are measured from.
+    let mut pen = chain[0][0];
+    let mut last_cmd = ' ';
+    for c in chain {
+        let pts = if relative {
+            let p1 = (c[1].x - pen.x, c[1].y - pen.y);
+            let p2 = (c[2].x - pen.x, c[2].y - pen.y);
+            let p3 = (c[3].x - pen.x, c[3].y - pen.y);
+            [p1, p2, p3]
+        } else {
+            [(c[1].x, c[1].y), (c[2].x, c[2].y), (c[3].x, c[3].y)]
+        };
+        // `c` is the only command here, so in shorthand mode it is written once.
+        let cmd = if relative { 'c' } else { 'C' };
+        if cmd != last_cmd {
+            d.push(cmd);
+            last_cmd = cmd;
+        } else {
+            d.push(' ');
+        }
+        push_point(d, pts[0], precision);
+        d.push(' ');
+        push_point(d, pts[1], precision);
+        d.push(' ');
+        push_point(d, pts[2], precision);
+        pen = c[3];
+    }
+    d.push(if relative { 'z' } else { 'Z' });
+}
+
+/// Builds a complete SVG document from colour layers (screen output).
+pub fn render(layers: &[Layer], opts: &Options, title: Option<&str>) -> String {
+    render_styled(layers, opts, None, title)
+}
+
+/// Builds the document; `style = None` is byte-for-byte the legacy screen
+/// output, `Some` selects millimetre sizes and/or an explicit fill rule.
+pub fn render_styled(
+    layers: &[Layer],
+    opts: &Options,
+    style: Option<&RenderStyle>,
+    title: Option<&str>,
+) -> String {
+    let w = opts.width;
+    let h = opts.height;
+    let mut out = String::with_capacity(64 * 1024);
+
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    if let Some(t) = title {
+        out.push_str(&format!("<!-- {} -->\n", escape(t).replace("--", "- -")));
+    }
+    out.push_str(&format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {} {}\"",
+        w, h
+    ));
+    if opts.include_size {
+        match style.and_then(|s| s.mm_per_px) {
+            Some(mpp) => out.push_str(&format!(
+                " width=\"{}mm\" height=\"{}mm\"",
+                fmt_num(w as f64 * mpp, 4),
+                fmt_num(h as f64 * mpp, 4)
+            )),
+            None => out.push_str(&format!(
+                " width=\"{}\" height=\"{}\"",
+                fmt_num(w as f64 * opts.scale, opts.precision),
+                fmt_num(h as f64 * opts.scale, opts.precision)
+            )),
+        }
+    }
+    out.push_str(" shape-rendering=\"geometricPrecision\">\n");
+
+    if let Some(bg) = opts.background {
+        out.push_str(&format!(
+            "  <rect width=\"{}\" height=\"{}\" fill=\"{}\"/>\n",
+            w,
+            h,
+            bg.to_hex()
+        ));
+    }
+
+    let fill_rule = style.map(|s| s.fill_rule).unwrap_or(FillRule::EvenOdd);
+    let mode = Optimize::from_level(opts.optimize);
+    for layer in layers {
+        let mut d = String::new();
+        for ring in &layer.rings {
+            match ring {
+                Ring::Polygon(poly) => polygon_path(&mut d, poly, opts.precision, mode),
+                Ring::Cubic(chain) => cubic_path(&mut d, chain, opts.precision, mode),
+            }
+        }
+        if d.is_empty() {
+            continue;
+        }
+        out.push_str(&format!(
+            "  <path fill=\"{}\" fill-rule=\"{}\" d=\"{}\"/>\n",
+            layer.color.to_hex(),
+            fill_rule.as_str(),
+            d
+        ));
+    }
+
+    out.push_str("</svg>\n");
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::curve::Pt;
+
+    fn sample() -> (Vec<Layer>, Options) {
+        let layers = vec![Layer {
+            color: Rgba::new(255, 0, 0, 255),
+            rings: vec![Ring::Polygon(vec![
+                (0.0, 0.0),
+                (10.0, 0.0),
+                (10.0, 10.0),
+                (0.0, 10.0),
+            ])],
+        }];
+        let opts = Options {
+            width: 100,
+            height: 50,
+            precision: 2,
+            include_size: true,
+            scale: 1.0,
+            background: None,
+            optimize: 0,
+        };
+        (layers, opts)
+    }
+
+    #[test]
+    fn legacy_render_is_unchanged() {
+        let (layers, opts) = sample();
+        let a = render(&layers, &opts, None);
+        let b = render_styled(&layers, &opts, None, None);
+        assert_eq!(a, b, "style = None must be byte-identical to the legacy writer");
+        assert!(a.contains("viewBox=\"0 0 100 50\""));
+        assert!(a.contains("width=\"100\" height=\"50\""), "no unit suffix on screen");
+        assert!(a.contains("fill-rule=\"evenodd\""));
+        assert!(!a.contains("mm"), "screen output stays unitless px");
+    }
+
+    #[test]
+    fn mm_style_changes_only_size_and_rule() {
+        let (layers, opts) = sample();
+        let style = RenderStyle {
+            mm_per_px: Some(25.4 / 96.0), // 1 px = 0.264583 mm
+            fill_rule: FillRule::Nonzero,
+        };
+        let doc = render_styled(&layers, &opts, Some(&style), None);
+        assert!(doc.contains("viewBox=\"0 0 100 50\""), "viewBox stays in px");
+        assert!(doc.contains("width=\"26.4583mm\" height=\"13.2292mm\""), "{doc}");
+        assert!(doc.contains("fill-rule=\"nonzero\""));
+    }
+
+    // ------------------------------------------------------------------
+    // --optimize: three encodings, one geometry
+    // ------------------------------------------------------------------
+
+    /// Every number in a path's `d` attribute, in order.
+    fn numbers(d: &str) -> Vec<f64> {
+        let mut out = Vec::new();
+        let mut cur = String::new();
+        let mut push = |s: &str| {
+            if let Ok(v) = s.parse::<f64>() {
+                out.push(v);
+            }
+        };
+        for ch in d.chars() {
+            if ch.is_ascii_digit() || ch == '.' || ch == '-' || ch == '+' {
+                cur.push(ch);
+            } else {
+                push(&cur);
+                cur.clear();
+            }
+        }
+        push(&cur);
+        out
+    }
+
+    /// Absolute point list of a polygon-only path, ignoring the encoding.
+    /// Handles M/m L/l H/h V/v Z/z, which is all `--fit polygon` emits.
+    fn polygon_points(d: &str) -> Vec<(f64, f64)> {
+        let mut pts = Vec::new();
+        let (mut cx, mut cy) = (0.0f64, 0.0f64);
+        let (mut sx, mut sy) = (0.0f64, 0.0f64);
+        let mut cmd = ' ';
+        let mut buf = String::new();
+        let mut args: Vec<f64> = Vec::new();
+
+        let flush = |cmd: char, args: &mut Vec<f64>, cx: &mut f64, cy: &mut f64,
+                     sx: &mut f64, sy: &mut f64, pts: &mut Vec<(f64, f64)>| {
+            let rel = cmd.is_ascii_lowercase();
+            match cmd.to_ascii_uppercase() {
+                'M' => {
+                    for (i, ch) in args.chunks(2).enumerate() {
+                        if ch.len() < 2 {
+                            break;
+                        }
+                        // the first pair is a move; further pairs are linetos.
+                        // After a lowercase `m` both are relative to the
+                        // current point, which is exactly what we track.
+                        let (x, y) = if rel {
+                            (*cx + ch[0], *cy + ch[1])
+                        } else {
+                            (ch[0], ch[1])
+                        };
+                        *cx = x;
+                        *cy = y;
+                        if i == 0 {
+                            *sx = x;
+                            *sy = y;
+                        }
+                        pts.push((x, y));
+                    }
+                }
+                'L' => {
+                    for ch in args.chunks(2) {
+                        if ch.len() < 2 {
+                            break;
+                        }
+                        // every pair is relative to the *previous* point, not to
+                        // the point at the start of the command
+                        if rel {
+                            *cx += ch[0];
+                            *cy += ch[1];
+                        } else {
+                            *cx = ch[0];
+                            *cy = ch[1];
+                        }
+                        pts.push((*cx, *cy));
+                    }
+                }
+                'H' => {
+                    for &v in args.iter() {
+                        if rel {
+                            *cx += v;
+                        } else {
+                            *cx = v;
+                        }
+                        pts.push((*cx, *cy));
+                    }
+                }
+                'V' => {
+                    for &v in args.iter() {
+                        if rel {
+                            *cy += v;
+                        } else {
+                            *cy = v;
+                        }
+                        pts.push((*cx, *cy));
+                    }
+                }
+                'Z' => {
+                    *cx = *sx;
+                    *cy = *sy;
+                }
+                _ => {}
+            }
+            args.clear();
+        };
+
+        for ch in d.chars() {
+            if ch.is_ascii_alphabetic() {
+                // a number may be glued straight to the next command letter
+                // ("M0,0L20,0") — it must not be dropped
+                if !buf.is_empty() {
+                    if let Ok(v) = buf.parse::<f64>() {
+                        args.push(v);
+                    }
+                    buf.clear();
+                }
+                flush(cmd, &mut args, &mut cx, &mut cy, &mut sx, &mut sy, &mut pts);
+                cmd = ch;
+            } else if ch.is_ascii_digit() || ch == '.' || ch == '-' || ch == '+' {
+                buf.push(ch);
+            } else {
+                // separator: ends a number, or stands alone as a minus sign
+                if !buf.is_empty() {
+                    if let Ok(v) = buf.parse::<f64>() {
+                        args.push(v);
+                    }
+                    buf.clear();
+                }
+            }
+        }
+        flush(cmd, &mut args, &mut cx, &mut cy, &mut sx, &mut sy, &mut pts);
+        pts
+    }
+
+    fn polygon_layers() -> Vec<Layer> {
+        // a staircase of axis-aligned edges, plus a diagonal so that neither
+        // `h`/`v` nor plain relative `l` alone can encode everything
+        vec![Layer {
+            color: Rgba::new(0, 0, 0, 255),
+            rings: vec![
+                Ring::Polygon(vec![
+                    (0.0, 0.0),
+                    (20.0, 0.0),
+                    (20.0, 10.0),
+                    (40.0, 10.0),
+                    (40.0, 30.0),
+                    (0.0, 30.0),
+                ]),
+                Ring::Polygon(vec![(50.0, 50.0), (60.0, 70.0), (70.0, 50.0)]),
+            ],
+        }]
+    }
+
+    fn d_of(doc: &str) -> String {
+        let start = doc.find("d=\"").expect("path") + 3;
+        let rest = &doc[start..];
+        let end = rest.find('"').expect("closing quote");
+        rest[..end].to_string()
+    }
+
+    #[test]
+    fn optimize_levels_agree_on_geometry() {
+        let layers = polygon_layers();
+        let mut docs = Vec::new();
+        for level in 0..=2u8 {
+            let opts = Options {
+                optimize: level,
+                ..sample().1
+            };
+            docs.push(render(&layers, &opts, None));
+        }
+        let ref_pts = polygon_points(&d_of(&docs[0]));
+        assert!(ref_pts.len() >= 8, "sanity: {ref_pts:?}");
+        for (level, doc) in docs.iter().enumerate().skip(1) {
+            let pts = polygon_points(&d_of(doc));
+            assert_eq!(
+                pts, ref_pts,
+                "optimize {level} must describe the same polygon as optimize 0"
+            );
+        }
+    }
+
+    #[test]
+    fn optimize_shrinks_the_document() {
+        let layers = polygon_layers();
+        let bytes = |level: u8| {
+            let opts = Options {
+                optimize: level,
+                ..sample().1
+            };
+            render(&layers, &opts, None).len()
+        };
+        let (b0, b1, b2) = (bytes(0), bytes(1), bytes(2));
+        assert!(b1 < b0, "relative encoding must be smaller: {b1} vs {b0}");
+        assert!(b2 <= b1, "shorthand must not be larger than relative: {b2} vs {b1}");
+    }
+
+    #[test]
+    fn shorthand_emits_h_and_v_for_axis_aligned_steps() {
+        let layers = polygon_layers();
+        let opts = Options {
+            optimize: 2,
+            ..sample().1
+        };
+        let d = d_of(&render(&layers, &opts, None));
+        assert!(d.starts_with('m'), "level 2 starts relative: {d}");
+        assert!(d.contains('h'), "horizontal run must use h: {d}");
+        assert!(d.contains('v'), "vertical run must use v: {d}");
+        assert!(!d.contains('L'), "no absolute lineto in level 2: {d}");
+        // The first ring is purely axis-aligned, so it must contain no lineto at
+        // all.  (The triangle in the second ring has a diagonal and legitimately
+        // keeps `l`.)
+        let first_ring = d.split('z').next().unwrap_or("");
+        assert!(
+            !first_ring.contains('l'),
+            "axis-aligned ring must not need l: {first_ring}"
+        );
+    }
+
+    #[test]
+    fn optimize_zero_is_absolute() {
+        let layers = polygon_layers();
+        let opts = Options {
+            optimize: 0,
+            ..sample().1
+        };
+        let d = d_of(&render(&layers, &opts, None));
+        assert!(d.starts_with('M'), "level 0 keeps absolute M: {d}");
+        assert!(d.contains('L'), "level 0 keeps absolute L: {d}");
+        assert!(!d.contains('h') && !d.contains('v'), "no shorthand: {d}");
+    }
+
+    #[test]
+    fn cubic_paths_use_relative_c() {
+        // Spline output must also compact; `h`/`v` never apply to a cubic, so
+        // level 2 and level 1 coincide there by design.
+        //
+        // The chain is deliberately long: a two-segment toy actually grows under
+        // relative encoding, because every delta still needs its own sign and
+        // digits while the absolute coordinates are still small.
+        let mut chain = Vec::new();
+        let mut x = 0.0f64;
+        let mut y = 0.0f64;
+        for i in 0..8 {
+            let lift = if i % 2 == 0 { 3.0 } else { -3.0 };
+            chain.push([
+                Pt::new(x, y),
+                Pt::new(x + 10.0, y + lift),
+                Pt::new(x + 20.0, y + lift),
+                Pt::new(x + 30.0, y),
+            ]);
+            x += 30.0;
+            y += 0.0;
+        }
+        let layers = vec![Layer {
+            color: Rgba::new(0, 0, 0, 255),
+            rings: vec![Ring::Cubic(chain)],
+        }];
+        let mut sizes = Vec::new();
+        for level in 0..=2u8 {
+            let opts = Options {
+                optimize: level,
+                ..sample().1
+            };
+            let d = d_of(&render(&layers, &opts, None));
+            sizes.push(d.len());
+            if level == 0 {
+                assert!(d.starts_with('M') && d.contains('C'), "absolute cubics: {d}");
+            } else {
+                assert!(d.starts_with('m') && d.contains('c'), "relative cubics: {d}");
+                assert!(!d.contains('C'), "no absolute cubic left: {d}");
+            }
+        }
+        assert!(
+            sizes[1] <= sizes[0],
+            "relative cubics must not be larger: {sizes:?}"
+        );
+        assert_eq!(sizes[1], sizes[2], "h/v never apply to a cubic: {sizes:?}");
+    }
+
+    #[test]
+    fn optimize_does_not_change_point_count() {
+        // A dropped coordinate would show up as a different number of numbers.
+        let layers = polygon_layers();
+        let n = |level: u8| {
+            let opts = Options {
+                optimize: level,
+                ..sample().1
+            };
+            numbers(&d_of(&render(&layers, &opts, None))).len()
+        };
+        assert_eq!(n(0), n(1), "relative encoding keeps every coordinate");
+        assert!(n(2) <= n(0), "shorthand only ever removes numbers");
+    }
+}

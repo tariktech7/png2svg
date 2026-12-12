@@ -1,0 +1,108 @@
+# png2svg
+
+**Turn a PNG or JPEG into clean, editable SVG — in a normal Windows window, on your own machine.**
+
+No server, no browser, no account, no upload, no credits. The program decodes the
+image itself, reduces it to a palette you control, traces every area into cubic
+Bézier curves, and lets you clean up the result before you export.
+
+![The png2svg editor](docs/screenshot.png)
+
+## Why it exists
+
+Most PNG-to-SVG tools are web pages that upload your file, or vectorisers that
+produce a thousand tiny polygons. png2svg is a single Windows program that:
+
+- keeps every pixel on your disk,
+- emits real curves instead of a polygon soup,
+- and gives you the cleanup tools you actually need afterwards.
+
+## What you can do
+
+| | |
+|---|---|
+| **Open** | PNG and JPEG, any size. Drag a file onto the window or use `Ctrl+O`. |
+| **Reduce** | 2 to 254 colours, with a live palette. Fold small colours into their surroundings in one undoable step. |
+| **Trace** | Spline (default) or polygon, with corner threshold, detail, splice, fit error and drop-area controls. |
+| **Select** | Click an area to select it. Scroll to grow the selection. `Shift`+scroll takes small fragments only. |
+| **Clean** | Merge selection, remove an area, remove a colour, remove the background — each one really edits the pixels, not just the preview. |
+| **Preview** | Raster, overlay and vector view of the same buffer, so what you see is what the SVG contains. |
+| **Export** | `Ctrl+S`, or *Save as…* for a chosen path. |
+
+Nothing is destructive: undo and redo cover every edit, including the remove
+tools.
+
+## Install
+
+**Installer (recommended)** — `png2svg-setup.exe` from the releases page.
+Per-user, no administrator rights, no console window. It installs to
+`%LOCALAPPDATA%\Programs\png2svg`, adds an *Open with* entry for `.png`, `.jpg`
+and `.jpeg`, and uninstalls from *Settings → Apps*.
+
+**Portable** — `png2svg-portable.zip`. Unzip anywhere and run `png2svg.exe`.
+Nothing is written outside the folder you export to.
+
+**From source**
+
+```bash
+git clone https://github.com/tarik/png2svg
+cd png2svg
+cargo build --release
+```
+
+On Windows use the MSVC toolchain (`rustup default stable-msvc`); the window
+needs the MSVC linker.
+
+## Command line
+
+The GUI is the program, but the engine is scriptable — useful for batches and
+for CI:
+
+```bash
+png2svg convert logo.png -o logo.svg --colors 8
+png2svg convert photo.jpg -o photo.svg --colors 16 --spline
+png2svg --help
+```
+
+`png2svg file.png` opens the editor with that file. No arguments opens the
+editor empty.
+
+## How it works
+
+```
+image bytes → RGBA raster → palette reduction → binary mask per colour
+            → contour tracing → spline fitting → SVG document
+```
+
+- **Palette reduction** — median cut over the image's own colours, then
+  nearest-colour assignment, so palette size is honest rather than guessed.
+- **Contour tracing** — Moore-neighbour boundary walk on the masks, holes kept
+  as separate subpaths with `fill-rule="evenodd"`.
+- **Spline fitting** — least-squares cubic Bézier fitting with a corner test,
+  which is why straight edges stay straight and round shapes stay round.
+- **Editor edits** — operate on the label map, then re-trace only what changed.
+
+The whole engine is dependency-free Rust; `eframe`/`egui` draws the window and
+`windows-sys` supplies the two native file dialogs. That is the complete
+dependency list.
+
+## Build the release artifacts
+
+```bat
+tools\package.bat
+```
+
+Builds `dist\png2svg-portable.zip` and `dist\png2svg-setup.exe`.
+
+## Tests
+
+```bash
+cargo test --release
+```
+
+The suite covers decoding, palette reduction, tracing invariants (closed rings,
+consistent winding), spline fitting, every editor operation and the SVG writer.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
