@@ -200,14 +200,19 @@ impl Project {
     }
 }
 
-/// Where the window keeps its own copy. `%LOCALAPPDATA%\png2svg\autosave.pspj`
-/// on Windows, the temp folder anywhere else.
-pub fn autosave_path() -> PathBuf {
-    let dir = std::env::var_os("LOCALAPPDATA")
+/// Where the window keeps what belongs to this machine rather than to a
+/// document: the autosave copy and the window shape.
+/// `%LOCALAPPDATA%\png2svg` on Windows, the temp folder anywhere else.
+pub fn data_dir() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
-        .join("png2svg");
-    dir.join("autosave.pspj")
+        .join("png2svg")
+}
+
+/// Where the window keeps its own copy: `autosave.pspj` in `data_dir`.
+pub fn autosave_path() -> PathBuf {
+    data_dir().join("autosave.pspj")
 }
 
 /// Write the copy the window keeps while the user works.

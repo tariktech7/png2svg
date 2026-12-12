@@ -16,6 +16,7 @@ mod decode;
 mod dialog;
 mod editor;
 mod gradient;
+mod window;
 mod gui;
 mod image;
 mod jpeg;

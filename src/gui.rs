@@ -197,9 +197,12 @@ pub struct EditorApp {
     autosave_at: std::time::Instant,
     /// The autosave failed once; say it once, not every few seconds.
     autosave_warned: bool,
-    /// The question about the last session is asked on the first frame, when
-    /// there is a window to ask in.
+    /// The first frame looked for the copy a closed session left behind.
     restore_checked: bool,
+    /// That copy, and how old it is, waiting for the user's answer in the
+    /// window. An offer, not a modal box: the start never opens a second window
+    /// that stands in front of the first.
+    restore_offer: Option<(PathBuf, String)>,
     /// How far the result strays from the picture, and where it looks worst.
     quality: crate::quality::Report,
     /// The weak spot the user clicked; the canvas jumps to it and marks it.
@@ -216,8 +219,21 @@ pub struct EditorApp {
 
 impl EditorApp {
     fn new(cc: &eframe::CreationContext<'_>, input: Option<PathBuf>) -> Self {
-        apply_style(&cc.egui_ctx, true);
-        let mut app = EditorApp {
+        let mut app = EditorApp::blank(&cc.egui_ctx);
+        if let Some(path) = input {
+            app.load(&path);
+        }
+        app.check_for_update(&cc.egui_ctx);
+        app
+    }
+
+    /// The window with nothing open yet.
+    ///
+    /// Separate from `new` so a test can build the real window from a bare
+    /// `egui::Context`: no display, no creation context, no update check.
+    fn blank(ctx: &egui::Context) -> Self {
+        apply_style(ctx, true);
+        EditorApp {
             input: None,
             original: None,
             source: None,
@@ -265,18 +281,14 @@ impl EditorApp {
             autosave_at: std::time::Instant::now(),
             autosave_warned: false,
             restore_checked: false,
+            restore_offer: None,
             quality: crate::quality::Report::default(),
             spot: None,
             spot_pending: false,
             wipe: 0.5,
             compare_side: false,
             batch: None,
-        };
-        if let Some(path) = input {
-            app.load(&path);
         }
-        app.check_for_update(&cc.egui_ctx);
-        app
     }
 
     // ------------------------------------------------------------- document ----
@@ -972,7 +984,7 @@ impl EditorApp {
     }
 
     /// Ask once about a session that was left behind, then get out of the way.
-    fn restore_last_session(&mut self) {
+    fn check_restore(&mut self) {
         self.restore_checked = true;
         let path = crate::project::autosave_path();
         if !path.exists() {
@@ -993,21 +1005,69 @@ impl EditorApp {
                 }
             })
             .unwrap_or_else(|| "earlier".to_string());
-        let text = format!(
-            "A session from {} was left open.\n\nRestore it?",
-            age
-        );
-        if crate::dialog::confirm("png2svg", &text) {
-            match crate::project::Project::load(&path) {
-                Ok(project) => {
-                    self.apply_project(project);
-                    self.note("Restored the last session.");
-                }
-                Err(e) => self.fail(e),
+        self.restore_offer = Some((path, age));
+    }
+
+    /// Take the offer: open the copy the last close left behind.
+    fn restore_session(&mut self, path: &Path) {
+        match crate::project::Project::load(path) {
+            Ok(project) => {
+                self.apply_project(project);
+                self.note("Restored the last session.");
             }
-        } else {
-            crate::project::drop_autosave();
-            self.note("The old session was dropped.");
+            Err(e) => self.fail(e),
+        }
+    }
+
+    /// Say no to the offer, and drop the copy so the next start is asked once.
+    fn discard_session(&mut self) {
+        crate::project::drop_autosave();
+        self.note("The old session was dropped.");
+    }
+
+    /// Keep the shape of the window for the next start.
+    fn save_window(&self, ctx: &egui::Context) {
+        let (inner, outer, maximized) = ctx.input(|i| {
+            let v = i.viewport();
+            (v.inner_rect, v.outer_rect, v.maximized)
+        });
+        let state = window_state(inner, outer, maximized, crate::window::load());
+        crate::window::save(&state);
+    }
+
+    /// The offer to restore, as one small panel inside the window.
+    fn restore_banner(&mut self, ctx: &egui::Context) {
+        let Some((path, age)) = self.restore_offer.clone() else {
+            return;
+        };
+        let mut answer = None;
+        let style = ctx.style();
+        egui::Area::new(egui::Id::new("restore-offer"))
+            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 90.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::popup(&style).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(format!("A session from {} was left open. Restore it?", age));
+                        if ui.button("Restore").clicked() {
+                            answer = Some(true);
+                        }
+                        if ui.button("Discard").clicked() {
+                            answer = Some(false);
+                        }
+                    });
+                });
+            });
+        match answer {
+            Some(true) => {
+                self.restore_session(&path);
+                self.restore_offer = None;
+            }
+            Some(false) => {
+                self.discard_session();
+                self.restore_offer = None;
+            }
+            None => {}
         }
     }
 
@@ -2442,18 +2502,35 @@ impl EditorApp {
                     } else {
                         egui::CursorIcon::Default
                     });
+                    // A start screen, not a blank stage: the name, what to do
+                    // and the two keys that save a search through the menu.
+                    let mid = full.center();
                     ui.painter().text(
-                        full.center() - egui::vec2(0.0, 12.0),
+                        mid - egui::vec2(0.0, 46.0),
                         egui::Align2::CENTER_CENTER,
-                        "Open a PNG or JPEG to start",
-                        egui::FontId::proportional(18.0),
+                        "png2svg",
+                        egui::FontId::proportional(22.0),
                         if hover { TEXT } else { DIM },
                     );
                     ui.painter().text(
-                        full.center() + egui::vec2(0.0, 16.0),
+                        mid - egui::vec2(0.0, 12.0),
+                        egui::Align2::CENTER_CENTER,
+                        "Open a PNG or JPEG to start",
+                        egui::FontId::proportional(16.0),
+                        if hover { TEXT } else { DIM },
+                    );
+                    ui.painter().text(
+                        mid + egui::vec2(0.0, 14.0),
                         egui::Align2::CENTER_CENTER,
                         "Click here, or drag a file onto the window, or press Ctrl+O",
                         egui::FontId::proportional(12.0),
+                        DIM,
+                    );
+                    ui.painter().text(
+                        mid + egui::vec2(0.0, 38.0),
+                        egui::Align2::CENTER_CENTER,
+                        "Ctrl+S saves the SVG next to the picture \u{00b7} the white seam compares it with the result",
+                        egui::FontId::proportional(11.0),
                         DIM,
                     );
                     if response.clicked() {
@@ -3125,6 +3202,16 @@ impl EditorApp {
 
 impl eframe::App for EditorApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.frame(ctx);
+    }
+}
+
+impl EditorApp {
+    /// One frame of the window.
+    ///
+    /// Separate from `eframe::App::update` so a test can draw the real window
+    /// with nothing but an `egui::Context`.
+    fn frame(&mut self, ctx: &egui::Context) {
         let title = match &self.input {
             Some(path) => format!(
                 "{} \u{2014} png2svg",
@@ -3143,12 +3230,13 @@ impl eframe::App for EditorApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(120));
         }
         if !self.restore_checked {
-            self.restore_last_session();
+            self.check_restore();
         }
         self.autosave_tick();
         // A deliberate close keeps the copy when work is not saved, so the next
         // start can offer it; a saved project already has its own file.
         if ctx.input(|i| i.viewport().close_requested()) {
+            self.save_window(ctx);
             let version = self.editor.as_ref().map(|e| e.version()).unwrap_or(0);
             if version != self.saved_version {
                 if let Some(project) = self.collect_project() {
@@ -3175,6 +3263,7 @@ impl eframe::App for EditorApp {
         self.update_banner(ctx);
         self.help_window(ctx);
         self.about_window(ctx);
+        self.restore_banner(ctx);
     }
 }
 
@@ -3491,13 +3580,50 @@ fn window_icon() -> egui::IconData {
     }
 }
 
+/// What the next start should remember about this window.
+///
+/// A maximised window shows the screen, not the shape the user chose, so its
+/// size is kept from the last start; its corner belongs to the screen, so the
+/// place is kept only while the window is not maximised.
+fn window_state(
+    inner: Option<egui::Rect>,
+    outer: Option<egui::Rect>,
+    maximized: Option<bool>,
+    previous: crate::window::WindowState,
+) -> crate::window::WindowState {
+    let maximized = maximized.unwrap_or(false);
+    let mut state = previous;
+    if !maximized {
+        if let Some(inner) = inner {
+            if inner.width() >= crate::window::MIN_WIDTH
+                && inner.height() >= crate::window::MIN_HEIGHT
+            {
+                state.width = inner.width();
+                state.height = inner.height();
+            }
+        }
+        if let Some(outer) = outer {
+            state.x = Some(outer.min.x);
+            state.y = Some(outer.min.y);
+        }
+    }
+    state.maximized = maximized;
+    state
+}
+
 pub fn run(input: Option<PathBuf>) -> Result<(), String> {
+    let remembered = crate::window::load();
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([remembered.width, remembered.height])
+        .with_min_inner_size([crate::window::MIN_WIDTH, crate::window::MIN_HEIGHT])
+        .with_maximized(remembered.maximized)
+        .with_title("png2svg")
+        .with_icon(std::sync::Arc::new(window_icon()));
+    if let Some((x, y)) = remembered.sane_pos() {
+        viewport = viewport.with_position([x, y]);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_maximized(true)
-            .with_min_inner_size([800.0, 560.0])
-            .with_title("png2svg")
-            .with_icon(std::sync::Arc::new(window_icon())),
+        viewport,
         ..Default::default()
     };
 
@@ -3632,6 +3758,173 @@ mod tests {
         assert_eq!(alpha(4, 4), 128, "half transparent stays half transparent");
         assert_eq!(alpha(0, 0), 0, "outside stays fully transparent");
         assert_eq!(buf[(4 * 8 + 4) * 4], 200, "the colour stays unblended");
+    }
+
+    /// Drive the real window for one frame, without a window, and give back the
+    /// texts it painted. This is what a window test looks at.
+    fn frame_texts(
+        app: &mut EditorApp,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> Vec<String> {
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 840.0));
+        let input = egui::RawInput {
+            screen_rect: Some(screen),
+            events,
+            ..Default::default()
+        };
+        let out = ctx.run(input, |ctx| app.frame(ctx));
+        let mut found = Vec::new();
+        for clipped in &out.shapes {
+            text_of(&clipped.shape, &mut found);
+        }
+        found
+    }
+
+    fn text_of(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+            egui::Shape::Vec(items) => items.iter().for_each(|s| text_of(s, out)),
+            _ => {}
+        }
+    }
+
+    /// The first frame is the start window: it says what to do and opens
+    /// nothing by itself.
+    #[test]
+    fn the_start_window_shows_what_to_do() {
+        let ctx = egui::Context::default();
+        let mut app = EditorApp::blank(&ctx);
+        app.restore_checked = true; // a test never reads the real autosave
+        let texts = frame_texts(&mut app, &ctx, Vec::new());
+        let says = |want: &str| texts.iter().any(|t| t.contains(want));
+        assert!(says("Open a PNG or JPEG to start"), "{texts:?}");
+        assert!(says("Ctrl+O"), "the ways to open are named: {texts:?}");
+        assert!(says("Ctrl+S"), "the start names the useful keys: {texts:?}");
+        assert!(app.editor.is_none(), "nothing is opened by itself");
+        let again = frame_texts(&mut app, &ctx, Vec::new());
+        assert!(
+            again.iter().any(|t| t.contains("Open a PNG or JPEG to start")),
+            "the start stays the start: {again:?}"
+        );
+    }
+
+    /// The session a close left behind is offered inside the window, not as a
+    /// system box that stands in front of it.
+    #[test]
+    fn a_left_over_session_is_offered_inside_the_window() {
+        let ctx = egui::Context::default();
+        let mut app = EditorApp::blank(&ctx);
+        app.restore_checked = true;
+        app.restore_offer = Some((PathBuf::from("left.pspj"), "12 minutes ago".to_string()));
+        // The first frame sizes the panel; the window repaints on its own for
+        // the first seconds, so the second frame is what the user sees.
+        frame_texts(&mut app, &ctx, Vec::new());
+        let texts = frame_texts(&mut app, &ctx, Vec::new());
+        let says = |want: &str| texts.iter().any(|t| t.contains(want));
+        assert!(says("12 minutes ago"), "{texts:?}");
+        assert!(texts.iter().any(|t| t.trim() == "Restore"), "{texts:?}");
+        assert!(texts.iter().any(|t| t.trim() == "Discard"), "{texts:?}");
+        assert!(
+            app.restore_offer.is_some(),
+            "an offer stays until it is answered"
+        );
+    }
+
+    /// A picture in the window: both panes are captioned, and the SVG exists
+    /// before the first frame is drawn.
+    #[test]
+    fn a_loaded_picture_paints_both_halves() {
+        let ctx = egui::Context::default();
+        let mut app = EditorApp::blank(&ctx);
+        app.restore_checked = true;
+        let (w, h) = (24usize, 18usize);
+        let mut img = Image::blank(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                img.pixels[y * w + x] = if x < w / 2 {
+                    Rgba::new(20, 40, 200, 255)
+                } else {
+                    Rgba::new(240, 240, 240, 255)
+                };
+            }
+        }
+        app.original = Some(img.clone());
+        app.rebuild_from(&img);
+        assert!(app.editor.is_some(), "tracing produces an editor");
+        assert!(app.svg.starts_with("<?xml"), "the SVG is written");
+        let texts = frame_texts(&mut app, &ctx, Vec::new());
+        assert!(texts.iter().any(|t| t.contains("Original")), "{texts:?}");
+        assert!(texts.iter().any(|t| t.contains("Result")), "{texts:?}");
+    }
+
+    /// A key with no modifier does what the help says it does.
+    #[test]
+    fn the_b_key_picks_the_circle_tool() {
+        let ctx = egui::Context::default();
+        let mut app = EditorApp::blank(&ctx);
+        app.restore_checked = true;
+        frame_texts(&mut app, &ctx, Vec::new());
+        assert!(matches!(app.tool, Tool::Select), "the start is the select tool");
+        let press = vec![egui::Event::Key {
+            key: egui::Key::B,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::default(),
+        }];
+        frame_texts(&mut app, &ctx, press);
+        assert!(matches!(app.tool, Tool::Circle), "B picks the circle tool");
+    }
+
+    /// A window closed maximised must not come back 1920 wide in a 1280 screen.
+    #[test]
+    fn a_maximized_close_keeps_the_shape_the_user_chose() {
+        let previous = crate::window::WindowState {
+            width: 1000.0,
+            height: 700.0,
+            x: Some(10.0),
+            y: Some(20.0),
+            maximized: false,
+        };
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1920.0, 1040.0));
+        let state = window_state(Some(screen), Some(screen), Some(true), previous);
+        assert!(state.maximized);
+        assert_eq!(
+            (state.width, state.height),
+            (1000.0, 700.0),
+            "the screen size is not the window size"
+        );
+        assert_eq!(state.sane_pos(), Some((10.0, 20.0)));
+    }
+
+    /// A normal close remembers both the size and the corner.
+    #[test]
+    fn a_normal_close_remembers_where_the_window_was() {
+        let inner = egui::Rect::from_min_size(egui::pos2(120.0, 80.0), egui::vec2(1100.0, 720.0));
+        let outer = egui::Rect::from_min_size(egui::pos2(112.0, 48.0), egui::vec2(1116.0, 752.0));
+        let state = window_state(
+            Some(inner),
+            Some(outer),
+            Some(false),
+            crate::window::WindowState::default(),
+        );
+        assert_eq!((state.width, state.height), (1100.0, 720.0));
+        assert_eq!(state.sane_pos(), Some((112.0, 48.0)));
+        assert!(!state.maximized);
+    }
+
+    /// A shrink below the minimum is not a window the next start should open.
+    #[test]
+    fn a_window_below_the_minimum_keeps_its_old_size() {
+        let previous = crate::window::WindowState {
+            width: 1000.0,
+            height: 700.0,
+            ..crate::window::WindowState::default()
+        };
+        let tiny = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(200.0, 100.0));
+        let state = window_state(Some(tiny), None, Some(false), previous);
+        assert_eq!((state.width, state.height), (1000.0, 700.0));
     }
 
     /// A preset that only moves the curve settings must not ask for a new
