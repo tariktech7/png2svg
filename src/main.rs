@@ -21,6 +21,7 @@ mod pipeline;
 mod png;
 mod pick;
 mod preset;
+mod project;
 mod quantize;
 mod resample;
 mod server;

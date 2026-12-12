@@ -175,6 +175,16 @@ pub struct EditorApp {
     started: std::time::Instant,
     /// The file the fixed palette came from, for the label under the palette.
     palette_path: Option<PathBuf>,
+    /// Where this session was last saved on purpose.
+    project_path: Option<PathBuf>,
+    /// The label-map version already on disk, so the autosave knows what is new.
+    saved_version: u64,
+    autosave_at: std::time::Instant,
+    /// The autosave failed once; say it once, not every few seconds.
+    autosave_warned: bool,
+    /// The question about the last session is asked on the first frame, when
+    /// there is a window to ask in.
+    restore_checked: bool,
 }
 
 impl EditorApp {
@@ -223,6 +233,11 @@ impl EditorApp {
             update_rx: None,
             started: std::time::Instant::now(),
             palette_path: None,
+            project_path: None,
+            saved_version: 0,
+            autosave_at: std::time::Instant::now(),
+            autosave_warned: false,
+            restore_checked: false,
         };
         if let Some(path) = input {
             app.load(&path);
@@ -293,6 +308,9 @@ impl EditorApp {
         self.growth.clear();
         self.marked = None;
         self.render();
+        // A fresh label map has no edits to lose yet, so nothing is unsaved and
+        // the autosave stays quiet until the user changes something.
+        self.saved_version = self.editor.as_ref().map(|e| e.version()).unwrap_or(0);
         self.last_ms = started.elapsed().as_millis();
     }
 
@@ -307,6 +325,9 @@ impl EditorApp {
         self.growth.clear();
         self.marked = None;
         self.render();
+        // A fresh label map has no edits to lose yet, so nothing is unsaved and
+        // the autosave stays quiet until the user changes something.
+        self.saved_version = self.editor.as_ref().map(|e| e.version()).unwrap_or(0);
         self.last_ms = started.elapsed().as_millis();
     }
 
@@ -798,6 +819,184 @@ impl EditorApp {
         crate::dialog::confirm("png2svg", &text)
     }
 
+    // -------------------------------------------------------------- projects ----
+
+    /// The current session as a file. `None` when there is nothing to save.
+    fn collect_project(&self) -> Option<crate::project::Project> {
+        let ed = self.editor.as_ref()?;
+        Some(crate::project::Project {
+            input: self.input.clone(),
+            width: ed.width,
+            height: ed.height,
+            palette: ed.palette.clone(),
+            labels: ed.labels.clone(),
+            cfg: self.cfg.clone(),
+            upscale: self.upscale,
+            denoise: self.denoise,
+        })
+    }
+
+    /// Save on purpose, to a path the user picks.
+    fn save_project_as(&mut self) {
+        let Some(project) = self.collect_project() else {
+            self.fail("Open an image first.".to_string());
+            return;
+        };
+        let default = self
+            .input
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .map(|s| format!("{}.pspj", s.to_string_lossy()))
+            .unwrap_or_else(|| "session.pspj".to_string());
+        let Some(path) = crate::dialog::save_project(&default) else {
+            return;
+        };
+        match project.save(&path) {
+            Ok(()) => {
+                self.project_path = Some(path.clone());
+                self.saved_version = self.editor.as_ref().map(|e| e.version()).unwrap_or(0);
+                // The copy on disk is no longer needed: the real one exists.
+                crate::project::drop_autosave();
+                self.note(format!("Saved {}.", path.display()));
+            }
+            Err(e) => self.fail(e),
+        }
+    }
+
+    /// Pick a saved session and continue with it.
+    fn open_project(&mut self) {
+        let Some(path) = crate::dialog::open_project() else {
+            return;
+        };
+        match crate::project::Project::load(&path) {
+            Ok(project) => {
+                self.apply_project(project);
+                self.project_path = Some(path.clone());
+                self.note(format!("Opened {}.", path.display()));
+            }
+            Err(e) => self.fail(e),
+        }
+    }
+
+    /// Put a loaded session back into the window.
+    fn apply_project(&mut self, project: crate::project::Project) {
+        self.input = project.input.clone();
+        self.original = project
+            .input
+            .as_ref()
+            .and_then(|path| std::fs::read(path).ok())
+            .and_then(|bytes| crate::decode::decode_image(&bytes).ok());
+        let mut cfg = project.cfg.clone();
+        cfg.upscale = project.upscale;
+        cfg.denoise = project.denoise;
+        self.cfg = cfg;
+        self.upscale = project.upscale;
+        self.denoise = project.denoise;
+        self.palette_path = None;
+        // The pixels are prepared again the way a rebuild does it, so the
+        // colour slider still works; the label map itself comes from the file.
+        if let Some(image) = self.original.clone() {
+            let (source, prepared) = crate::pipeline::prepare(&image, &self.cfg);
+            self.source = Some(source);
+            self.trace_cfg = prepared;
+        } else {
+            self.source = None;
+            self.trace_cfg = crate::pipeline::scale_cfg(&self.cfg, self.upscale);
+        }
+        let q = crate::quantize::Quantized {
+            palette: project.palette.clone(),
+            labels: project.labels.clone(),
+            width: project.width,
+            height: project.height,
+        };
+        self.editor = Some(Editor::new(&q));
+        self.selection.clear();
+        self.seed = None;
+        self.growth.clear();
+        self.marked = None;
+        self.fit_pending = true;
+        self.ring_cache.clear();
+        self.render();
+        self.saved_version = self.editor.as_ref().map(|e| e.version()).unwrap_or(0);
+        self.status = match &self.input {
+            Some(path) => format!(
+                "{} \u{00b7} session restored",
+                path.file_name().unwrap_or_default().to_string_lossy()
+            ),
+            None => "Session restored.".to_string(),
+        };
+    }
+
+    /// Ask once about a session that was left behind, then get out of the way.
+    fn restore_last_session(&mut self) {
+        self.restore_checked = true;
+        let path = crate::project::autosave_path();
+        if !path.exists() {
+            return;
+        }
+        let age = std::fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| std::time::SystemTime::now().duration_since(t).ok())
+            .map(|d| {
+                let mins = d.as_secs() / 60;
+                if mins < 1 {
+                    "a minute ago".to_string()
+                } else if mins < 60 {
+                    format!("{} minutes ago", mins)
+                } else {
+                    format!("{} hours ago", mins / 60)
+                }
+            })
+            .unwrap_or_else(|| "earlier".to_string());
+        let text = format!(
+            "A session from {} was left open.\n\nRestore it?",
+            age
+        );
+        if crate::dialog::confirm("png2svg", &text) {
+            match crate::project::Project::load(&path) {
+                Ok(project) => {
+                    self.apply_project(project);
+                    self.note("Restored the last session.");
+                }
+                Err(e) => self.fail(e),
+            }
+        } else {
+            crate::project::drop_autosave();
+            self.note("The old session was dropped.");
+        }
+    }
+
+    /// Keep a copy on disk while the user works, at most every few seconds.
+    fn autosave_tick(&mut self) {
+        if self.editor.is_none() {
+            return;
+        }
+        let version = self.editor.as_ref().map(|e| e.version()).unwrap_or(0);
+        if version == self.saved_version {
+            return;
+        }
+        if self.autosave_at.elapsed() < std::time::Duration::from_secs(4) {
+            return;
+        }
+        self.autosave_at = std::time::Instant::now();
+        let Some(project) = self.collect_project() else {
+            return;
+        };
+        match crate::project::save_autosave(&project) {
+            Ok(_) => {
+                self.saved_version = version;
+                self.autosave_warned = false;
+            }
+            Err(e) => {
+                if !self.autosave_warned {
+                    self.autosave_warned = true;
+                    self.fail(format!("Autosave failed: {}", e));
+                }
+            }
+        }
+    }
+
     fn export(&mut self) {
         if self.editor.is_none() {
             self.fail("Open an image first.".to_string());
@@ -1209,6 +1408,23 @@ impl EditorApp {
         ui.menu_button("File", |ui| {
             if ui.button("Open\u{2026}").clicked() {
                 self.open_dialog();
+                ui.close_menu();
+            }
+            ui.separator();
+            if ui
+                .add_enabled(self.editor.is_some(), egui::Button::new("Save project\u{2026}"))
+                .on_hover_text("The label map, the palette and the settings in one file")
+                .clicked()
+            {
+                self.save_project_as();
+                ui.close_menu();
+            }
+            if ui
+                .button("Open project\u{2026}")
+                .on_hover_text("Continue a saved session")
+                .clicked()
+            {
+                self.open_project();
                 ui.close_menu();
             }
             ui.separator();
@@ -2433,6 +2649,20 @@ impl eframe::App for EditorApp {
         // covers that case, then stops - it costs nothing when all is well.
         if self.started.elapsed() < std::time::Duration::from_secs(3) {
             ctx.request_repaint_after(std::time::Duration::from_millis(120));
+        }
+        if !self.restore_checked {
+            self.restore_last_session();
+        }
+        self.autosave_tick();
+        // A deliberate close keeps the copy when work is not saved, so the next
+        // start can offer it; a saved project already has its own file.
+        if ctx.input(|i| i.viewport().close_requested()) {
+            let version = self.editor.as_ref().map(|e| e.version()).unwrap_or(0);
+            if version != self.saved_version {
+                if let Some(project) = self.collect_project() {
+                    let _ = crate::project::save_autosave(&project);
+                }
+            }
         }
         self.shortcuts(ctx);
         self.poll_update(ctx);

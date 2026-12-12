@@ -34,6 +34,8 @@ produce a thousand tiny polygons. png2svg is a single Windows program that:
 | **Clean up slivers** | `--despeckle N` absorbs colour islands of up to N pixels into the neighbouring colour before tracing, so no microscopic areas survive. |
 | **Drop the background** | `--remove-background` makes every area that touches the image edge transparent. The white *inside* a logo (letters, inner frame) stays, and so does a frame or outline around the picture — it only *surrounds* the picture instead of filling it. |
 | **Export** | `Ctrl+S`, or *Save as…* for a chosen path. |
+| **Project file** | *File → Save project…* writes the working state to one `.pspj` file: the label map, the palette, the settings and the path of the picture. *Open project…* puts it back, merges and all. The label map is run-length encoded, so a 400×400 session is a few kB. |
+| **Autosave** | The window writes its own copy to `%LOCALAPPDATA%\png2svg\autosave.pspj` about four seconds after a change. A crash, a forced kill or simply closing with unsaved work leaves that copy behind, and the next start asks *Restore it?*. Answer *No* and the copy is deleted. Saving a project on purpose deletes it too. |
 
 Nothing is destructive: undo and redo cover every edit, including the remove
 tools, and the menu names the step (*Undo Merge*, *Undo Remove background*).

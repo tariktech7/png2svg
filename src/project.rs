@@ -1,0 +1,541 @@
+//! Project files: the working state of one picture, on disk.
+//!
+//! A session lives in memory only. One crash, one hard kill, or one evening
+//! spent on a good result and closed by accident, and the merges are gone. This
+//! file writes the label map, the palette and the settings into a single file,
+//! so the window can save on purpose and keep a copy on its own while the user
+//! works.
+//!
+//! The format is private and deliberately boring:
+//!
+//! ```text
+//! "PSPJ"  u16 version
+//! path    u32 length + UTF-8 bytes (0 = no file)
+//! width   u32
+//! height  u32
+//! palette u16 count + 4 bytes each (r,g,b,a)
+//! fixed   u16 count + 4 bytes each   (the palette forced from a file, if any)
+//! labels  RLE: u32 pair count + (i32 value, u32 run) each
+//! settings: fixed order, see `write_settings`
+//! ```
+//!
+//! Everything is little-endian. The label map is run-length encoded because it
+//! is almost always long runs of one value; a 1600x1600 picture with a dozen
+//! colours shrinks from 10 MB to a few hundred kB, which is what makes an
+//! autosave every few seconds acceptable.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use crate::cli::{Config, FitMode};
+use crate::image::Rgba;
+use crate::preset::PresetKind;
+use crate::quantize::Mode;
+
+const MAGIC: &[u8; 4] = b"PSPJ";
+const VERSION: u16 = 1;
+
+/// One saved session.
+#[derive(Clone)]
+pub struct Project {
+    /// The picture the session came from, when there is one.
+    pub input: Option<PathBuf>,
+    pub width: usize,
+    pub height: usize,
+    /// The colours the label map uses, in label order.
+    pub palette: Vec<Rgba>,
+    /// One palette index per pixel; -1 is transparent.
+    pub labels: Vec<i32>,
+    /// The settings the window shows.
+    pub cfg: Config,
+    pub upscale: u32,
+    pub denoise: f64,
+}
+
+impl Project {
+    /// Write the session. `path` is replaced atomically: the bytes go to a
+    /// neighbour file first, so a crash in the middle cannot destroy the
+    /// previous save.
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        let bytes = self.encode()?;
+        let tmp = path.with_extension("pspj-tmp");
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| format!("Cannot create {}: {}", dir.display(), e))?;
+        }
+        {
+            let mut file = std::fs::File::create(&tmp)
+                .map_err(|e| format!("Cannot write {}: {}", tmp.display(), e))?;
+            file.write_all(&bytes)
+                .map_err(|e| format!("Cannot write {}: {}", tmp.display(), e))?;
+        }
+        std::fs::rename(&tmp, path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("Cannot write {}: {}", path.display(), e)
+        })
+    }
+
+    pub fn load(path: &Path) -> Result<Project, String> {
+        let bytes = std::fs::read(path).map_err(|e| format!("Cannot read {}: {}", path.display(), e))?;
+        Project::decode(&bytes)
+    }
+
+    /// The whole file as bytes. Separated from `save` so the tests can round
+    /// trip without touching the disk.
+    pub fn encode(&self) -> Result<Vec<u8>, String> {
+        if self.labels.len() != self.width * self.height {
+            return Err("the label map does not match the size".to_string());
+        }
+        if self.palette.is_empty() || self.palette.len() > 256 {
+            return Err("a project needs 1 to 256 colours".to_string());
+        }
+        let mut out: Vec<u8> = Vec::with_capacity(self.labels.len() / 4 + 1024);
+        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(&VERSION.to_le_bytes());
+
+        let path_bytes = self
+            .input
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let path_bytes = path_bytes.into_bytes();
+        out.extend_from_slice(&(path_bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&path_bytes);
+
+        out.extend_from_slice(&(self.width as u32).to_le_bytes());
+        out.extend_from_slice(&(self.height as u32).to_le_bytes());
+
+        out.extend_from_slice(&(self.palette.len() as u16).to_le_bytes());
+        for c in &self.palette {
+            out.extend_from_slice(&[c.r, c.g, c.b, c.a]);
+        }
+        out.extend_from_slice(&(self.cfg.palette.len() as u16).to_le_bytes());
+        for c in &self.cfg.palette {
+            out.extend_from_slice(&[c.r, c.g, c.b, c.a]);
+        }
+
+        // Run-length encoded label map.
+        let mut runs: Vec<(i32, u32)> = Vec::new();
+        for &l in &self.labels {
+            match runs.last_mut() {
+                Some((value, len)) if *value == l && *len < u32::MAX => *len += 1,
+                _ => runs.push((l, 1)),
+            }
+        }
+        out.extend_from_slice(&(runs.len() as u32).to_le_bytes());
+        for (value, len) in runs {
+            out.extend_from_slice(&value.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+        }
+
+        write_settings(&mut out, &self.cfg, self.upscale, self.denoise);
+        Ok(out)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Project, String> {
+        let mut r = Reader { data: bytes, at: 0 };
+        if r.take(4)? != MAGIC {
+            return Err("not a png2svg project file".to_string());
+        }
+        let version = r.u16()?;
+        if version != VERSION {
+            return Err(format!(
+                "this project was written by another version (file {}, this build {})",
+                version, VERSION
+            ));
+        }
+        let path_len = r.u32()? as usize;
+        let raw = r.take(path_len)?;
+        let input = if raw.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(String::from_utf8_lossy(raw).into_owned()))
+        };
+        let width = r.u32()? as usize;
+        let height = r.u32()? as usize;
+        if width == 0 || height == 0 || width > 20000 || height > 20000 {
+            return Err("the project has no usable size".to_string());
+        }
+        let palette = r.colours()?;
+        if palette.is_empty() {
+            return Err("the project has no palette".to_string());
+        }
+        let fixed = r.colours()?;
+
+        let pair_count = r.u32()? as usize;
+        let total = width * height;
+        let mut labels: Vec<i32> = Vec::with_capacity(total);
+        for _ in 0..pair_count {
+            let value = r.i32()?;
+            let len = r.u32()? as usize;
+            if labels.len() + len > total {
+                return Err("the label map is longer than the picture".to_string());
+            }
+            labels.resize(labels.len() + len, value);
+        }
+        if labels.len() != total {
+            return Err("the label map is shorter than the picture".to_string());
+        }
+        if labels.iter().any(|&l| l >= palette.len() as i32) {
+            return Err("a label points at a colour the palette does not have".to_string());
+        }
+
+        let (mut cfg, upscale, denoise) = read_settings(&mut r)?;
+        cfg.palette = fixed;
+        Ok(Project {
+            input,
+            width,
+            height,
+            palette,
+            labels,
+            cfg,
+            upscale,
+            denoise,
+        })
+    }
+}
+
+/// Where the window keeps its own copy. `%LOCALAPPDATA%\png2svg\autosave.pspj`
+/// on Windows, the temp folder anywhere else.
+pub fn autosave_path() -> PathBuf {
+    let dir = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("png2svg");
+    dir.join("autosave.pspj")
+}
+
+/// Write the copy the window keeps while the user works.
+pub fn save_autosave(project: &Project) -> Result<PathBuf, String> {
+    let path = autosave_path();
+    project.save(&path)?;
+    Ok(path)
+}
+
+/// Drop the copy, e.g. when the user says the session is not worth keeping.
+pub fn drop_autosave() {
+    let _ = std::fs::remove_file(autosave_path());
+}
+
+// ------------------------------------------------------------------ settings --
+
+fn write_settings(out: &mut Vec<u8>, cfg: &Config, upscale: u32, denoise: f64) {
+    for v in [
+        cfg.corner_deg,
+        cfg.length_threshold,
+        cfg.splice_deg,
+        cfg.fit_error,
+        cfg.min_area,
+        cfg.tolerance,
+        denoise,
+    ] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    for v in [
+        cfg.colors as u32,
+        cfg.smooth,
+        upscale,
+        cfg.despeckle as u32,
+    ] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out.push(match cfg.fit {
+        FitMode::Spline => 0,
+        FitMode::Polygon => 1,
+    });
+    out.push(match cfg.mode {
+        Mode::Color => 0,
+        Mode::Bw => 1,
+    });
+    out.push(cfg.optimize);
+    out.push(cfg.precision as u8);
+    out.push(cfg.kmeans as u8);
+    out.push(cfg.alpha_threshold);
+    out.push(cfg.color_precision);
+    out.push(if cfg.include_size { 1 } else { 0 });
+    out.push(match cfg.preset {
+        None => 0,
+        Some(PresetKind::Logo) => 1,
+        Some(PresetKind::Icon) => 2,
+        Some(PresetKind::Photo) => 3,
+        Some(PresetKind::Scan) => 4,
+        Some(PresetKind::Lineart) => 5,
+    });
+}
+
+fn read_settings(r: &mut Reader<'_>) -> Result<(Config, u32, f64), String> {
+    let corner_deg = r.f64()?;
+    let length_threshold = r.f64()?;
+    let splice_deg = r.f64()?;
+    let fit_error = r.f64()?;
+    let min_area = r.f64()?;
+    let tolerance = r.f64()?;
+    let denoise = r.f64()?;
+    let colors = r.u32()? as usize;
+    let smooth = r.u32()?;
+    let upscale = r.u32()?;
+    let despeckle = r.u32()? as usize;
+    let fit = match r.u8()? {
+        0 => FitMode::Spline,
+        1 => FitMode::Polygon,
+        _ => return Err("unknown fit mode in the project".to_string()),
+    };
+    let mode = match r.u8()? {
+        0 => Mode::Color,
+        1 => Mode::Bw,
+        _ => return Err("unknown colour mode in the project".to_string()),
+    };
+    let optimize = r.u8()?;
+    let precision = r.u8()? as usize;
+    let kmeans = r.u8()? as u32;
+    let alpha_threshold = r.u8()?;
+    let color_precision = r.u8()?;
+    let include_size = r.u8()? != 0;
+    let preset = match r.u8()? {
+        0 => None,
+        1 => Some(PresetKind::Logo),
+        2 => Some(PresetKind::Icon),
+        3 => Some(PresetKind::Photo),
+        4 => Some(PresetKind::Scan),
+        5 => Some(PresetKind::Lineart),
+        _ => None,
+    };
+
+    let mut cfg = Config::default();
+    cfg.corner_deg = corner_deg;
+    cfg.length_threshold = length_threshold;
+    cfg.splice_deg = splice_deg;
+    cfg.fit_error = fit_error;
+    cfg.min_area = min_area;
+    cfg.tolerance = tolerance;
+    cfg.colors = colors.clamp(2, 254);
+    cfg.smooth = smooth;
+    cfg.despeckle = despeckle;
+    cfg.fit = fit;
+    cfg.mode = mode;
+    cfg.optimize = optimize.min(2);
+    cfg.precision = precision.min(8);
+    cfg.kmeans = kmeans;
+    cfg.alpha_threshold = alpha_threshold;
+    cfg.color_precision = color_precision.clamp(1, 8);
+    cfg.include_size = include_size;
+    cfg.preset = preset;
+    Ok((cfg, upscale.clamp(1, 4), denoise.max(0.0)))
+}
+
+struct Reader<'a> {
+    data: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
+        if self.at + n > self.data.len() {
+            return Err("the project file ends too early".to_string());
+        }
+        let slice = &self.data[self.at..self.at + n];
+        self.at += n;
+        Ok(slice)
+    }
+    fn u8(&mut self) -> Result<u8, String> {
+        Ok(self.take(1)?[0])
+    }
+    fn u16(&mut self) -> Result<u16, String> {
+        let b = self.take(2)?;
+        Ok(u16::from_le_bytes([b[0], b[1]]))
+    }
+    fn u32(&mut self) -> Result<u32, String> {
+        let b = self.take(4)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+    fn i32(&mut self) -> Result<i32, String> {
+        Ok(self.u32()? as i32)
+    }
+    fn f64(&mut self) -> Result<f64, String> {
+        let b = self.take(8)?;
+        Ok(f64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }
+    fn colours(&mut self) -> Result<Vec<Rgba>, String> {
+        let count = self.u16()? as usize;
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            let b = self.take(4)?;
+            out.push(Rgba {
+                r: b[0],
+                g: b[1],
+                b: b[2],
+                a: b[3],
+            });
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> Project {
+        let (w, h) = (6usize, 4usize);
+        let mut labels = vec![0i32; w * h];
+        for y in 1..3 {
+            for x in 2..5 {
+                labels[y * w + x] = 1;
+            }
+        }
+        let mut cfg = Config::default();
+        cfg.colors = 8;
+        cfg.corner_deg = 80.0;
+        cfg.fit = FitMode::Polygon;
+        cfg.palette = vec![Rgba { r: 9, g: 8, b: 7, a: 255 }];
+        cfg.preset = Some(PresetKind::Logo);
+        Project {
+            input: Some(PathBuf::from("C:/pictures/logo.png")),
+            width: w,
+            height: h,
+            palette: vec![
+                Rgba { r: 255, g: 255, b: 255, a: 255 },
+                Rgba { r: 0, g: 0, b: 0, a: 255 },
+            ],
+            labels,
+            cfg,
+            upscale: 2,
+            denoise: 0.75,
+        }
+    }
+
+    #[test]
+    fn a_project_round_trips_through_its_bytes() {
+        let p = sample();
+        let bytes = p.encode().unwrap();
+        let back = Project::decode(&bytes).unwrap();
+        assert_eq!(back.input, p.input);
+        assert_eq!((back.width, back.height), (p.width, p.height));
+        assert_eq!(back.labels, p.labels);
+        assert_eq!(back.palette.len(), 2);
+        assert_eq!(back.palette[1].r, 0);
+        assert_eq!(back.cfg.palette.len(), 1, "the fixed palette survives");
+        assert_eq!(back.cfg.colors, 8);
+        assert_eq!(back.cfg.corner_deg, 80.0);
+        assert_eq!(back.cfg.fit, FitMode::Polygon);
+        assert_eq!(back.cfg.preset, Some(PresetKind::Logo));
+        assert_eq!(back.upscale, 2);
+        assert!((back.denoise - 0.75).abs() < 1e-9);
+    }
+
+    /// Runs of one value must not cost four bytes per pixel: this is what makes
+    /// an autosave every few seconds cheap.
+    #[test]
+    fn runs_keep_a_flat_map_small() {
+        let (w, h) = (400usize, 400usize);
+        let mut labels = vec![0i32; w * h];
+        labels[0] = 1;
+        let p = Project {
+            input: None,
+            width: w,
+            height: h,
+            palette: vec![
+                Rgba { r: 255, g: 255, b: 255, a: 255 },
+                Rgba { r: 0, g: 0, b: 0, a: 255 },
+            ],
+            labels,
+            cfg: Config::default(),
+            upscale: 1,
+            denoise: 0.0,
+        };
+        let bytes = p.encode().unwrap();
+        assert!(
+            bytes.len() < 4000,
+            "160k pixels became {} bytes",
+            bytes.len()
+        );
+        assert_eq!(Project::decode(&bytes).unwrap().labels.len(), w * h);
+    }
+
+    #[test]
+    fn a_foreign_or_broken_file_is_a_sentence() {
+        assert!(Project::decode(b"not a project").is_err());
+        let bytes = sample().encode().unwrap();
+        for cut in [5usize, 20, bytes.len() / 2, bytes.len() - 3] {
+            match Project::decode(&bytes[..cut]) {
+                Ok(_) => panic!("a file cut at {cut} must not load"),
+                Err(err) => assert!(!err.is_empty(), "a cut file must explain itself"),
+            }
+        }
+        // Right shape, wrong label: impossible palette index.
+        let mut p = sample();
+        p.labels[0] = 7;
+        let broken = p.encode().unwrap();
+        assert!(Project::decode(&broken).is_err());
+    }
+
+    /// The window's own copy must land where `autosave_path` says and must be
+    /// readable again. A real session on this machine is never touched.
+    #[test]
+    fn the_autosave_copy_lands_and_can_be_read_again() {
+        let path = autosave_path();
+        if path.exists() {
+            return; // never clobber a session the user is working on
+        }
+        let p = sample();
+        let saved = save_autosave(&p).expect("autosave must write");
+        assert!(saved.exists());
+        assert_eq!(Project::load(&saved).unwrap().labels, p.labels);
+        drop_autosave();
+        assert!(!saved.exists(), "dropping removes the copy");
+    }
+
+    /// The reader must follow the layout in the header of this file, not just
+    /// agree with the writer. These bytes are assembled by hand.
+    #[test]
+    fn a_file_assembled_by_hand_loads() {
+        let mut b: Vec<u8> = Vec::new();
+        b.extend_from_slice(b"PSPJ");
+        b.extend_from_slice(&1u16.to_le_bytes());
+        let path = b"C:/x.png";
+        b.extend_from_slice(&(path.len() as u32).to_le_bytes());
+        b.extend_from_slice(path);
+        b.extend_from_slice(&2u32.to_le_bytes()); // width
+        b.extend_from_slice(&2u32.to_le_bytes()); // height
+        b.extend_from_slice(&2u16.to_le_bytes()); // palette: white, black
+        b.extend_from_slice(&[255, 255, 255, 255, 0, 0, 0, 255]);
+        b.extend_from_slice(&0u16.to_le_bytes()); // no fixed palette
+        b.extend_from_slice(&2u32.to_le_bytes()); // two runs
+        b.extend_from_slice(&0i32.to_le_bytes());
+        b.extend_from_slice(&2u32.to_le_bytes());
+        b.extend_from_slice(&1i32.to_le_bytes());
+        b.extend_from_slice(&2u32.to_le_bytes());
+        for f in [55.0f64, 2.5, 35.0, 3.0, 6.0, 1.0, 0.5] {
+            b.extend_from_slice(&f.to_le_bytes());
+        }
+        for u in [24u32, 0, 2, 6] {
+            b.extend_from_slice(&u.to_le_bytes());
+        }
+        b.extend_from_slice(&[1, 0, 0, 2, 4, 8, 8, 1, 2]);
+
+        let p = Project::decode(&b).expect("hand written file must load");
+        assert_eq!(p.input, Some(PathBuf::from("C:/x.png")));
+        assert_eq!(p.labels, vec![0, 0, 1, 1]);
+        assert_eq!(p.palette.len(), 2);
+        assert_eq!(p.cfg.colors, 24);
+        assert_eq!(p.cfg.fit, FitMode::Polygon);
+        assert_eq!(p.cfg.precision, 2);
+        assert_eq!(p.upscale, 2);
+        assert_eq!(p.cfg.preset, Some(PresetKind::Icon));
+        assert!(p.cfg.include_size);
+    }
+
+    #[test]
+    fn saving_writes_and_reloading_finds_the_same_session() {
+        let dir = std::env::temp_dir().join("png2svg-project-test");
+        let path = dir.join("session.pspj");
+        let p = sample();
+        p.save(&path).unwrap();
+        let back = Project::load(&path).unwrap();
+        assert_eq!(back.labels, p.labels);
+        assert_eq!(back.cfg.corner_deg, 80.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

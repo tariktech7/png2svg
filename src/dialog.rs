@@ -57,6 +57,26 @@ fn ask(_title: &str, _text: &str) -> bool {
     false
 }
 
+/// Pick a project file to reopen.
+pub fn open_project() -> Option<PathBuf> {
+    dialog(
+        false,
+        "Open a png2svg project",
+        "png2svg project (*.pspj)\0*.pspj\0All files\0*.*\0\0",
+        "",
+    )
+}
+
+/// Choose where a project file goes.
+pub fn save_project(default_name: &str) -> Option<PathBuf> {
+    dialog(
+        true,
+        "Save the png2svg project",
+        "png2svg project (*.pspj)\0*.pspj\0All files\0*.*\0\0",
+        default_name,
+    )
+}
+
 /// Pick a palette file: one colour per line, or a comma-separated list.
 pub fn open_palette() -> Option<PathBuf> {
     dialog(
