@@ -51,14 +51,13 @@ impl Tool {
             Tool::Remove => "Remove",
         }
     }
-    fn glyph(self) -> &'static str {
-        // Plain letters: the default font has no icon glyphs, and a box glyph
-        // in a tool rail is worse than a letter that matches the shortcut.
+    /// The shape the rail draws for this tool.
+    fn icon(self) -> Icon {
         match self {
-            Tool::Select => "V",
-            Tool::Circle => "B",
-            Tool::EdgeFix => "E",
-            Tool::Remove => "X",
+            Tool::Select => Icon::Select,
+            Tool::Circle => Icon::Circle,
+            Tool::EdgeFix => Icon::Edge,
+            Tool::Remove => Icon::Remove,
         }
     }
     fn hint(self) -> &'static str {
@@ -1930,6 +1929,8 @@ impl EditorApp {
             .frame(egui::Frame::none().fill(PANEL))
             .show(ctx, |ui| {
                 ui.add_space(12.0);
+                // A shape per tool, not a letter: the word is in the tooltip,
+                // so the rail stays narrow and reads at a glance.
                 for (tool, key) in [
                     (Tool::Select, "V"),
                     (Tool::Circle, "B"),
@@ -1937,21 +1938,10 @@ impl EditorApp {
                     (Tool::Remove, "X"),
                 ] {
                     let on = self.tool == tool;
-                    let button = egui::Button::new(
-                        egui::RichText::new(tool.glyph())
-                            .size(15.0)
-                            .strong()
-                            .color(if on { egui::Color32::WHITE } else { DIM }),
-                    )
-                    .fill(if on { ACCENT } else { CARD })
-                    .rounding(8.0);
-                    // Fixed size, so every button is a square in the middle of
-                    // the rail instead of a box that shrinks with its glyph.
                     let mut clicked = false;
                     ui.horizontal(|ui| {
                         ui.add_space(side);
-                        clicked = ui
-                            .add_sized([BUTTON, BUTTON], button)
+                        clicked = rail_button(ui, BUTTON, tool.icon(), on)
                             .on_hover_text(format!("{} ({})", tool.label(), key))
                             .clicked();
                     });
@@ -1963,17 +1953,11 @@ impl EditorApp {
                 ui.add_space(4.0);
                 ui.separator();
                 ui.add_space(8.0);
-                let button = egui::Button::new(
-                    egui::RichText::new("BG").size(13.0).color(DIM),
-                )
-                .fill(CARD)
-                .rounding(8.0);
                 let mut clicked = false;
                 ui.horizontal(|ui| {
                     ui.add_space(side);
-                    clicked = ui
-                        .add_sized([BUTTON, BUTTON], button)
-                        .on_hover_text("Remove every area that touches the image edge")
+                    clicked = rail_button(ui, BUTTON, Icon::Background, false)
+                        .on_hover_text("Remove background (BG)")
                         .clicked();
                 });
                 if clicked {
@@ -3064,6 +3048,7 @@ impl EditorApp {
                         &[
                             ("M", "merge the selection"),
                             ("H", "select the holes inside the selection"),
+                            ("\u{2190} / \u{2192}", "move the compare seam"),
                             ("delete", "remove the selected areas"),
                             ("shift + delete", "remove the marked colour"),
                             ("ctrl + Z", "undo"),
@@ -3187,6 +3172,17 @@ impl EditorApp {
             self.seed = None;
             self.growth.clear();
             self.overlay_tex = None;
+        }
+        // The compare seam takes keys as well, so it can be placed without
+        // aiming at a two-pixel line: one step per press, ten with Shift.
+        if self.compare && !ctx.wants_keyboard_input() {
+            let step = if shift { 0.1 } else { 0.02 };
+            if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
+                self.wipe = (self.wipe - step).clamp(0.03, 0.97);
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
+                self.wipe = (self.wipe + step).clamp(0.03, 0.97);
+            }
         }
         if ctx.input(|i| i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals)) {
             self.zoom = (self.zoom * 1.25).clamp(0.02, 32.0);
@@ -3477,6 +3473,141 @@ fn rasterize_layers(layers: &[Layer], w: usize, h: usize, scale: usize) -> Vec<u
     buf
 }
 
+/// What a rail button draws. A drawn shape instead of a letter: the default
+/// font has no icon glyphs, and a box glyph in a rail is worse than a letter,
+/// but a shape says what the tool does at a glance.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Icon {
+    /// Selecting areas: a marquee.
+    Select,
+    /// Growing a colour: the ring it covers.
+    Circle,
+    /// Pulling an edge into shape: a curve with a handle at each end.
+    Edge,
+    /// Deleting: an eraser.
+    Remove,
+    /// The transparent area at the border: a frame with a checkerboard.
+    Background,
+}
+
+/// One square button on the tool rail. The word lives in the tooltip.
+fn rail_button(ui: &mut egui::Ui, size: f32, icon: Icon, on: bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let hovered = response.hovered();
+        let fill = if on {
+            ACCENT
+        } else if hovered {
+            egui::Color32::from_rgb(
+                CARD.r().saturating_add(14),
+                CARD.g().saturating_add(14),
+                CARD.b().saturating_add(14),
+            )
+        } else {
+            CARD
+        };
+        ui.painter().rect_filled(rect, 8.0, fill);
+        let colour = if on {
+            egui::Color32::WHITE
+        } else if hovered {
+            TEXT
+        } else {
+            DIM
+        };
+        draw_tool_icon(ui.painter(), rect, icon, colour);
+    }
+    response
+}
+
+/// Draw one tool icon into a square, in a single colour. Only strokes and
+/// convex fills, so every shape tessellates the same way at any size.
+fn draw_tool_icon(painter: &egui::Painter, rect: egui::Rect, icon: Icon, colour: egui::Color32) {
+    let centre = rect.center();
+    let p = |x: f32, y: f32| centre + egui::vec2(x, y);
+    let stroke = egui::Stroke::new(1.6_f32, colour);
+    let thin = egui::Stroke::new(1.3_f32, colour);
+    match icon {
+        Icon::Select => {
+            // A dashed square, the way a selection is drawn, with the point the
+            // click lands on in the middle.
+            let half = 8.0;
+            let (dash, gap) = (3.0, 2.6);
+            for (a, b) in [
+                (p(-half, -half), p(half, -half)),
+                (p(half, -half), p(half, half)),
+                (p(half, half), p(-half, half)),
+                (p(-half, half), p(-half, -half)),
+            ] {
+                let length = (b - a).length();
+                let dir = (b - a) / length.max(0.001);
+                let mut at = 0.0;
+                while at < length {
+                    let end = (at + dash).min(length);
+                    painter.line_segment([a + dir * at, a + dir * end], thin);
+                    at += dash + gap;
+                }
+            }
+            painter.circle_filled(centre, 1.8, colour);
+        }
+        Icon::Circle => {
+            painter.circle_stroke(centre, 7.6, stroke);
+            painter.circle_filled(centre, 2.6, colour);
+        }
+        Icon::Edge => {
+            // A curve with a handle at each end: the edge as the tool leaves it.
+            let (a, b) = (p(-8.0, 6.0), p(8.0, -6.0));
+            let (c1, c2) = (p(-2.0, 6.0), p(2.0, -6.0));
+            let mut points = Vec::with_capacity(17);
+            for i in 0..=16 {
+                let t = i as f32 / 16.0;
+                let u = 1.0 - t;
+                let x = u * u * u * a.x + 3.0 * u * u * t * c1.x + 3.0 * u * t * t * c2.x + t * t * t * b.x;
+                let y = u * u * u * a.y + 3.0 * u * u * t * c1.y + 3.0 * u * t * t * c2.y + t * t * t * b.y;
+                points.push(egui::pos2(x, y));
+            }
+            painter.add(egui::Shape::line(points, stroke));
+            for handle in [a, b] {
+                painter.rect_filled(
+                    egui::Rect::from_center_size(handle, egui::vec2(3.4, 3.4)),
+                    1.0,
+                    colour,
+                );
+            }
+        }
+        Icon::Remove => {
+            // A bin: lid, handle and body. Removing is throwing away, and a
+            // bin says that faster than an eraser says it.
+            painter.line_segment([p(-7.0, -5.0), p(7.0, -5.0)], stroke);
+            painter.add(egui::Shape::line(
+                vec![p(-2.6, -5.0), p(-2.6, -7.2), p(2.6, -7.2), p(2.6, -5.0)],
+                thin,
+            ));
+            painter.add(egui::Shape::convex_polygon(
+                vec![p(-5.2, -3.2), p(5.2, -3.2), p(4.0, 7.6), p(-4.0, 7.6)],
+                egui::Color32::TRANSPARENT,
+                stroke,
+            ));
+            painter.line_segment([p(-1.6, -0.6), p(-1.6, 5.0)], thin);
+            painter.line_segment([p(1.6, -0.6), p(1.6, 5.0)], thin);
+        }
+        Icon::Background => {
+            // A frame with a checkerboard: the transparent area at the border.
+            painter.rect_stroke(
+                egui::Rect::from_center_size(centre, egui::vec2(17.0, 17.0)),
+                2.0,
+                thin,
+            );
+            for (dx, dy) in [(-4.2, -4.2), (4.2, 4.2)] {
+                painter.rect_filled(
+                    egui::Rect::from_center_size(p(dx, dy), egui::vec2(7.0, 7.0)),
+                    0.0,
+                    colour,
+                );
+            }
+        }
+    }
+}
+
 /// A slider over an `f64` field.
 ///
 /// egui's `Slider` only speaks `f32`; without this it silently falls back to
@@ -3760,6 +3891,31 @@ mod tests {
         assert_eq!(buf[(4 * 8 + 4) * 4], 200, "the colour stays unblended");
     }
 
+    /// Drive the real window for one frame, without a window.
+    fn frame_full(
+        app: &mut EditorApp,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+        time: f64,
+    ) -> egui::FullOutput {
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 840.0));
+        let input = egui::RawInput {
+            screen_rect: Some(screen),
+            events,
+            time: Some(time),
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| app.frame(ctx))
+    }
+
+    fn texts_of(out: &egui::FullOutput) -> Vec<String> {
+        let mut found = Vec::new();
+        for clipped in &out.shapes {
+            text_of(&clipped.shape, &mut found);
+        }
+        found
+    }
+
     /// Drive the real window for one frame, without a window, and give back the
     /// texts it painted. This is what a window test looks at.
     fn frame_texts(
@@ -3767,18 +3923,38 @@ mod tests {
         ctx: &egui::Context,
         events: Vec<egui::Event>,
     ) -> Vec<String> {
-        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 840.0));
-        let input = egui::RawInput {
-            screen_rect: Some(screen),
-            events,
-            ..Default::default()
-        };
-        let out = ctx.run(input, |ctx| app.frame(ctx));
-        let mut found = Vec::new();
-        for clipped in &out.shapes {
-            text_of(&clipped.shape, &mut found);
-        }
-        found
+        texts_of(&frame_full(app, ctx, events, 0.0))
+    }
+
+    /// The first button of the tool rail, found by its drawn square: 38 points
+    /// wide, in the narrow strip at the left edge, under the top bar.
+    fn first_rail_button(out: &egui::FullOutput) -> Option<egui::Rect> {
+        out.shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Rect(r) => {
+                    let rect = r.rect;
+                    let square = (rect.width() - 38.0).abs() < 0.5
+                        && (rect.height() - 38.0).abs() < 0.5;
+                    if square && rect.min.x < 60.0 && rect.min.y > 30.0 {
+                        Some(rect)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            })
+            .min_by(|a, b| a.min.y.total_cmp(&b.min.y))
+    }
+
+    /// Shapes that are drawn inside the tool rail.
+    fn rail_shapes(out: &egui::FullOutput) -> Vec<&egui::Shape> {
+        out.shapes
+            .iter()
+            .filter(|c| c.shape.visual_bounding_rect().max.x < 60.0)
+            .filter(|c| c.shape.visual_bounding_rect().min.y > 30.0)
+            .map(|c| &c.shape)
+            .collect()
     }
 
     fn text_of(shape: &egui::Shape, out: &mut Vec<String>) {
@@ -3856,6 +4032,139 @@ mod tests {
         let texts = frame_texts(&mut app, &ctx, Vec::new());
         assert!(texts.iter().any(|t| t.contains("Original")), "{texts:?}");
         assert!(texts.iter().any(|t| t.contains("Result")), "{texts:?}");
+    }
+
+    /// The rail is drawn, not written: no tool letter stands in the frame.
+    #[test]
+    fn the_tool_rail_draws_shapes_instead_of_letters() {
+        let ctx = egui::Context::default();
+        let mut app = EditorApp::blank(&ctx);
+        app.restore_checked = true;
+        let out = frame_full(&mut app, &ctx, Vec::new(), 0.0);
+        let texts = texts_of(&out);
+        for letter in ["V", "B", "E", "X", "BG"] {
+            assert!(
+                !texts.iter().any(|t| t.trim() == letter),
+                "the rail still writes {letter}: {texts:?}"
+            );
+        }
+        // The rail is the narrow strip at the left edge; its buttons are
+        // strokes, so that strip carries line shapes.
+        assert!(first_rail_button(&out).is_some(), "the rail has buttons");
+        let icons = rail_shapes(&out)
+            .iter()
+            .filter(|s| {
+                matches!(
+                    s,
+                    egui::Shape::LineSegment { .. } | egui::Shape::Path(_) | egui::Shape::Circle(_)
+                )
+            })
+            .count();
+        assert!(icons >= 8, "the icons are strokes: {icons}");
+    }
+
+    /// The word is what a tooltip is for: point at the first button, read it.
+    #[test]
+    fn hovering_a_tool_names_it() {
+        let ctx = egui::Context::default();
+        let mut app = EditorApp::blank(&ctx);
+        app.restore_checked = true;
+        let out = frame_full(&mut app, &ctx, Vec::new(), 0.0);
+        let at = first_rail_button(&out)
+            .expect("the rail is painted")
+            .center();
+        let mut texts = Vec::new();
+        for step in 0..4 {
+            let events = if step == 0 {
+                vec![egui::Event::PointerMoved(at)]
+            } else {
+                Vec::new()
+            };
+            let out = frame_full(&mut app, &ctx, events, 0.1 * step as f64);
+            texts = texts_of(&out);
+        }
+        assert!(
+            texts.iter().any(|t| t.contains("Select (V)")),
+            "the first button names its tool: {texts:?}"
+        );
+    }
+
+    /// The seam between original and result can be moved with the arrow keys,
+    /// so it never needs a steady hand on a two-pixel line.
+    #[test]
+    fn the_compare_seam_moves_with_the_arrow_keys() {
+        let ctx = egui::Context::default();
+        let mut app = EditorApp::blank(&ctx);
+        app.restore_checked = true;
+        app.compare = true;
+        app.wipe = 0.5;
+        let key = |k| {
+            vec![egui::Event::Key {
+                key: k,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::default(),
+            }]
+        };
+        frame_texts(&mut app, &ctx, Vec::new());
+        frame_texts(&mut app, &ctx, key(egui::Key::ArrowRight));
+        assert!(
+            (app.wipe - 0.52).abs() < 1e-6,
+            "one step to the right: {}",
+            app.wipe
+        );
+        frame_texts(&mut app, &ctx, key(egui::Key::ArrowLeft));
+        frame_texts(&mut app, &ctx, key(egui::Key::ArrowLeft));
+        assert!(
+            (app.wipe - 0.48).abs() < 1e-6,
+            "two steps back: {}",
+            app.wipe
+        );
+        // Without the compare view there is no seam to move.
+        app.compare = false;
+        frame_texts(&mut app, &ctx, key(egui::Key::ArrowRight));
+        assert!((app.wipe - 0.48).abs() < 1e-6, "no seam, no move: {}", app.wipe);
+    }
+
+    /// The batch window runs real files, one per frame, and says what happened.
+    #[test]
+    fn the_batch_window_converts_a_folder() {
+        let ctx = egui::Context::default();
+        let mut app = EditorApp::blank(&ctx);
+        app.restore_checked = true;
+        let dir = std::env::temp_dir().join(format!("png2svg-batchwin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/logo.png");
+        for name in ["a.png", "b.png"] {
+            std::fs::copy(&fixture, dir.join(name)).expect("fixture");
+        }
+        let jobs = crate::batch::jobs_for(&[dir.join("a.png"), dir.join("b.png")]);
+        assert_eq!(jobs.len(), 2, "two pictures picked");
+        app.batch = Some(BatchUi {
+            folder: dir.display().to_string(),
+            jobs,
+            next: 0,
+            results: Vec::new(),
+            skipped: 0,
+            overwrite: true,
+            started: std::time::Instant::now(),
+            finished: false,
+        });
+        // One job per frame, plus the frame that writes the summary.
+        for _ in 0..4 {
+            frame_texts(&mut app, &ctx, Vec::new());
+        }
+        assert!(dir.join("a.svg").exists(), "the first SVG is written");
+        assert!(dir.join("b.svg").exists(), "the second SVG is written");
+        let texts = frame_texts(&mut app, &ctx, Vec::new());
+        assert!(
+            texts.iter().any(|t| t.contains("Batch finished: 2 written")),
+            "{texts:?}"
+        );
+        assert!(!texts.iter().any(|t| t.contains("Batch") && t.contains("failed, 0 skipped") && !t.contains("0 failed")), "nothing fails");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A key with no modifier does what the help says it does.

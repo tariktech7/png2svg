@@ -20,7 +20,8 @@ What it does
 
 The window
 ----------
-Left rail:  V Select   B Circle colour   E Edge-Fix   X Remove
+Left rail:  icons for select (V), circle colour (B), edge fix (E), remove (X),
+            and remove background (BG). Hover a button to see its name.
 Canvas:     click selects, scroll grows, Shift+scroll takes small fragments
 Right:      palette, fold, vector settings, trace quality, live numbers
 
