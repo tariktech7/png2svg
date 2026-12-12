@@ -15,7 +15,12 @@ fn rc_path() -> Option<PathBuf> {
     let mut roots: Vec<PathBuf> = Vec::new();
     for var in ["ProgramFiles(x86)", "ProgramFiles"] {
         if let Some(base) = std::env::var_os(var) {
-            roots.push(PathBuf::from(base).join("Windows Kits").join("10").join("bin"));
+            roots.push(
+                PathBuf::from(base)
+                    .join("Windows Kits")
+                    .join("10")
+                    .join("bin"),
+            );
         }
     }
     let mut found: Vec<(Vec<u32>, PathBuf)> = Vec::new();
