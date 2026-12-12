@@ -2256,7 +2256,10 @@ impl EditorApp {
                     }
                 }
 
-                // Middle drag or Space + drag moves both panes together.
+                // Right drag, middle drag or Space + drag moves both panes
+                // together. Right drag comes first because it needs no third
+                // button and no second hand: a plain two-button mouse and a
+                // touchpad can do it.
                 let drag = if right_resp.dragged() {
                     Some(right_resp.drag_delta())
                 } else if left_resp.dragged() {
@@ -2265,10 +2268,12 @@ impl EditorApp {
                     None
                 };
                 if let Some(delta) = drag {
+                    let right = right_resp.dragged_by(egui::PointerButton::Secondary)
+                        || left_resp.dragged_by(egui::PointerButton::Secondary);
                     let middle = right_resp.dragged_by(egui::PointerButton::Middle)
                         || left_resp.dragged_by(egui::PointerButton::Middle);
                     let space = ui.input(|i| i.key_down(egui::Key::Space));
-                    if middle || space {
+                    if right || middle || space {
                         self.pan += delta;
                     }
                 }
@@ -2486,6 +2491,7 @@ impl EditorApp {
                             ("alt + click", "remove an area"),
                             ("scroll", "zoom around the pointer"),
                             ("shift + scroll", "grow / shrink the selection"),
+                            ("right drag", "pan"),
                             ("space + drag", "pan"),
                             ("middle drag", "pan"),
                         ],
