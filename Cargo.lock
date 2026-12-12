@@ -1378,7 +1378,7 @@ dependencies = [
 
 [[package]]
 name = "png2svg"
-version = "1.3.4"
+version = "1.3.5"
 dependencies = [
  "eframe",
  "windows-sys 0.52.0",

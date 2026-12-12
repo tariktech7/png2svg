@@ -113,6 +113,21 @@ struct UpdateUi {
     asked: bool,
 }
 
+/// State of a folder run. `jobs[next..]` is still to do.
+struct BatchUi {
+    /// Where the pictures came from, for the window's first line.
+    folder: String,
+    jobs: Vec<crate::batch::Job>,
+    next: usize,
+    results: Vec<crate::batch::Done>,
+    /// Pictures that already had an SVG and were left alone.
+    skipped: usize,
+    overwrite: bool,
+    started: std::time::Instant,
+    /// The summary was written to the status line already.
+    finished: bool,
+}
+
 pub struct EditorApp {
     input: Option<PathBuf>,
     /// Untouched source pixels; a re-trace starts from here.
@@ -195,6 +210,8 @@ pub struct EditorApp {
     wipe: f32,
     /// Compare with two panes instead of the one seam.
     compare_side: bool,
+    /// A folder run, while its window is open.
+    batch: Option<BatchUi>,
 }
 
 impl EditorApp {
@@ -253,6 +270,7 @@ impl EditorApp {
             spot_pending: false,
             wipe: 0.5,
             compare_side: false,
+            batch: None,
         };
         if let Some(path) = input {
             app.load(&path);
@@ -1058,6 +1076,231 @@ impl EditorApp {
         }
     }
 
+    // ---------------------------------------------------------------- batch ----
+
+    /// The settings a run uses: what the sliders show, with the trace factor
+    /// and the blur, and the same blur floor `rebuild_from` applies.
+    fn current_cfg(&self) -> Config {
+        let mut cfg = self.cfg.clone();
+        cfg.upscale = self.upscale;
+        cfg.denoise = self.denoise;
+        if cfg.upscale >= 2 {
+            let floor = 0.4 * cfg.upscale as f64;
+            if cfg.denoise < floor {
+                cfg.denoise = floor;
+            }
+        }
+        cfg
+    }
+
+    /// Pick the pictures and show the run window for them. Nothing is converted
+    /// until the user presses Start.
+    fn pick_batch_files(&mut self) {
+        let picked = crate::dialog::open_images();
+        if picked.is_empty() {
+            return;
+        }
+        let jobs = crate::batch::jobs_for(&picked);
+        if jobs.is_empty() {
+            self.fail("That was not a PNG or JPEG.".to_string());
+            return;
+        }
+        // One folder name when every picture comes from the same place, so the
+        // first line of the window says something useful.
+        let parent = jobs[0].input.parent().map(|p| p.to_path_buf());
+        let folder = match &parent {
+            Some(p) if jobs.iter().all(|j| j.input.parent() == Some(p.as_path())) => p
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| p.display().to_string()),
+            _ => "several folders".to_string(),
+        };
+        let n = jobs.len();
+        self.batch = Some(BatchUi {
+            folder,
+            jobs,
+            next: 0,
+            results: Vec::new(),
+            skipped: 0,
+            overwrite: false,
+            started: std::time::Instant::now(),
+            finished: false,
+        });
+        self.note(format!(
+            "{} picture(s) picked. Press Start in the Batch window.",
+            n
+        ));
+    }
+
+    /// Run one file of the open batch. One per frame keeps the window alive
+    /// while a big folder is going.
+    fn batch_tick(&mut self, ctx: &egui::Context) {
+        if self.batch.is_none() {
+            return;
+        }
+        let cfg = self.current_cfg();
+        let mut just_finished = false;
+        if let Some(b) = self.batch.as_mut() {
+            if b.next < b.jobs.len() {
+                let job = &b.jobs[b.next];
+                b.next += 1;
+                if !b.overwrite && job.output.exists() {
+                    // Never overwrite a file the user did not agree to lose.
+                    b.skipped += 1;
+                } else {
+                    let done = crate::batch::run_one(job, &cfg);
+                    b.results.push(done);
+                }
+                ctx.request_repaint();
+            } else if !b.finished {
+                b.finished = true;
+                just_finished = true;
+            }
+        }
+        if just_finished {
+            if let Some(b) = self.batch.as_ref() {
+                let written = b.results.iter().filter(|r| r.ok()).count();
+                let failed = b.results.len() - written;
+                let text = format!(
+                    "Batch finished: {} written, {} failed, {} skipped \u{00b7} {} ms.",
+                    written,
+                    failed,
+                    b.skipped,
+                    b.started.elapsed().as_millis()
+                );
+                if failed > 0 {
+                    self.fail(text);
+                } else {
+                    self.note(text);
+                }
+            }
+        }
+    }
+
+    fn batch_window(&mut self, ctx: &egui::Context) {
+        let Some(b) = self.batch.as_ref() else { return };
+        let mut open = true;
+        let mut start = false;
+        let mut overwrite = b.overwrite;
+        let total = b.jobs.len();
+        let done = b.results.len() + b.skipped;
+        let running = b.next < total;
+        let folder = b.folder.clone();
+        let screen = ctx.screen_rect();
+        egui::Window::new("Batch")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(520.0)
+            .default_pos(egui::pos2(
+                (screen.width() - 540.0) / 2.0,
+                (screen.height() - 420.0) / 2.0,
+            ))
+            .show(ctx, |ui| {
+                ui.label(
+                    egui::RichText::new(folder.clone()).size(12.0).color(TEXT),
+                );
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} picture(s) \u{00b7} each SVG is written next to its image",
+                        total
+                    ))
+                    .size(11.0)
+                    .color(DIM),
+                );
+                ui.add_space(8.0);
+                ui.add_enabled_ui(!running, |ui| {
+                    ui.checkbox(&mut overwrite, "Replace SVG files that already exist")
+                        .on_hover_text(
+                            "Off: a picture with an SVG is skipped, so nothing is lost by accident",
+                        );
+                });
+                ui.add_space(6.0);
+                let share = if total == 0 {
+                    0.0
+                } else {
+                    done as f32 / total as f32
+                };
+                ui.add(
+                    egui::ProgressBar::new(share)
+                        .desired_width(ui.available_width())
+                        .text(format!("{} / {}", done, total)),
+                );
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(!running && total > 0, egui::Button::new("Start"))
+                        .on_hover_text("Convert the whole folder with the current settings")
+                        .clicked()
+                    {
+                        start = true;
+                    }
+                    if running {
+                        let name = b
+                            .jobs
+                            .get(b.next.saturating_sub(1))
+                            .and_then(|j| j.input.file_name())
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        ui.label(egui::RichText::new(name).size(11.0).color(DIM));
+                    }
+                });
+                if !b.results.is_empty() {
+                    ui.add_space(8.0);
+                    egui::ScrollArea::vertical()
+                        .max_height(240.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            // Newest first: the file that just finished is the
+                            // one the user is looking for.
+                            for r in b.results.iter().rev() {
+                                let name = r
+                                    .input
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or_default();
+                                let written = r.output.display().to_string();
+                                match &r.error {
+                                    None => {
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "{} \u{00b7} {} ms \u{00b7} {} B",
+                                                name, r.ms, r.bytes
+                                            ))
+                                            .size(11.0)
+                                            .color(DIM),
+                                        )
+                                        .on_hover_text(written);
+                                    }
+                                    Some(e) => {
+                                        ui.label(
+                                            egui::RichText::new(format!("{} \u{00b7} {}", name, e))
+                                                .size(11.0)
+                                                .color(DANGER),
+                                        )
+                                        .on_hover_text(written);
+                                    }
+                                }
+                            }
+                        });
+                }
+            });
+        if let Some(b) = self.batch.as_mut() {
+            b.overwrite = overwrite;
+        }
+        if start {
+            if let Some(b) = self.batch.as_mut() {
+                b.next = 0;
+                b.results.clear();
+                b.skipped = 0;
+                b.started = std::time::Instant::now();
+                b.finished = false;
+            }
+        }
+        if !open {
+            self.batch = None;
+        }
+    }
+
     // --------------------------------------------------------------- update ----
 
     /// Ask GitHub for a newer release in the background, so the window never
@@ -1460,6 +1703,17 @@ impl EditorApp {
                 .clicked()
             {
                 self.open_project();
+                ui.close_menu();
+            }
+            ui.separator();
+            if ui
+                .button("Batch convert\u{2026}")
+                .on_hover_text(
+                    "Pick several pictures; each one becomes an SVG with the current settings, next to its image",
+                )
+                .clicked()
+            {
+                self.pick_batch_files();
                 ui.close_menu();
             }
             ui.separator();
@@ -2892,6 +3146,7 @@ impl eframe::App for EditorApp {
             }
         }
         self.shortcuts(ctx);
+        self.batch_tick(ctx);
         self.poll_update(ctx);
 
         // Drag and drop from Explorer.
@@ -2905,6 +3160,7 @@ impl eframe::App for EditorApp {
         self.tool_rail(ctx);
         self.side_panel(ctx);
         self.canvas(ctx);
+        self.batch_window(ctx);
         self.update_banner(ctx);
         self.help_window(ctx);
         self.about_window(ctx);

@@ -87,6 +87,80 @@ pub fn open_palette() -> Option<PathBuf> {
     )
 }
 
+/// Pick several pictures at once: a batch run of exactly those files.
+///
+/// The same `GetOpenFileNameW` as every other dialog here, with
+/// `OFN_ALLOWMULTISELECT`. Ctrl+A picks the whole folder, and the files may come
+/// from different folders: the run needs no common parent.
+pub fn open_images() -> Vec<PathBuf> {
+    multiple_images()
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn multiple_images() -> Vec<PathBuf> {
+    use windows_sys::Win32::UI::Controls::Dialogs::{
+        GetOpenFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
+        OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    };
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    let filter = "Images (*.png;*.jpg;*.jpeg)\0*.png;*.jpg;*.jpeg\0All files\0*.*\0\0";
+    let filter_w: Vec<u16> = filter.encode_utf16().chain(std::iter::once(0)).collect();
+    let title_w = wide("Pick the pictures to convert");
+    // 64 KiB of names: enough for a folder of several hundred pictures.
+    let mut buf = vec![0u16; 32 * 1024];
+
+    let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+    ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    ofn.lpstrFilter = filter_w.as_ptr();
+    ofn.lpstrFile = buf.as_mut_ptr();
+    ofn.nMaxFile = buf.len() as u32;
+    ofn.lpstrTitle = title_w.as_ptr();
+    ofn.Flags = OFN_EXPLORER
+        | OFN_ALLOWMULTISELECT
+        | OFN_PATHMUSTEXIST
+        | OFN_NOCHANGEDIR
+        | OFN_FILEMUSTEXIST;
+
+    let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+    if ok == 0 {
+        return Vec::new();
+    }
+
+    // The buffer holds NUL separated strings: the folder, then one name per
+    // picked file, closed by an empty string. One picked file comes back as its
+    // whole path in a single string instead.
+    let mut parts: Vec<String> = Vec::new();
+    let mut start = 0usize;
+    for i in 0..buf.len() {
+        if buf[i] != 0 {
+            continue;
+        }
+        if i == start {
+            break;
+        }
+        parts.push(String::from_utf16_lossy(&buf[start..i]));
+        start = i + 1;
+    }
+    match parts.len() {
+        0 => Vec::new(),
+        1 => vec![PathBuf::from(&parts[0])],
+        _ => {
+            let dir = PathBuf::from(&parts[0]);
+            parts[1..].iter().map(|name| dir.join(name)).collect()
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn multiple_images() -> Vec<PathBuf> {
+    Vec::new()
+}
+
 /// Choose where an SVG goes.
 pub fn save_svg(default_name: &str) -> Option<PathBuf> {
     dialog(

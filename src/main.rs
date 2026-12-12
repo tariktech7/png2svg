@@ -6,6 +6,7 @@
 
 #![deny(unsafe_code)]
 
+mod batch;
 mod ci;
 mod cli;
 mod config;
