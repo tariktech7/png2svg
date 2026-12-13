@@ -45,6 +45,10 @@ palette; never return SVG text, return the path; check `crossings` and
 | `refine` | Converts again with a few fields changed and keeps the rest (e.g. `colours: 8` after the user says "fewer colours"). |
 | `make_stl` | Converts straight into a printable file: one object, a body of `thicknessMm`, and every colour area raised 0.02 mm more than the one before, so each area keeps its own surface and colour in the slicer. `back: "mirror"` repeats the picture so it reads correctly from behind, `through` passes it through, `flat` (default) leaves one colour on the back. `format: "3mf"` writes a 3MF instead of an STL: the same solid, but with one part per colour and the colour written down, so the slicer colours the areas by itself. |
 
+Without a palette a badge keeps **six** colours: a crest has a handful of flat
+colours, and every extra one only turns the anti-aliasing of an edge or the
+shading of a shield into another area.
+
 Main arguments of `vectorize` and `refine`: `path`, `output`, `colours`,
 `denoise`, `upscale`, `minArea`, `despeckle`, `clean`, `preset`, `fit`,
 `detail`, `badge`, `palette`, `removeBackground`, `corner`, `splice`,
@@ -82,15 +86,18 @@ the same autopilot as `vectorize`, so a logo wants `badge: true` or a real
 vectorize { path, badge: true, palette: ["#1b181c", "#ffffff", "#e3001b"] }
 ```
 
-That traces at 2x, absorbs islands up to 20 px, drops shapes under 30 px,
+That traces at 4x, absorbs islands up to 20 px, drops shapes under 30 px,
 removes every area that touches the image edge (the white inside the subject
 stays, and so does a frame or outline — it only surrounds the picture), and fits
-curves with corner 45 / splice 45 / fit error 8 / length 6. Read the palette off
+curves with corner 45 / splice 45 / fit error 6 / length 4. Read the palette off
 the picture; two to five entries is normal.
 
-Measured on the 1200x1200 SV VESTIA shield (three colours, 19 letters):
-3 colours, 57 paths, 125 KB, 1.2 s, `crossings` 0, `meanKink` 1°, and 1.44 % of
-the pixels differ from the source (a thin band along the edges only).
+Measured on the 1200x1200 SV VESTIA shield (three colours, 17 letters and
+digits, a webp with 19 487 distinct shades): 3 colours, 57 closed outlines,
+192 KB, 3.8 s, `crossings` 0, `meanKink` 0.6°, and 0.18 % of the pixels differ
+from the source — a one-pixel band along the edges and nothing else. Tracing at
+2x left 0.36 %, and a tighter fit at 4x put 4 self-crossings in, which is why
+the error stays at 6.
 
 ## Reading the summary
 

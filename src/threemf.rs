@@ -87,6 +87,28 @@ fn model_xml(parts: &[Part], title: &str) -> String {
         "  <metadata name=\"Title\">{}</metadata>\n",
         escape(title)
     ));
+    // The picture is traced with its corner at (0, 0), but a 3MF is a plate
+    // format: a slicer puts its bed around the origin, so a model that starts
+    // at the corner hangs half off the plate. The vertices are moved to the
+    // middle here, once, instead of leaving a transform in the build item -
+    // every slicer reads a coordinate the same way.
+    let (mut cx, mut cy) = (0.0f64, 0.0f64);
+    let (mut lox, mut loy) = (f64::INFINITY, f64::INFINITY);
+    let (mut hix, mut hiy) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for part in parts {
+        for t in &part.tris {
+            for p in t {
+                lox = lox.min(p[0]);
+                hix = hix.max(p[0]);
+                loy = loy.min(p[1]);
+                hiy = hiy.max(p[1]);
+            }
+        }
+    }
+    if lox.is_finite() && hix.is_finite() {
+        cx = (lox + hix) / 2.0;
+        cy = (loy + hiy) / 2.0;
+    }
     xml.push_str("  <resources>\n");
     // The materials. The body is part 0, every picture colour follows.
     xml.push_str("    <basematerials id=\"1\">\n");
@@ -111,8 +133,8 @@ fn model_xml(parts: &[Part], title: &str) -> String {
         for v in &verts {
             xml.push_str(&format!(
                 "          <vertex x=\"{}\" y=\"{}\" z=\"{}\"/>\n",
-                num(v[0]),
-                num(v[1]),
+                num(v[0] - cx),
+                num(v[1] - cy),
                 num(v[2])
             ));
         }
@@ -353,6 +375,11 @@ mod tests {
             "the parts hang under one object"
         );
         assert!(xml.contains("<item objectid=\"4\"/>"), "one item on the plate");
+        // Centred on the plate, so a slicer does not find it half off the bed.
+        assert!(
+            !xml.contains("<vertex x=\"0\"") && !xml.contains(" y=\"0\" "),
+            "no corner of the model sits at the origin: {xml}"
+        );
         assert!(xml.contains("logo &amp; friends"), "the title is escaped");
         assert_eq!(
             xml.matches("<triangle ").count(),

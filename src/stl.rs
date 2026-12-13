@@ -696,6 +696,169 @@ fn ear_clip(mut poly: Vec<P>, out: &mut Vec<[P; 3]>) {
 /// z up.
 pub type Triangle = [[f64; 3]; 3];
 
+/// A corner rounded to a hundred-thousandth of a millimetre, so two triangles
+/// that share a corner share its key - the same rounding the check uses.
+fn corner_key(p: [f64; 3]) -> [i64; 3] {
+    [
+        (p[0] * 100_000.0).round() as i64,
+        (p[1] * 100_000.0).round() as i64,
+        (p[2] * 100_000.0).round() as i64,
+    ]
+}
+
+fn edge_key(a: [f64; 3], b: [f64; 3]) -> ([i64; 3], [i64; 3]) {
+    let (ka, kb) = (corner_key(a), corner_key(b));
+    if ka <= kb {
+        (ka, kb)
+    } else {
+        (kb, ka)
+    }
+}
+
+/// Split every edge at the corners another triangle puts on it.
+///
+/// Two colour areas meet along one border, but each is simplified on its own,
+/// so one cap may run that border as a single straight edge while its
+/// neighbour runs the same line in five. The material is continuous and the
+/// volume is exact, yet an edge that serves one triangle only is what a slicer
+/// and the check call a hole. Cutting the long edge at those corners makes both
+/// sides agree, and the model reports watertight.
+fn weld_t_junctions(tris: &mut Vec<Triangle>, colours: &mut Vec<[u8; 3]>) {
+    // Six passes: a triangle can carry two open edges, and closing one changes
+    // the edges of its neighbours.
+    for _ in 0..6 {
+        if !weld_one_pass(tris, colours) {
+            return;
+        }
+    }
+}
+
+/// One weld pass. Returns whether it split anything, so the caller looks again.
+fn weld_one_pass(tris: &mut Vec<Triangle>, colours: &mut Vec<[u8; 3]>) -> bool {
+    use std::collections::{HashMap, HashSet};
+    // How far off a line a corner may sit and still count as lying on it. A
+    // tenth of a micrometre: far below a printer, far above the rounding of a
+    // coordinate.
+    const EPS: f64 = 1e-4;
+
+    let mut verts: Vec<[f64; 3]> = Vec::new();
+    let mut seen: HashSet<[i64; 3]> = HashSet::new();
+    for t in tris.iter() {
+        for &p in t.iter() {
+            if seen.insert(corner_key(p)) {
+                verts.push(p);
+            }
+        }
+    }
+
+    let mut faces: HashMap<([i64; 3], [i64; 3]), u32> = HashMap::new();
+    for t in tris.iter() {
+        for (i, j) in [(0usize, 1usize), (1, 2), (2, 0)] {
+            *faces.entry(edge_key(t[i], t[j])).or_insert(0) += 1;
+        }
+    }
+
+    // The open edges: the triangle that owns each one, and where its edge
+    // starts in that triangle.
+    let mut open: Vec<(usize, usize)> = Vec::new();
+    for (ti, t) in tris.iter().enumerate() {
+        for (i, j) in [(0usize, 1usize), (1, 2), (2, 0)] {
+            if faces.get(&edge_key(t[i], t[j])) == Some(&1) {
+                open.push((ti, i));
+            }
+        }
+    }
+    if open.is_empty() {
+        return false;
+    }
+
+    let mut plan: HashMap<usize, (usize, Vec<[f64; 3]>)> = HashMap::new();
+    for (ti, i) in open {
+        if plan.contains_key(&ti) {
+            continue; // its other edge waits for the next pass
+        }
+        let t = tris[ti];
+        let (a, b) = (t[i], t[(i + 1) % 3]);
+        let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let len2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+        if len2 <= 1e-12 {
+            continue;
+        }
+        let mut on: Vec<([f64; 3], f64)> = Vec::new();
+        for &v in verts.iter() {
+            let e = [v[0] - a[0], v[1] - a[1], v[2] - a[2]];
+            let t_par = (e[0] * d[0] + e[1] * d[1] + e[2] * d[2]) / len2;
+            if t_par <= 1e-6 || t_par >= 1.0 - 1e-6 {
+                continue;
+            }
+            let off = [
+                e[0] - t_par * d[0],
+                e[1] - t_par * d[1],
+                e[2] - t_par * d[2],
+            ];
+            if (off[0] * off[0] + off[1] * off[1] + off[2] * off[2]).sqrt() > EPS {
+                continue;
+            }
+            on.push((v, t_par));
+        }
+        if on.is_empty() {
+            continue;
+        }
+        on.sort_by(|p, q| p.1.partial_cmp(&q.1).unwrap_or(std::cmp::Ordering::Equal));
+        on.dedup_by(|p, q| (p.1 - q.1).abs() < 1e-9);
+        plan.insert(ti, (i, on.into_iter().map(|(v, _)| v).collect()));
+    }
+    if plan.is_empty() {
+        return false;
+    }
+
+    let mut out_tris: Vec<Triangle> = Vec::with_capacity(tris.len() + plan.len() * 2);
+    let mut out_cols: Vec<[u8; 3]> = Vec::with_capacity(colours.len() + plan.len() * 2);
+    for (ti, t) in tris.iter().enumerate() {
+        let colour = colours.get(ti).copied().unwrap_or([0, 0, 0]);
+        let (i, pts) = match plan.get(&ti) {
+            None => {
+                out_tris.push(*t);
+                out_cols.push(colour);
+                continue;
+            }
+            Some(p) => (p.0, &p.1),
+        };
+        // A fan from the corner opposite the edge keeps the winding of the
+        // triangle it replaces, so the surface still faces the same way.
+        let a = t[i];
+        let b = t[(i + 1) % 3];
+        let c = t[(i + 2) % 3];
+        let mut prev = a;
+        for v in pts.iter() {
+            if area3(prev, *v, c) > 0.0 {
+                out_tris.push([prev, *v, c]);
+                out_cols.push(colour);
+            }
+            prev = *v;
+        }
+        if area3(prev, b, c) > 0.0 {
+            out_tris.push([prev, b, c]);
+            out_cols.push(colour);
+        }
+    }
+    *tris = out_tris;
+    *colours = out_cols;
+    true
+}
+
+/// Twice the area of a triangle in 3D, so a degenerate one can be left out.
+fn area3(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> f64 {
+    let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    let v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+    let n = [
+        u[1] * v[2] - u[2] * v[1],
+        u[2] * v[0] - u[0] * v[2],
+        u[0] * v[1] - u[1] * v[0],
+    ];
+    (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt()
+}
+
 #[derive(Default)]
 struct Mesh {
     tris: Vec<Triangle>,
@@ -1020,6 +1183,11 @@ pub fn build_coloured(
         }
     }
 
+    // Two colour areas meet along one border, each simplified on its own. Cut
+    // the longer side of every such seam at the corners of the other, so the
+    // check finds no open edge where the surfaces meet.
+    weld_t_junctions(&mut mesh.tris, &mut colours);
+
     if std::env::var_os("PNG2SVG_TIMING").is_some() {
         eprintln!(
             "stl: {} rings in {:.0} ms, caps+triangles {:.0} ms, {} triangles",
@@ -1179,6 +1347,24 @@ mod tests {
             .report_lines()
             .iter()
             .any(|l| l.contains("thin areas")));
+    }
+
+    #[test]
+    fn two_areas_that_share_a_border_leave_no_open_edge() {
+        // The right area splits the shared border in two, the left one keeps it
+        // as a single edge. Nothing leaks - the two caps meet along the line -
+        // but the edge count called it a hole until the seam was welded.
+        let left = Ring::Polygon(vec![(0.0, 0.0), (5.0, 0.0), (5.0, 10.0), (0.0, 10.0)]);
+        let right = Ring::Polygon(vec![
+            (5.0, 0.0),
+            (5.0, 5.0),
+            (5.0, 10.0),
+            (10.0, 10.0),
+            (10.0, 0.0),
+        ]);
+        let (tris, _r) = build(&[layer(vec![left]), layer(vec![right])], 10, 10, &opts()).unwrap();
+        let c = crate::meshcheck::check(&tris);
+        assert_eq!(c.open_edges, 0, "{}", c.summary());
     }
 
     #[test]
