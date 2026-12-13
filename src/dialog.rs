@@ -181,6 +181,16 @@ pub fn save_stl(default_name: &str) -> Option<PathBuf> {
     )
 }
 
+/// Pick where the 3MF goes: the same solid with one part per colour.
+pub fn save_3mf(default_name: &str) -> Option<PathBuf> {
+    dialog(
+        true,
+        "Export 3MF",
+        "3MF (*.3mf)\0*.3mf\0All files\0*.*\0\0",
+        default_name,
+    )
+}
+
 #[cfg(windows)]
 #[allow(unsafe_code)]
 fn dialog(save: bool, title: &str, filter: &str, default_name: &str) -> Option<PathBuf> {

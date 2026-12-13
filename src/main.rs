@@ -33,6 +33,7 @@ mod server;
 mod stl;
 mod svg;
 mod threed;
+mod threemf;
 mod trace;
 mod update;
 mod view3d;
@@ -147,6 +148,9 @@ fn output_path_for(input: &Path, cfg: &Config) -> PathBuf {
     if let Some(o) = &cfg.output {
         return o.clone();
     }
+    if cfg.mf {
+        return input.with_extension("3mf");
+    }
     if cfg.stl {
         return input.with_extension("stl");
     }
@@ -198,7 +202,7 @@ fn convert(input: &Path, cfg: &Config) -> Result<Report, String> {
     // reversed for nonzero, open/self-intersecting rings refused), so it needs
     // the layer vector, not just the document. stdout keeps its contract (one
     // machine-readable line per file); the 3D summary goes to stderr.
-    let (document, layers, threed_summary, printed) = if cfg.stl {
+    let (document, layers, threed_summary, printed) = if cfg.stl || cfg.mf {
         // A printable solid: the same layers, extruded into one object.
         let layers = pipeline::build_layers_from(&q.labels, &q.palette, q.width, q.height, &cfg);
         let (width_mm, height_mm) = stl::resolve_size(q.width, q.height, cfg.width_mm, cfg.height_mm);
@@ -209,13 +213,22 @@ fn convert(input: &Path, cfg: &Config) -> Result<Report, String> {
             step_mm: cfg.step_mm,
             back: cfg.back,
         };
-        let (tris, report) = stl::build(&layers, q.width, q.height, &options)?;
-        (
-            None,
-            layers,
-            Some(report.report_lines()),
-            Some(stl::encode(&tris)),
-        )
+        let (tris, colours, report) = stl::build_coloured(&layers, q.width, q.height, &options)?;
+        let mut summary = report.report_lines();
+        if cfg.mf {
+            let parts = threemf::parts_from(&tris, &colours);
+            summary.push(format!(
+                "  parts           : {} (one per colour, each with its material)",
+                parts.len()
+            ));
+            let name = input
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "png2svg".to_string());
+            (None, layers, Some(summary), Some(threemf::encode(&parts, &name)))
+        } else {
+            (None, layers, Some(summary), Some(stl::encode(&tris)))
+        }
     } else if cfg.is_3d() {
         let mut layers =
             pipeline::build_layers_from(&q.labels, &q.palette, q.width, q.height, &cfg);

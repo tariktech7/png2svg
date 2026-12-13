@@ -2999,13 +2999,80 @@ impl EditorApp {
                     .on_hover_text("Write a printable model next to the picture")
                     .clicked();
             });
+            let colour = ui
+                .add_enabled(
+                    ready,
+                    egui::Button::new(
+                        egui::RichText::new("Export 3MF with colours\u{2026}").size(12.5),
+                    )
+                    .fill(CARD)
+                    .rounding(RADIUS)
+                    .min_size(egui::vec2(ui.available_width(), ROW)),
+                )
+                .on_hover_text(
+                    "One part per colour, with the colour written down: the slicer colours the areas by itself",
+                )
+                .clicked();
             if look {
                 self.open_preview();
             }
             if write {
                 self.export_stl();
             }
+            if colour {
+                self.export_3mf();
+            }
         });
+    }
+
+    /// Write the print as a 3MF: the same solid, one part per colour, so the
+    /// slicer knows which colour goes where without any painting.
+    fn export_3mf(&mut self) {
+        let Some(ed) = &self.editor else { return };
+        let (w, h) = (ed.width, ed.height);
+        let stem = self
+            .input
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "png2svg".to_string());
+        let Some(path) = crate::dialog::save_3mf(&format!("{}.3mf", stem)) else {
+            return;
+        };
+        let (width_mm, height_mm) = self.print_size();
+        let options = crate::stl::Options {
+            width_mm,
+            height_mm,
+            thickness_mm: self.stl_thickness,
+            step_mm: crate::stl::DEFAULT_STEP_MM,
+            back: self.stl_back,
+        };
+        let outcome = crate::stl::build_coloured(&self.layers, w, h, &options).and_then(
+            |(tris, colours, report)| {
+                let parts = crate::threemf::parts_from(&tris, &colours);
+                crate::threemf::write(&path, &parts, &stem)
+                    .map(|_| (report, parts.len()))
+                    .map_err(|e| format!("Cannot write {}: {}", path.display(), e))
+            },
+        );
+        match outcome {
+            Ok((report, parts)) => {
+                let name = path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                self.note(format!(
+                    "{} \u{00b7} {:.1} x {:.1} x {:.2} mm \u{00b7} {} parts",
+                    name,
+                    report.width_mm,
+                    report.height_mm,
+                    report.total_mm(),
+                    parts
+                ));
+            }
+            Err(message) => self.fail(message),
+        }
     }
 
     /// The settings and the picture the printed model is built from, as one
@@ -5921,6 +5988,46 @@ mod tests {
         assert!(
             lines.iter().any(|x| *x > 100.0 && *x < 960.0),
             "a white line between the two panes: {lines:?}"
+        );
+    }
+
+    /// The window turns its own layers into one 3MF part per colour.
+    #[test]
+    fn the_window_writes_one_part_per_colour() {
+        let bytes = std::fs::read("testdata/logo.png").expect("testdata/logo.png");
+        let img = crate::decode::decode_image(&bytes).expect("decode");
+        let built = build_document(&img, tuned_cfg(), 1, 0.0, 4, Some("logo.png"));
+        let mut app = EditorApp::blank(&egui::Context::default());
+        app.apply_built(built);
+        let (width_mm, height_mm) = app.print_size();
+        let options = crate::stl::Options {
+            width_mm,
+            height_mm,
+            thickness_mm: app.stl_thickness,
+            step_mm: crate::stl::DEFAULT_STEP_MM,
+            back: app.stl_back,
+        };
+        let ed = app.editor.as_ref().expect("editor");
+        let (tris, colours, report) =
+            crate::stl::build_coloured(&app.layers, ed.width, ed.height, &options)
+                .expect("the traced logo must become a solid");
+        let parts = crate::threemf::parts_from(&tris, &colours);
+        assert_eq!(
+            parts.iter().map(|p| p.tris.len()).sum::<usize>(),
+            report.triangles,
+            "no triangle is lost when the model is split by colour"
+        );
+        assert_eq!(parts[0].name, "body", "the plate is the first part");
+        assert!(
+            parts.len() >= 3,
+            "the logo has a body and its colours: {}",
+            parts.len()
+        );
+        let bytes = crate::threemf::encode(&parts, "logo");
+        assert!(bytes.starts_with(b"PK\x03\x04"));
+        assert!(
+            String::from_utf8_lossy(&bytes).contains("3D/3dmodel.model"),
+            "the package holds the model"
         );
     }
 

@@ -69,6 +69,7 @@ produce a thousand tiny polygons. png2svg is a single Windows program that:
 | **Clean up slivers** | `--despeckle N` absorbs colour islands of up to N pixels into the neighbouring colour before tracing, so no microscopic areas survive. |
 | **Drop the background** | `--remove-background` makes every area that touches the image edge transparent. The white *inside* a logo (letters, inner frame) stays, and so does a frame or outline around the picture — it only *surrounds* the picture instead of filling it. |
 | **3D print** | *3D print* in the side panel writes an STL for the printer: thickness, width and height, and what the back looks like — flat, mirrored, or straight through. Every colour area rises one step (0.02 mm), so the slicer treats each one as its own surface while the whole piece stays one solid object. *Preview* opens the model in a 3D view in the picture's own colours: drag to turn it, scroll to zoom, *Reset view* to start again. While a heavy model turns, the picture is drawn at half size so it follows the hand, and it sharpens as soon as you let go (40 000 triangles: 7 ms instead of 46 ms per frame). |
+| **3MF with colours** | *Export 3MF with colours…* writes the same solid as a 3MF: one object on the plate with **one part per colour**, and each part carries its colour. PrusaSlicer, Orca and Bambu Studio then colour the print by themselves, instead of you painting every area by hand. |
 | **Export** | `Ctrl+S`, or *Save as…* for a chosen path. |
 | **Batch** | *File → Batch convert…* asks for pictures (Ctrl+A takes a whole folder) and converts them all with the settings in the window (palette, curves, trace factor, blur). One file per frame, so the window stays alive: a progress bar, the name of the current picture and a line per file with time and size. Each SVG goes next to its image, and a picture that already has one is skipped until *Replace SVG files that already exist* is on. |
 | **Project file** | *File → Save project…* writes the working state to one `.pspj` file: the label map, the palette, the settings and the path of the picture. *Open project…* puts it back, merges and all. The label map is run-length encoded, so a 400×400 session is a few kB. |
@@ -154,6 +155,7 @@ model or *Export STL…* to write it.
 png2svg convert logo.png --stl --width-mm 80 --thickness-mm 3 -o logo.stl
 png2svg convert logo.png --stl --width-mm 80 --height-mm 40 -o logo.stl
 png2svg convert logo.png --stl --width-mm 80 --back mirror -o logo.stl
+png2svg convert logo.png --3mf --width-mm 80 -o logo.3mf
 ```
 
 | Flag | What it does |
@@ -163,6 +165,13 @@ png2svg convert logo.png --stl --width-mm 80 --back mirror -o logo.stl
 | `--width-mm` / `--height-mm` | The size on the print bed. One number keeps the proportions, both stretch the picture on purpose. With neither, the longer side becomes 100 mm. |
 | `--step-mm` | How far each colour area rises above the one below it. Default 0.02. |
 | `--back` | `flat` (default): the back is a plain plate. `mirror`: the picture again on the back, readable from behind. `through`: the picture goes through the whole piece, so it reads the wrong way round from behind. |
+| `--3mf` | Write a 3MF instead of an STL: the same solid, one object with a part per colour, and the colour written down so the slicer colours it. `-o logo.3mf` does the same. |
+
+`--3mf`, or *Export 3MF with colours…* in the window, writes the same solid as a
+3MF: one object on the plate with one part per colour, and every part carries its
+colour. PrusaSlicer, Orca and Bambu Studio colour the print by themselves from
+that, so nobody has to paint each area in the slicer. The 3MF is a small ZIP of
+XML, stored without compression, so the engine needs no extra library for it.
 
 The result is one solid. The base plate holds it together, and each colour area
 sits on its own height, so the slicer sees a separate surface for every colour —

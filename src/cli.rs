@@ -227,6 +227,8 @@ pub struct Config {
     pub fill_rule: Option<crate::svg::FillRule>,
     /// `--stl`: write a printable STL instead of an SVG.
     pub stl: bool,
+    /// `--3mf`: write a 3MF with one part per colour instead of an SVG.
+    pub mf: bool,
     /// Body thickness of the print, in millimetres.
     pub thickness_mm: f64,
     /// What the back of the print looks like.
@@ -318,6 +320,7 @@ impl Default for Config {
             flatness: 0.0,
             fill_rule: None,
             stl: false,
+            mf: false,
             thickness_mm: crate::stl::DEFAULT_THICKNESS_MM,
             back: crate::stl::BackSide::Flat,
             step_mm: crate::stl::DEFAULT_STEP_MM,
@@ -685,6 +688,9 @@ PALETTE SELECTION:
                              object, a body of --thickness-mm, and every
                              colour area raised by its own step so each one
                              is its own surface in the slicer
+        --3mf                write a 3MF instead: the same solid, but with one
+                             part per colour and the colour written down, so
+                             the slicer colours the areas by itself
         --thickness-mm <F>   body thickness under the areas (default 3)
         --step-mm <F>        height difference between two neighbouring
                              areas (default 0.02)
@@ -808,6 +814,7 @@ EXAMPLES:
     png2svg icons/*.png --colors 4 --min-area 6 --json
     png2svg logo.png --target 3d --width-mm 60 -o logo-3d.svg
     png2svg logo.png --stl --width-mm 80 --thickness-mm 3 -o logo.stl
+    png2svg logo.png --3mf --width-mm 80 -o logo.3mf
     png2svg serve logo.png
 ",
         version = VERSION
@@ -1432,6 +1439,7 @@ pub fn parse(args: Vec<String>) -> Result<Config, CliError> {
                 });
             }
             "--stl" => cfg.stl = true,
+            "--3mf" | "--mf" => cfg.mf = true,
             "--thickness-mm" | "--thickness" => {
                 let v: f64 = number!(f64);
                 if !v.is_finite() || v <= 0.0 {
