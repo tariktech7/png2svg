@@ -3081,7 +3081,14 @@ impl EditorApp {
     /// The settings and the picture the printed model is built from, as one
     /// number: the preview rebuilds only when it changes.
     fn preview_mesh_key(&self) -> u64 {
-        use std::hash::{Hash, Hasher};
+        use std::hash::Hash;
+        use std::hash::Hasher;
+        #[inline]
+        fn hash_f64(v: f64, h: &mut impl Hasher) {
+            // The bits, not the value: -0.0 and 0.0 are the same point, but a
+            // changed coordinate must always give another fingerprint.
+            v.to_bits().hash(h);
+        }
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.stl_thickness.to_bits().hash(&mut h);
         self.stl_width.to_bits().hash(&mut h);
@@ -3093,7 +3100,37 @@ impl EditorApp {
         (self.stl_back as u8).hash(&mut h);
         self.layers.len().hash(&mut h);
         for layer in &self.layers {
+            // The colour of a ring is part of the model, and so is every point:
+            // a picture can keep the same number of areas and still move one
+            // point, and the preview must not show the old shape then.
+            layer.color.r.hash(&mut h);
+            layer.color.g.hash(&mut h);
+            layer.color.b.hash(&mut h);
+            layer.color.a.hash(&mut h);
+            layer.gradient.is_some().hash(&mut h);
             layer.rings.len().hash(&mut h);
+            for ring in &layer.rings {
+                match ring {
+                    crate::svg::Ring::Polygon(points) => {
+                        0u8.hash(&mut h);
+                        points.len().hash(&mut h);
+                        for (x, y) in points {
+                            hash_f64(*x, &mut h);
+                            hash_f64(*y, &mut h);
+                        }
+                    }
+                    crate::svg::Ring::Cubic(curves) => {
+                        1u8.hash(&mut h);
+                        curves.len().hash(&mut h);
+                        for curve in curves {
+                            for point in curve {
+                                hash_f64(point.x, &mut h);
+                                hash_f64(point.y, &mut h);
+                            }
+                        }
+                    }
+                }
+            }
         }
         h.finish()
     }
@@ -6023,7 +6060,111 @@ mod tests {
         );
     }
 
+    /// A moved point must rebuild the model, even when the number of areas
+    /// stays the same: the old key counted only layers and rings, so the
+    /// preview could keep an older shape.
+    #[test]
+    fn the_preview_key_follows_a_moved_point() {
+        let bytes = std::fs::read("testdata/logo.png").expect("testdata/logo.png");
+        let img = crate::decode::decode_image(&bytes).expect("decode");
+        let mut app = EditorApp::blank(&egui::Context::default());
+        app.apply_built(build_document(&img, tuned_cfg(), 1, 0.0, 4, Some("logo.png")));
+        let before = app.preview_mesh_key();
+        let areas: usize = app.layers.iter().map(|l| l.rings.len()).sum();
 
+        // One point of the first area moves by half a pixel; nothing else does.
+        let nudge = |app: &mut EditorApp, by: f64| {
+            let layer = app.layers.first_mut().expect("a layer");
+            match layer.rings.first_mut().expect("a ring") {
+                crate::svg::Ring::Polygon(points) => points[0].0 += by,
+                crate::svg::Ring::Cubic(curves) => curves[0][0].x += by,
+            }
+        };
+        nudge(&mut app, 0.5);
+        assert_eq!(
+            app.layers.iter().map(|l| l.rings.len()).sum::<usize>(),
+            areas,
+            "the count stays the same, only the shape changed"
+        );
+        assert_ne!(
+            app.preview_mesh_key(),
+            before,
+            "a moved point must give a new key"
+        );
+
+        // Moving it back gives the first key again.
+        nudge(&mut app, -0.5);
+        assert_eq!(app.preview_mesh_key(), before);
+
+        // A new colour on one area changes the model too.
+        app.layers[0].color = crate::image::Rgba::new(1, 2, 3, 255);
+        assert_ne!(
+            app.preview_mesh_key(),
+            before,
+            "a new colour rebuilds the model"
+        );
+    }
+
+    /// The open preview follows the shape while the user works on it: one
+    /// point moves, the next frame shows the new model.
+    #[test]
+    fn the_open_preview_rebuilds_when_a_point_moves() {
+        let bytes = std::fs::read("testdata/logo.png").expect("testdata/logo.png");
+        let img = crate::decode::decode_image(&bytes).expect("decode");
+        let ctx = egui::Context::default();
+        let mut app = EditorApp::blank(&ctx);
+        app.restore_checked = true;
+        app.apply_built(build_document(&img, tuned_cfg(), 1, 0.0, 4, Some("logo.png")));
+        app.open_preview();
+        frame_full(&mut app, &ctx, Vec::new(), 0.0);
+
+        // The amount of material changes when one point of an area moves, so a
+        // rebuilt model cannot have the same volume as the old one.
+        let volume = |app: &EditorApp| {
+            let p = app.preview.as_ref().expect("a preview");
+            crate::meshcheck::check(&p.tris).volume_mm3
+        };
+        let before = volume(&app);
+        let areas: usize = app.layers.iter().map(|l| l.rings.len()).sum();
+
+        // Eight pixels to the right on the outer edge: the same number of
+        // areas, a visibly wider model.
+        let moved = {
+            let layer = app.layers.first_mut().expect("a layer");
+            match layer.rings.first_mut().expect("a ring") {
+                crate::svg::Ring::Polygon(points) => {
+                    let widest = points
+                        .iter_mut()
+                        .max_by(|a, b| a.0.total_cmp(&b.0))
+                        .expect("a point");
+                    widest.0 += 8.0;
+                    widest.0
+                }
+                crate::svg::Ring::Cubic(curves) => {
+                    let point = curves
+                        .iter_mut()
+                        .flat_map(|c| c.iter_mut())
+                        .max_by(|a, b| a.x.total_cmp(&b.x))
+                        .expect("a point");
+                    point.x += 8.0;
+                    point.x
+                }
+            }
+        };
+        assert!(moved.is_finite());
+        assert_eq!(
+            app.layers.iter().map(|l| l.rings.len()).sum::<usize>(),
+            areas,
+            "only the shape changed"
+        );
+
+        frame_full(&mut app, &ctx, Vec::new(), 0.0);
+        let after = volume(&app);
+        assert!(
+            (after - before).abs() > 0.001,
+            "the preview must show the new shape: {before} -> {after} (moved point at {moved} px)"
+        );
+    }
 
     #[test]
     fn the_check_finds_a_closed_solid() {
