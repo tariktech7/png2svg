@@ -49,7 +49,9 @@ Main arguments of `vectorize` and `refine`: `path`, `output`, `colours`,
 `denoise`, `upscale`, `minArea`, `despeckle`, `clean`, `preset`, `fit`,
 `detail`, `badge`, `palette`, `removeBackground`, `corner`, `splice`,
 `fitError`, `length`, `notes` (the user's own words; keywords are mapped to
-settings).
+settings). `make_stl` takes the same list except `colours`, `clean`, `preset`,
+`detail` and `notes`, plus `widthMm`, `heightMm`, `thicknessMm`, `back` and
+`format`, so a print can use exactly the curve settings tuned on the picture.
 
 ## Recipe for a 3D print
 

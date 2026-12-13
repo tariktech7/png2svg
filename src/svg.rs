@@ -134,7 +134,14 @@ impl Optimize {
     }
 }
 
-fn polygon_path(d: &mut String, poly: &[Point], precision: usize, mode: Optimize) {
+/// Where the pen stands before a ring is written. After a `z` it sits on the
+/// first point of the ring that just closed, so a ring after the first needs a
+/// *delta* in relative mode; writing its absolute coordinate there shifted
+/// every ring but the first (the letters of a traced logo landed somewhere
+/// else entirely).
+type Pen = (f64, f64);
+
+fn polygon_path(d: &mut String, poly: &[Point], precision: usize, mode: Optimize, pen: &mut Pen) {
     if poly.len() < 3 {
         return;
     }
@@ -148,12 +155,14 @@ fn polygon_path(d: &mut String, poly: &[Point], precision: usize, mode: Optimize
             push_point(d, *p, precision);
         }
         d.push('Z');
+        *pen = poly[0];
         return;
     }
 
-    // Relative: the first point is absolute, every later one is a delta.
+    // Relative: the move is where the point lies from the pen, every later
+    // point is a delta from the one before it.
     d.push('m');
-    push_point(d, poly[0], precision);
+    push_point(d, (poly[0].0 - pen.0, poly[0].1 - pen.1), precision);
     let mut last = poly[0];
     let mut last_cmd = ' ';
     for p in &poly[1..] {
@@ -183,24 +192,31 @@ fn polygon_path(d: &mut String, poly: &[Point], precision: usize, mode: Optimize
         }
     }
     d.push('z');
+    *pen = poly[0];
 }
 
-fn cubic_path(d: &mut String, chain: &[Cubic], precision: usize, mode: Optimize) {
+fn cubic_path(d: &mut String, chain: &[Cubic], precision: usize, mode: Optimize, pen: &mut Pen) {
     if chain.is_empty() {
         return;
     }
     let relative = mode != Optimize::Absolute;
-    d.push(if relative { 'm' } else { 'M' });
-    push_point(d, (chain[0][0].x, chain[0][0].y), precision);
+    let start = (chain[0][0].x, chain[0][0].y);
+    if relative {
+        d.push('m');
+        push_point(d, (start.0 - pen.0, start.1 - pen.1), precision);
+    } else {
+        d.push('M');
+        push_point(d, start, precision);
+    }
 
-    // The pen position the deltas are measured from.
-    let mut pen = chain[0][0];
+    // The point the deltas inside this ring are measured from.
+    let mut cursor = chain[0][0];
     let mut last_cmd = ' ';
     for c in chain {
         let pts = if relative {
-            let p1 = (c[1].x - pen.x, c[1].y - pen.y);
-            let p2 = (c[2].x - pen.x, c[2].y - pen.y);
-            let p3 = (c[3].x - pen.x, c[3].y - pen.y);
+            let p1 = (c[1].x - cursor.x, c[1].y - cursor.y);
+            let p2 = (c[2].x - cursor.x, c[2].y - cursor.y);
+            let p3 = (c[3].x - cursor.x, c[3].y - cursor.y);
             [p1, p2, p3]
         } else {
             [(c[1].x, c[1].y), (c[2].x, c[2].y), (c[3].x, c[3].y)]
@@ -218,9 +234,11 @@ fn cubic_path(d: &mut String, chain: &[Cubic], precision: usize, mode: Optimize)
         push_point(d, pts[1], precision);
         d.push(' ');
         push_point(d, pts[2], precision);
-        pen = c[3];
+        cursor = c[3];
     }
     d.push(if relative { 'z' } else { 'Z' });
+    // `z` puts the pen back on the first point of this ring.
+    *pen = start;
 }
 
 /// Builds a complete SVG document from colour layers (screen output).
@@ -329,10 +347,11 @@ pub fn render_styled(
 
     for (index, layer) in layers.iter().enumerate() {
         let mut d = String::new();
+        let mut pen: Pen = (0.0, 0.0);
         for ring in &layer.rings {
             match ring {
-                Ring::Polygon(poly) => polygon_path(&mut d, poly, opts.precision, mode),
-                Ring::Cubic(chain) => cubic_path(&mut d, chain, opts.precision, mode),
+                Ring::Polygon(poly) => polygon_path(&mut d, poly, opts.precision, mode, &mut pen),
+                Ring::Cubic(chain) => cubic_path(&mut d, chain, opts.precision, mode, &mut pen),
             }
         }
         if d.is_empty() {
@@ -682,6 +701,100 @@ mod tests {
                 pts, ref_pts,
                 "optimize {level} must describe the same polygon as optimize 0"
             );
+        }
+    }
+
+    /// Absolute start of every closed subpath in a path's `d`.
+    fn subpath_starts(d: &str) -> Vec<(f64, f64)> {
+        let mut out: Vec<(f64, f64)> = Vec::new();
+        let (mut pen_x, mut pen_y) = (0.0f64, 0.0f64);
+        for seg in d.split(['z', 'Z']) {
+            let mut chars = seg.trim_start().chars();
+            let cmd = match chars.next() {
+                Some(c) => c,
+                None => continue,
+            };
+            let head: String = chars
+                .take_while(|c| {
+                    c.is_ascii_digit()
+                        || *c == '.'
+                        || *c == '-'
+                        || c.is_ascii_whitespace()
+                        || *c == ','
+                })
+                .collect();
+            let n: Vec<f64> = head
+                .split(|c: char| c == ',' || c.is_whitespace())
+                .filter(|s| !s.is_empty())
+                .filter_map(|s| s.parse().ok())
+                .collect();
+            if n.len() < 2 {
+                continue;
+            }
+            let (x, y) = if cmd.is_ascii_lowercase() {
+                (pen_x + n[0], pen_y + n[1])
+            } else {
+                (n[0], n[1])
+            };
+            out.push((x, y));
+            pen_x = x;
+            pen_y = y;
+        }
+        out
+    }
+
+    #[test]
+    fn every_ring_starts_where_it_belongs() {
+        // The first ring deliberately starts away from the origin: after its
+        // `z` the pen sits on (100,50), so the second ring's `m` has to be a
+        // delta from there. Writing the absolute coordinate put every later
+        // ring somewhere else - a traced logo kept only its first shape.
+        let poly_layer = Layer {
+            color: Rgba::new(0, 0, 0, 255),
+            gradient: None,
+            rings: vec![
+                Ring::Polygon(vec![
+                    (100.0, 50.0),
+                    (160.0, 50.0),
+                    (160.0, 90.0),
+                    (100.0, 90.0),
+                ]),
+                Ring::Polygon(vec![(300.0, 200.0), (340.0, 200.0), (340.0, 260.0)]),
+            ],
+        };
+        let chain = |x: f64, y: f64| {
+            Ring::Cubic(vec![[
+                Pt::new(x, y),
+                Pt::new(x + 20.0, y + 10.0),
+                Pt::new(x + 40.0, y + 10.0),
+                Pt::new(x + 60.0, y),
+            ]])
+        };
+        let cubic_layer = Layer {
+            color: Rgba::new(255, 0, 0, 255),
+            gradient: None,
+            rings: vec![chain(120.0, 80.0), chain(400.0, 300.0)],
+        };
+        for layer in [poly_layer, cubic_layer] {
+            let want = subpath_starts(&{
+                let opts = Options {
+                    optimize: 0,
+                    ..sample().1
+                };
+                d_of(&render(&[layer.clone()], &opts, None))
+            });
+            assert_eq!(want.len(), 2, "one start per ring: {want:?}");
+            for level in 1..=2u8 {
+                let opts = Options {
+                    optimize: level,
+                    ..sample().1
+                };
+                let got = subpath_starts(&d_of(&render(&[layer.clone()], &opts, None)));
+                assert_eq!(
+                    got, want,
+                    "optimize {level} must start every ring where level 0 does"
+                );
+            }
         }
     }
 

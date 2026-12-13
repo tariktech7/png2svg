@@ -384,6 +384,30 @@ fn simplify_ring(poly: &[P], tol: f64) -> Vec<P> {
     }
 }
 
+/// Drop duplicate points and points that sit exactly on the line between their
+/// neighbours. The cap and the wall both walk this ring, so a point has to go
+/// from both or from neither: while ear clipping dropped such a point on its
+/// own, the cap ended up one edge shorter than the wall around it, and the
+/// print showed that as a hole in the surface.
+fn clean_ring(poly: &mut Vec<P>) {
+    dedupe(poly);
+    let mut changed = true;
+    while changed && poly.len() > 3 {
+        changed = false;
+        let n = poly.len();
+        for i in 0..n {
+            let a = poly[(i + n - 1) % n];
+            let b = poly[i];
+            let c = poly[(i + 1) % n];
+            if cross(a, b, c).abs() <= 1e-9 {
+                poly.remove(i);
+                changed = true;
+                break;
+            }
+        }
+    }
+}
+
 fn dedupe(poly: &mut Vec<P>) {
     let mut out: Vec<P> = Vec::with_capacity(poly.len());
     for &p in poly.iter() {
@@ -634,8 +658,11 @@ fn ear_clip(mut poly: Vec<P>, out: &mut Vec<[P; 3]>) {
                 poly.remove(i);
             }
             None => {
-                // No ear: drop the flattest vertex and carry on. The cap loses
-                // a sliver of a degenerate corner, it does not open a hole.
+                // No ear: cut the flattest vertex off with the triangle it
+                // forms. Dropping the vertex instead would leave the cap one
+                // edge shorter than the wall around it - a real hole in the
+                // surface, which is what made a crest report 122 open edges.
+                // The triangle is a sliver by construction, so it cannot show.
                 let mut worst = 0;
                 let mut worst_val = f64::MAX;
                 for i in 0..n {
@@ -647,6 +674,12 @@ fn ear_clip(mut poly: Vec<P>, out: &mut Vec<[P; 3]>) {
                         worst_val = v;
                         worst = i;
                     }
+                }
+                let a = poly[(worst + n - 1) % n];
+                let b = poly[worst];
+                let c = poly[(worst + 1) % n];
+                if cross(a, b, c).abs() > 1e-12 {
+                    out.push([a, b, c]);
                 }
                 poly.remove(worst);
             }
@@ -898,6 +931,11 @@ pub fn build_coloured(
                 tol *= 2.0;
                 simple = simplify_ring(&mapped, tol);
             }
+            clean_ring(&mut simple);
+            if simple.len() < 3 {
+                dropped += 1;
+                continue;
+            }
             // How wide is this area? For a strip the edge length is twice its
             // length, so `2 * area / edges` is the width itself.
             let edge_len = perimeter(&simple);
@@ -1141,6 +1179,25 @@ mod tests {
             .report_lines()
             .iter()
             .any(|l| l.contains("thin areas")));
+    }
+
+    #[test]
+    fn a_flat_point_on_an_edge_leaves_no_hole() {
+        // The cap and the wall walk the same ring, so a point exactly on the
+        // line between its neighbours has to leave both. While ear clipping
+        // dropped such a point on its own, the cap came out one edge shorter
+        // than the wall and the check reported open edges on a solid print.
+        let ring = Ring::Polygon(vec![
+            (0.0, 0.0),
+            (5.0, 0.0),
+            (10.0, 0.0),
+            (10.0, 10.0),
+            (0.0, 10.0),
+        ]);
+        let (tris, _r) = build(&[layer(vec![ring])], 10, 10, &opts()).unwrap();
+        let c = crate::meshcheck::check(&tris);
+        assert_eq!(c.open_edges, 0, "{}", c.summary());
+        assert!((cap_area(&tris, 3.0 + DEFAULT_STEP_MM) - 100.0).abs() < 1e-9);
     }
 
     #[test]
