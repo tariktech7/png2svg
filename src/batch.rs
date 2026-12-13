@@ -84,15 +84,21 @@ pub fn run_one(job: &Job, cfg: &Config) -> Done {
 
 /// The pipeline for one file, without the command line around it.
 fn convert(job: &Job, cfg: &Config) -> Result<usize, String> {
+    let started = std::time::Instant::now();
     let bytes = std::fs::read(&job.input).map_err(|e| format!("Cannot read the file: {}", e))?;
     let img = crate::decode::decode_image(&bytes)?;
+    crate::pipeline::timing("decode", started);
     // `prepare` applies upscale and blur and hands back the settings scaled to
     // the trace resolution, exactly as the command line does.
+    let started = std::time::Instant::now();
     let (img, scaled) = crate::pipeline::prepare(&img, cfg);
+    crate::pipeline::timing("prepare", started);
+    let started = std::time::Instant::now();
     let mut q = crate::quantize::quantize(&img, &scaled.qopts(scaled.colors));
     if scaled.remove_background {
         crate::quantize::clear_border_components(&mut q.labels, q.width, q.height);
     }
+    crate::pipeline::timing("quantise", started);
     let title = format!("generated locally by png2svg {}", crate::cli::VERSION);
     let (document, _layers) = crate::pipeline::render(&q, &scaled, Some(&title));
     std::fs::write(&job.output, document.as_bytes())

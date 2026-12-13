@@ -90,10 +90,6 @@ struct VBox {
     count: u64,
 }
 
-fn rgb_key(p: &Rgba) -> u32 {
-    ((p.r as u32) << 16) | ((p.g as u32) << 8) | p.b as u32
-}
-
 /// Histogram key at reduced colour precision: the low `8 - bits` bits of every
 /// channel are cleared, so colours that differ only in noise land in the same
 /// bucket and become one region. `bits == 8` is the identity.
@@ -105,6 +101,23 @@ fn region_key(p: &Rgba, bits: u8) -> u32 {
     let shift = 8 - bits.clamp(1, 8) as u32;
     let q = |c: u8| ((c as u32) >> shift) << shift;
     (q(p.r) << 16) | (q(p.g) << 8) | q(p.b)
+}
+
+/// Bits per channel for the histogram and the palette lookup.
+///
+/// A 24 MP photo has millions of distinct colours. A bucket for each of them
+/// costs seconds and hundreds of megabytes before sixteen colours are chosen,
+/// and the extra resolution changes nothing: the bucket still averages real
+/// pixel values, so the palette keeps full precision. Only very large pictures
+/// are coarsened, and only down to five bits.
+fn region_precision(bits: u8, pixels: usize) -> u8 {
+    let need = match pixels {
+        n if n > 16_000_000 => 5,
+        n if n > 4_000_000 => 6,
+        n if n > 1_000_000 => 7,
+        _ => 8,
+    };
+    bits.min(need)
 }
 
 /// Bradley–Roth adaptive thresholding.
@@ -243,12 +256,13 @@ pub fn quantize(img: &Image, opts: &Options) -> Quantized {
     }
 
     // --- histogram over unique visible RGB values -------------------------
+    let precision = region_precision(opts.color_precision, n);
     let mut hist: HashMap<u32, (u64, u64, u64, u64)> = HashMap::new();
     for (i, p) in pix.iter().enumerate() {
         if !visible[i] {
             continue;
         }
-        let e = hist.entry(region_key(p, opts.color_precision)).or_insert((0, 0, 0, 0));
+        let e = hist.entry(region_key(p, precision)).or_insert((0, 0, 0, 0));
         e.0 += 1;
         e.1 += p.r as u64;
         e.2 += p.g as u64;
@@ -309,30 +323,50 @@ pub fn quantize(img: &Image, opts: &Options) -> Quantized {
     dedupe(&mut palette);
 
     // --- assign every pixel to its nearest palette colour -----------------
-    let mut cache: HashMap<u32, i32> = HashMap::new();
-    for (i, p) in pix.iter().enumerate() {
-        if !visible[i] {
-            continue;
-        }
-        let key = rgb_key(p);
-        let label = match cache.get(&key) {
-            Some(&l) => l,
-            None => {
-                let mut best = 0i32;
-                let mut best_d = f64::MAX;
-                for (k, c) in palette.iter().enumerate() {
-                    let d = p.dist2(*c);
-                    if d < best_d {
-                        best_d = d;
-                        best = k as i32;
+    //
+    // The lookup is cached per region, not per exact colour, so a photo cannot
+    // grow a cache of millions of entries. Rows are independent, so the pass
+    // goes out to the cores.
+    let threads = crate::parallel::threads().min(img.height).max(1);
+    let band = (img.height + threads - 1) / threads;
+    let row_len = img.width.max(1);
+    std::thread::scope(|scope| {
+        for (band_index, (lab_chunk, pix_chunk)) in labels
+            .chunks_mut(band * row_len)
+            .zip(pix.chunks(band * row_len))
+            .enumerate()
+        {
+            let palette = &palette;
+            let visible = &visible;
+            scope.spawn(move || {
+                let mut cache: HashMap<u32, i32> = HashMap::new();
+                let base = band_index * band * row_len;
+                for (k, p) in pix_chunk.iter().enumerate() {
+                    if !visible[base + k] {
+                        continue;
                     }
+                    let key = region_key(p, precision);
+                    let label = match cache.get(&key) {
+                        Some(&l) => l,
+                        None => {
+                            let mut best = 0i32;
+                            let mut best_d = f64::MAX;
+                            for (k, c) in palette.iter().enumerate() {
+                                let d = p.dist2(*c);
+                                if d < best_d {
+                                    best_d = d;
+                                    best = k as i32;
+                                }
+                            }
+                            cache.insert(key, best);
+                            best
+                        }
+                    };
+                    lab_chunk[k] = label;
                 }
-                cache.insert(key, best);
-                best
-            }
-        };
-        labels[i] = label;
-    }
+            });
+        }
+    });
 
     // Remove isolated 1-px specks (salt-and-pepper noise) from the label map.
     // A speck is a pixel whose every 8-neighbour shares the *same* other label

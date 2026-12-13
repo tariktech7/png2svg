@@ -127,8 +127,38 @@ struct BatchUi {
     finished: bool,
 }
 
+/// Everything one full build produces.
+///
+/// The build is the slow part of opening a picture - a 4000 x 6000 photo takes
+/// about ten seconds - so it runs on a worker thread and arrives as this
+/// package. The window stays live while it works.
+struct Built {
+    original: Image,
+    source: Image,
+    cfg: Config,
+    trace_cfg: Config,
+    editor: Editor,
+    svg: String,
+    geometry: Geometry,
+    raster_buf: Vec<u8>,
+    vector_buf: Vec<u8>,
+    vector_size: (usize, usize),
+    quality: crate::quality::Report,
+    ring_cache: crate::pipeline::RingCache,
+    ms: u128,
+}
+
+/// One file on its way in: the worker that reads and traces it.
+struct Loading {
+    name: String,
+    path: PathBuf,
+    rx: std::sync::mpsc::Receiver<Result<Built, String>>,
+}
+
 pub struct EditorApp {
     input: Option<PathBuf>,
+    /// A picture being read and traced on a worker thread.
+    loading: Option<Loading>,
     /// Untouched source pixels; a re-trace starts from here.
     original: Option<Image>,
     /// Prepared pixels (upscale/denoise applied), what the label map came from.
@@ -261,6 +291,7 @@ impl EditorApp {
             raster_tex: None,
             vector_tex: None,
             overlay_tex: None,
+            loading: None,
             marked: None,
             status: "Open a PNG or JPEG to begin.".to_string(),
             warn: None,
@@ -292,33 +323,97 @@ impl EditorApp {
 
     // ------------------------------------------------------------- document ----
 
+    /// Open a file. Reading and tracing run on a worker thread: a big photo
+    /// takes seconds, and the window must not stop answering while it does.
     fn load(&mut self, path: &Path) {
-        let bytes = match std::fs::read(path) {
-            Ok(b) => b,
-            Err(e) => {
-                self.fail(format!("Cannot read {}: {}", path.display(), e));
-                return;
-            }
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let path = path.to_path_buf();
+        let worker_path = path.clone();
+        let worker_name = name.clone();
+        let cfg = self.cfg.clone();
+        let (upscale, denoise) = (self.upscale, self.denoise);
+        let colors = self.cfg.colors.clamp(2, 254);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = std::fs::read(&worker_path)
+                .map_err(|e| format!("Cannot read {}: {}", worker_path.display(), e))
+                .and_then(|bytes| {
+                    crate::decode::decode_image(&bytes)
+                        .map_err(|e| format!("Not a PNG or JPEG: {}", e))
+                })
+                .map(|image| {
+                    build_document(&image, cfg, upscale, denoise, colors, Some(&worker_name))
+                });
+            let _ = tx.send(result);
+        });
+        self.status = format!("Tracing {}\u{2026}", name);
+        self.warn = None;
+        self.loading = Some(Loading { name, path, rx });
+    }
+
+    /// Pick up what the worker thread sent, once it is there.
+    fn poll_load(&mut self, ctx: &egui::Context) {
+        let Some(loading) = &self.loading else {
+            return;
         };
-        let image = match crate::decode::decode_image(&bytes) {
-            Ok(i) => i,
-            Err(e) => {
-                self.fail(format!("Not a PNG or JPEG: {}", e));
-                return;
+        let polled = loading.rx.try_recv();
+        match polled {
+            Ok(Ok(built)) => {
+                let (name, path) = (loading.name.clone(), loading.path.clone());
+                self.loading = None;
+                let (w, h) = (built.original.width, built.original.height);
+                self.input = Some(path);
+                self.apply_built(built);
+                self.fit_pending = true;
+                self.spot = None;
+                self.spot_pending = false;
+                self.status = format!("{} \u{00b7} {} x {}", name, w, h);
             }
-        };
-        self.original = Some(image.clone());
-        self.input = Some(path.to_path_buf());
-        self.rebuild_from(&image);
-        self.fit_pending = true;
-        self.spot = None;
-        self.spot_pending = false;
-        self.status = format!(
-            "{} \u{00b7} {} x {}",
-            path.file_name().unwrap_or_default().to_string_lossy(),
-            image.width,
-            image.height
-        );
+            Ok(Err(message)) => {
+                self.loading = None;
+                self.fail(message);
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                // Come back for the answer without waiting for the mouse.
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.loading = None;
+                self.fail("The trace stopped unexpectedly.".to_string());
+            }
+        }
+    }
+
+    /// Put a finished build into the window.
+    fn apply_built(&mut self, built: Built) {
+        self.original = Some(built.original);
+        self.source = Some(built.source);
+        self.cfg = built.cfg;
+        self.denoise = self.cfg.denoise;
+        self.trace_cfg = built.trace_cfg;
+        self.editor = Some(built.editor);
+        self.ring_cache = built.ring_cache;
+        self.svg = built.svg;
+        self.geometry = built.geometry;
+        self.raster_buf = built.raster_buf;
+        self.vector_buf = built.vector_buf;
+        self.vector_size = built.vector_size;
+        self.quality = built.quality;
+        self.raster_tex = None;
+        self.vector_tex = None;
+        self.overlay_tex = None;
+        self.selection.clear();
+        self.seed = None;
+        self.growth.clear();
+        self.marked = None;
+        // A fresh label map has no edits to lose yet, so nothing is unsaved and
+        // the autosave stays quiet until the user changes something.
+        self.saved_version = self.editor.as_ref().map(|e| e.version()).unwrap_or(0);
+        self.last_ms = built.ms;
     }
 
     /// Full rebuild from source pixels: prepare -> quantise -> render.
@@ -327,37 +422,21 @@ impl EditorApp {
     /// in the window, so a re-trace never falls back to the values the image
     /// was opened with.
     fn rebuild_from(&mut self, image: &Image) {
-        let started = std::time::Instant::now();
-        let mut cfg = self.cfg.clone();
-        cfg.upscale = self.upscale;
-        cfg.denoise = self.denoise;
-        // A trace above 1:1 resamples the picture, and the interpolation invents
-        // ramp pixels along every edge. Without a blur first, those ramps become
-        // thin rings in their own colour: 94 paths on a four-shape logo at 2x,
-        // 5 paths with a blur of 0.8. So the blur floor follows the factor.
-        if cfg.upscale >= 2 {
-            let floor = 0.4 * cfg.upscale as f64;
-            if cfg.denoise < floor {
-                cfg.denoise = floor;
-                self.denoise = floor;
-            }
-        }
-        let (source, prepared_cfg) = crate::pipeline::prepare(image, &cfg);
+        let title = self
+            .input
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned());
         let colors = self.cfg.colors.clamp(2, 254);
-        let q = crate::quantize::quantize(&source, &prepared_cfg.qopts(colors));
-        self.editor = Some(Editor::new(&q));
-        self.source = Some(source);
-        self.cfg = cfg;
-        self.trace_cfg = prepared_cfg;
-        self.selection.clear();
-        self.seed = None;
-        self.growth.clear();
-        self.marked = None;
-        self.render();
-        // A fresh label map has no edits to lose yet, so nothing is unsaved and
-        // the autosave stays quiet until the user changes something.
-        self.saved_version = self.editor.as_ref().map(|e| e.version()).unwrap_or(0);
-        self.last_ms = started.elapsed().as_millis();
+        let built = build_document(
+            image,
+            self.cfg.clone(),
+            self.upscale,
+            self.denoise,
+            colors,
+            title.as_deref(),
+        );
+        self.apply_built(built);
     }
 
     fn requantize(&mut self, colors: usize) {
@@ -385,6 +464,7 @@ impl EditorApp {
             .as_ref()
             .and_then(|p| p.file_name())
             .map(|n| n.to_string_lossy().into_owned());
+        let t = std::time::Instant::now();
         let (svg, layers) = crate::pipeline::render_from_cached(
             &ed.labels,
             &ed.palette,
@@ -395,21 +475,30 @@ impl EditorApp {
             ed.version(),
             &mut self.ring_cache,
         );
+        crate::pipeline::timing("gui svg", t);
+        let t = std::time::Instant::now();
         self.geometry = crate::pipeline::analyse(&layers, ed.width, ed.height);
+        crate::pipeline::timing("gui analyse", t);
         self.svg = svg;
+        let t = std::time::Instant::now();
         self.raster_buf = raster_from(ed);
+        crate::pipeline::timing("gui raster", t);
         let vs = vector_scale(ed.width, ed.height);
+        let t = std::time::Instant::now();
         self.vector_buf = rasterize_layers(&layers, ed.width, ed.height, vs);
+        crate::pipeline::timing("gui vector", t);
         self.vector_size = (ed.width * vs, ed.height * vs);
         // Judge the result against the pixels it came from. Only what the SVG
         // paints counts, so a background the user removed on purpose is not an
         // error, and a palette change shows up as the difference it is.
+        let t = std::time::Instant::now();
         self.quality = match &self.source {
             Some(src) => {
                 crate::quality::compare(&src.pixels, &self.vector_buf, ed.width, ed.height, vs)
             }
             None => crate::quality::Report::default(),
         };
+        crate::pipeline::timing("gui quality", t);
         self.raster_tex = None;
         self.vector_tex = None;
         self.overlay_tex = None;
@@ -3208,6 +3297,7 @@ impl EditorApp {
     /// Separate from `eframe::App::update` so a test can draw the real window
     /// with nothing but an `egui::Context`.
     fn frame(&mut self, ctx: &egui::Context) {
+        self.poll_load(ctx);
         let title = match &self.input {
             Some(path) => format!(
                 "{} \u{2014} png2svg",
@@ -3334,6 +3424,80 @@ fn pan_to_centre(pane: egui::Vec2, spot: (f32, f32), zoom: f32) -> egui::Vec2 {
     pane / 2.0 - egui::vec2(spot.0, spot.1) * zoom
 }
 
+/// The whole pipeline for one picture: prepare, quantise, trace, preview.
+///
+/// A free function, because the load runs it on a worker thread: the window
+/// keeps drawing while a 4000 x 6000 photo is traced.
+fn build_document(
+    image: &Image,
+    mut cfg: Config,
+    upscale: u32,
+    denoise: f64,
+    colors: usize,
+    title: Option<&str>,
+) -> Built {
+    let started = std::time::Instant::now();
+    cfg.upscale = upscale;
+    cfg.denoise = denoise;
+    // A trace above 1:1 resamples the picture, and the interpolation invents
+    // ramp pixels along every edge. Without a blur first, those ramps become
+    // thin rings in their own colour: 94 paths on a four-shape logo at 2x,
+    // 5 paths with a blur of 0.8. So the blur floor follows the factor.
+    if cfg.upscale >= 2 {
+        let floor = 0.4 * cfg.upscale as f64;
+        if cfg.denoise < floor {
+            cfg.denoise = floor;
+        }
+    }
+    let t = std::time::Instant::now();
+    let (source, prepared_cfg) = crate::pipeline::prepare(image, &cfg);
+    crate::pipeline::timing("prepare", t);
+    let t = std::time::Instant::now();
+    let q = crate::quantize::quantize(&source, &prepared_cfg.qopts(colors));
+    crate::pipeline::timing("quantise", t);
+    let editor = Editor::new(&q);
+    let mut ring_cache = crate::pipeline::RingCache::default();
+    let t = std::time::Instant::now();
+    let (svg, layers) = crate::pipeline::render_from_cached(
+        &editor.labels,
+        &editor.palette,
+        editor.width,
+        editor.height,
+        &prepared_cfg,
+        title,
+        editor.version(),
+        &mut ring_cache,
+    );
+    crate::pipeline::timing("svg", t);
+    let t = std::time::Instant::now();
+    let geometry = crate::pipeline::analyse(&layers, editor.width, editor.height);
+    crate::pipeline::timing("analyse", t);
+    let raster_buf = raster_from(&editor);
+    let vs = vector_scale(editor.width, editor.height);
+    let t = std::time::Instant::now();
+    let vector_buf = rasterize_layers(&layers, editor.width, editor.height, vs);
+    crate::pipeline::timing("vector", t);
+    let t = std::time::Instant::now();
+    let quality =
+        crate::quality::compare(&source.pixels, &vector_buf, editor.width, editor.height, vs);
+    crate::pipeline::timing("quality", t);
+    Built {
+        original: image.clone(),
+        source,
+        cfg,
+        trace_cfg: prepared_cfg,
+        editor,
+        svg,
+        geometry,
+        raster_buf,
+        vector_buf,
+        vector_size: (q.width * vs, q.height * vs),
+        quality,
+        ring_cache,
+        ms: started.elapsed().as_millis(),
+    }
+}
+
 fn raster_from(ed: &Editor) -> Vec<u8> {
     let mut buf = vec![0u8; ed.width * ed.height * 4];
     for (i, &l) in ed.labels.iter().enumerate() {
@@ -3392,15 +3556,32 @@ fn rasterize_layers(layers: &[Layer], w: usize, h: usize, scale: usize) -> Vec<u
         if edges.is_empty() {
             continue;
         }
-        for y in 0..th {
+        // An edge is bucketed by the first row it touches and dropped after its
+        // last one, so a row only looks at the edges that reach it. The old
+        // sweep tested every edge of the layer on every row; a photo with
+        // 150 000 shapes made that billions of tests and froze the window.
+        let mut entering: Vec<Vec<u32>> = vec![Vec::new(); th];
+        for (i, &(_, y0, _, y1)) in edges.iter().enumerate() {
+            let first = (y0.min(y1) * s as f64 - 0.5).ceil().max(0.0) as usize;
+            if first < th {
+                entering[first].push(i as u32);
+            }
+        }
+        let mut active: Vec<u32> = Vec::with_capacity(64);
+        let mut xs: Vec<f64> = Vec::with_capacity(64);
+        for (y, starts) in entering.iter().enumerate() {
+            active.extend_from_slice(starts);
             let sy = (y as f64 + 0.5) / s as f64;
-            let mut xs: Vec<f64> = Vec::new();
-            for &(x0, y0, x1, y1) in &edges {
+            xs.clear();
+            active.retain(|&i| {
+                let (x0, y0, x1, y1) = edges[i as usize];
                 if (y0 <= sy && y1 > sy) || (y1 <= sy && y0 > sy) {
                     let t = (sy - y0) / (y1 - y0);
                     xs.push(x0 + t * (x1 - x0));
                 }
-            }
+                // Still needed on a later row?
+                y0.max(y1) > sy
+            });
             if xs.len() < 2 {
                 continue;
             }

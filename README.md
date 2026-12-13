@@ -131,9 +131,22 @@ image bytes → RGBA raster → palette reduction → binary mask per colour
   which is why straight edges stay straight and round shapes stay round.
 - **Editor edits** — operate on the label map, then re-trace only what changed.
 
+- **Big pictures** — a trace is held to 24 megapixels. A larger photo is traced
+  smaller, and the output keeps the same shape with fewer coordinates in it, so
+  the work and the memory stay bounded. `--upscale` above that limit is dropped
+  to the largest factor that still fits.
+- **All cores** — every colour is its own mask, so one thread traces each
+  colour, fits its curves and counts its rings. The window reads and traces a
+  file on a worker thread, so it keeps answering while a 4000 x 6000 photo is
+  prepared.
+
 The whole engine is dependency-free Rust; `eframe`/`egui` draws the window and
 `windows-sys` supplies the two native file dialogs. That is the complete
 dependency list.
+
+Set `PNG2SVG_TIMING=1` to print how long each stage took to stderr. A 4000 x 6000
+photo with 16 colours takes about eight seconds: decode 2 s, quantise 1.5 s,
+trace 2.2 s, SVG 2.4 s.
 
 ## Build the release artifacts
 

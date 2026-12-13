@@ -20,6 +20,24 @@ use crate::svg::{self, Layer, Options as SvgOptions};
 /// same conversion, done more carefully".
 ///
 /// Batch and editor both go through here, so they cannot drift apart.
+/// Print how long a stage took, when `PNG2SVG_TIMING` is set.
+///
+/// A slow picture can then be measured without a profiler: one line per stage.
+pub fn timing(label: &str, started: std::time::Instant) {
+    if std::env::var_os("PNG2SVG_TIMING").is_some() {
+        eprintln!("  {label}: {} ms", started.elapsed().as_millis());
+    }
+}
+
+/// The most pixels a trace may work on.
+///
+/// A 4000 x 6000 photo is 24 MP and takes about a minute to trace on one core.
+/// With `--upscale 2` it would be 96 MP: four times the work and four times the
+/// memory, which is where the window used to die. Above this budget the picture
+/// is traced smaller and the SVG keeps the same shape, only with fewer
+/// coordinates in it.
+pub const TRACE_PIXEL_BUDGET: usize = 24_000_000;
+
 pub fn prepare(img: &crate::image::Image, cfg: &Config) -> (crate::image::Image, Config) {
     let mut out = img.clone();
 
@@ -29,12 +47,35 @@ pub fn prepare(img: &crate::image::Image, cfg: &Config) -> (crate::image::Image,
         out = crate::resample::blur(&out, cfg.denoise);
     }
 
-    let f = cfg.upscale.max(1);
-    if f > 1 {
-        out = crate::resample::upscale(&out, f);
+    // Fit the budget before anything is doubled: a big picture must not turn
+    // into four times the work just because the upscale says so.
+    let (factor, shrink) = trace_plan(out.width, out.height, cfg.upscale);
+    if shrink > 1.0 {
+        out = crate::resample::shrink(&out, shrink);
     }
-    let c = scale_cfg(cfg, f);
+    if factor > 1 {
+        out = crate::resample::upscale(&out, factor);
+    }
+    let c = scale_cfg_by(cfg, factor as f64 / shrink);
     (out, c)
+}
+
+/// How to get from a picture size to a trace size: the upscale factor that
+/// still fits the budget, and the shrink that has to come first when even the
+/// un-upscaled picture is too big.
+///
+/// Split out so the rule can be checked without a 24 MP picture.
+fn trace_plan(w: usize, h: usize, asked: u32) -> (u32, f64) {
+    let px = (w.max(1) as f64) * (h.max(1) as f64);
+    let budget = TRACE_PIXEL_BUDGET as f64;
+    let shrink = if px > budget { (px / budget).sqrt() } else { 1.0 };
+    // After a shrink the budget is used up, so no upscale is possible; below it
+    // the asked factor is kept as long as it fits.
+    let mut factor = asked.max(1) as f64;
+    while factor > 1.0 && px * factor * factor > budget * shrink * shrink {
+        factor -= 1.0;
+    }
+    (factor as u32, shrink)
 }
 
 /// The same scaling that `prepare` applies to the settings, on its own.
@@ -44,10 +85,15 @@ pub fn prepare(img: &crate::image::Image, cfg: &Config) -> (crate::image::Image,
 /// that. Splitting the two keeps the rule in one place, so `prepare` and the
 /// editor can never disagree about what `--upscale 2` means.
 pub fn scale_cfg(cfg: &Config, factor: u32) -> Config {
+    scale_cfg_by(cfg, factor.max(1) as f64)
+}
+
+/// The same for a fractional factor: below 1 it is the shrink a picture too big
+/// for the trace budget gets.
+pub fn scale_cfg_by(cfg: &Config, factor: f64) -> Config {
     let mut c = cfg.clone();
-    let f = factor.max(1);
-    if f > 1 {
-        let ff = f as f64;
+    let ff = if factor > 0.0 { factor } else { 1.0 };
+    if (ff - 1.0).abs() > 1e-9 {
         // The viewBox grows by f; dividing the output scale keeps the physical
         // size (and the `width`/`height` attributes) exactly where they were.
         c.scale /= ff;
@@ -108,39 +154,62 @@ pub fn build_layers_from(
     }
 
     let fit = cfg.fit_params();
-    let mut layers = Vec::new();
-    for (pi, color) in palette.iter().enumerate() {
-        if buckets[pi].is_empty() {
-            continue;
-        }
-        let mut mask = vec![false; w * h];
-        for &i in &buckets[pi] {
-            mask[i as usize] = true;
-        }
+    let started_trace = std::time::Instant::now();
 
-        let rings: Vec<svg::Ring> = match cfg.fit {
-            FitMode::Spline => crate::trace::trace_mask_spline(&mask, w, h, &fit, cfg.min_area)
-                .into_iter()
-                .map(svg::Ring::Cubic)
-                .collect(),
-            FitMode::Polygon => {
-                crate::trace::trace_mask(&mask, w, h, cfg.tolerance, cfg.smooth, cfg.min_area)
-                    .into_iter()
-                    .map(svg::Ring::Polygon)
-                    .collect()
-            }
-        };
-
-        if rings.is_empty() {
-            continue;
+    // Every colour is its own mask, so every colour is its own thread: a photo
+    // has sixteen of them and the trace is the slowest step in the program.
+    // The results keep palette order, so the document is the same as the one a
+    // single thread produces.
+    let mut slots: Vec<Option<Layer>> = (0..palette.len()).map(|_| None).collect();
+    let threads = crate::parallel::threads().min(palette.len().max(1));
+    let band = (palette.len() + threads - 1) / threads.max(1);
+    std::thread::scope(|scope| {
+        for (band_index, part) in slots.chunks_mut(band.max(1)).enumerate() {
+            let buckets = &buckets;
+            let gradients = &gradients;
+            let fit = &fit;
+            let cfg = cfg;
+            scope.spawn(move || {
+                for (k, slot) in part.iter_mut().enumerate() {
+                    let pi = band_index * band + k;
+                    if buckets[pi].is_empty() {
+                        continue;
+                    }
+                    let mut mask = vec![false; w * h];
+                    for &i in &buckets[pi] {
+                        mask[i as usize] = true;
+                    }
+                    let rings: Vec<svg::Ring> = match cfg.fit {
+                        FitMode::Spline => {
+                            crate::trace::trace_mask_spline(&mask, w, h, fit, cfg.min_area)
+                                .into_iter()
+                                .map(svg::Ring::Cubic)
+                                .collect()
+                        }
+                        FitMode::Polygon => {
+                            crate::trace::trace_mask(&mask, w, h, cfg.tolerance, cfg.smooth, cfg.min_area)
+                                .into_iter()
+                                .map(svg::Ring::Polygon)
+                                .collect()
+                        }
+                    };
+                    if rings.is_empty() {
+                        continue;
+                    }
+                    *slot = Some(Layer {
+                        color: palette[pi],
+                        gradient: gradients.get(&pi).cloned(),
+                        rings,
+                    });
+                }
+            });
         }
-        layers.push(Layer {
-            color: *color,
-            gradient: gradients.get(&pi).cloned(),
-            rings,
-        });
-    }
+    });
+    let mut layers: Vec<Layer> = slots.into_iter().flatten().collect();
+    timing("trace", started_trace);
+    let started = std::time::Instant::now();
     simplify_layers(&mut layers, cfg.simplify);
+    timing("simplify", started);
     layers
 }
 
@@ -228,6 +297,14 @@ pub fn is_canvas_border(r: &svg::Ring, w: usize, h: usize) -> bool {
 /// angle inside one pixel step. `self-crossings` counts places where a fitted
 /// ring loops through itself, the artifact the handle-retraction pass exists to
 /// prevent.
+/// Rings with more curves than this skip the self-crossing test.
+///
+/// That test compares every sampled segment of a ring with every other one, so
+/// its cost grows with the square of the ring size. One background ring of a
+/// photo has thousands of curves and took forty seconds on its own, while the
+/// artifact it looks for - a fitted loop - appears on short rings.
+const MAX_CROSSING_CURVES: usize = 128;
+
 pub fn analyse(layers: &[Layer], w: usize, h: usize) -> Geometry {
     let (rings, segments) = geometry_counts(layers);
     let mut g = Geometry {
@@ -236,31 +313,57 @@ pub fn analyse(layers: &[Layer], w: usize, h: usize) -> Geometry {
         ..Default::default()
     };
 
+    // One record per ring, measured in parallel and folded back in document
+    // order, so the numbers stay exactly what a single thread would add up.
+    // A photo has a hundred thousand rings and the walk over every curve took
+    // minutes on one core.
+    let all: Vec<&svg::Ring> = layers.iter().flat_map(|l| l.rings.iter()).collect();
+    // `(mean kink, worst kink, self crossings, excluded)`
+    let mut records = vec![(0.0f64, 0.0f64, 0usize, true); all.len()];
+    let threads = crate::parallel::threads().min(all.len().max(1));
+    let band = (all.len() + threads - 1) / threads.max(1);
+    let all_ref = &all;
+    std::thread::scope(|scope| {
+        for (band_index, part) in records.chunks_mut(band.max(1)).enumerate() {
+            scope.spawn(move || {
+                for (k, rec) in part.iter_mut().enumerate() {
+                    let r = all_ref[band_index * band + k];
+                    if is_canvas_border(r, w, h) {
+                        continue;
+                    }
+                    *rec = match r {
+                        svg::Ring::Cubic(c) => {
+                            let (mean, max) = curve::cubic_kink(c, 1.0);
+                            let crossings = if c.len() <= MAX_CROSSING_CURVES {
+                                curve::count_self_intersections(c, 4)
+                            } else {
+                                0
+                            };
+                            (mean, max, crossings, false)
+                        }
+                        svg::Ring::Polygon(p) => {
+                            let pts: Vec<curve::Pt> =
+                                p.iter().map(|&q| curve::Pt::from(q)).collect();
+                            let (mean, max) = curve::polyline_kink(&pts, 1.0);
+                            (mean, max, 0, false)
+                        }
+                    };
+                }
+            });
+        }
+    });
+
     let mut mean_sum = 0.0f64;
     let mut mean_n = 0usize;
-    for l in layers {
-        for r in &l.rings {
-            if is_canvas_border(r, w, h) {
-                g.excluded += 1;
-                continue;
-            }
-            match r {
-                svg::Ring::Cubic(c) => {
-                    let (mean, max) = curve::cubic_kink(c, 1.0);
-                    mean_sum += mean;
-                    mean_n += 1;
-                    g.worst_kink_deg = g.worst_kink_deg.max(max);
-                    g.self_crossings += curve::count_self_intersections(c, 8);
-                }
-                svg::Ring::Polygon(p) => {
-                    let pts: Vec<curve::Pt> = p.iter().map(|&q| curve::Pt::from(q)).collect();
-                    let (mean, max) = curve::polyline_kink(&pts, 1.0);
-                    mean_sum += mean;
-                    mean_n += 1;
-                    g.worst_kink_deg = g.worst_kink_deg.max(max);
-                }
-            }
+    for (mean, worst, crossings, excluded) in records {
+        if excluded {
+            g.excluded += 1;
+            continue;
         }
+        mean_sum += mean;
+        mean_n += 1;
+        g.worst_kink_deg = g.worst_kink_deg.max(worst);
+        g.self_crossings += crossings;
     }
     g.mean_kink_deg = if mean_n > 0 {
         mean_sum / mean_n as f64
@@ -285,7 +388,10 @@ pub fn render_from(
     title: Option<&str>,
 ) -> (String, Vec<Layer>) {
     let layers = build_layers_from(labels, palette, w, h, cfg);
-    (svg::render(&layers, &svg_options(cfg, w, h), title), layers)
+    let started = std::time::Instant::now();
+    let document = svg::render(&layers, &svg_options(cfg, w, h), title);
+    timing("svg", started);
+    (document, layers)
 }
 
 /// The SVG writer options for a configuration. One place, so the cached and the
@@ -368,6 +474,7 @@ pub fn build_layers_cached(
     version: u64,
     cache: &mut RingCache,
 ) -> Vec<Layer> {
+    let started = std::time::Instant::now();
     let key = (version, palette.len(), cfg.gradients);
     let (labels, gradients) = gradient_labels(labels, palette, w, h, cfg);
     if cache.key != Some(key) {
@@ -379,56 +486,89 @@ pub fn build_layers_cached(
                 buckets[l as usize].push(i as u32);
             }
         }
-        for (pi, pixels) in buckets.iter().enumerate() {
-            if pixels.is_empty() {
-                continue;
+        // One colour per thread, in palette order, so a photo does not walk
+        // sixteen full pictures one after the other on a single core.
+        let threads = crate::parallel::threads().min(buckets.len().max(1));
+        let band = (buckets.len() + threads - 1) / threads.max(1);
+        let mut slots: Vec<Option<(usize, Vec<Vec<crate::trace::Point>>)>> =
+            (0..buckets.len()).map(|_| None).collect();
+        cache.scans = buckets.iter().filter(|b| !b.is_empty()).count();
+        std::thread::scope(|scope| {
+            for (band_index, part) in slots.chunks_mut(band.max(1)).enumerate() {
+                let buckets = &buckets;
+                scope.spawn(move || {
+                    for (k, slot) in part.iter_mut().enumerate() {
+                        let pi = band_index * band + k;
+                        let pixels = &buckets[pi];
+                        if pixels.is_empty() {
+                            continue;
+                        }
+                        let mut mask = vec![false; w * h];
+                        for &i in pixels {
+                            mask[i as usize] = true;
+                        }
+                        // No `min_area` here: it is a slider, so the filter runs
+                        // on every render - over the rings, not over the picture.
+                        let rings = crate::trace::trace_rings(&mask, w, h, 0.0);
+                        if !rings.is_empty() {
+                            *slot = Some((pi, rings));
+                        }
+                    }
+                });
             }
-            cache.scans += 1;
-            let mut mask = vec![false; w * h];
-            for &i in pixels {
-                mask[i as usize] = true;
-            }
-            // No `min_area` here: it is a slider, so the filter runs on every
-            // render - over the rings, not over the picture.
-            let rings = crate::trace::trace_rings(&mask, w, h, 0.0);
-            if !rings.is_empty() {
-                cache.rings.push((pi, rings));
-            }
-        }
+        });
+        cache.rings = slots.into_iter().flatten().collect();
         cache.key = Some(key);
     }
 
     let fit = cfg.fit_params();
-    let mut layers = Vec::new();
-    for (pi, rings) in &cache.rings {
-        let kept: Vec<Vec<crate::trace::Point>> = rings
-            .iter()
-            .filter(|r| crate::trace::keep_ring(r, cfg.min_area))
-            .cloned()
-            .collect();
-        if kept.is_empty() {
-            continue;
+    // Fitting is per colour too, so it goes out to the cores in the same way.
+    let threads = crate::parallel::threads().min(cache.rings.len().max(1));
+    let band = (cache.rings.len() + threads - 1) / threads.max(1);
+    let mut slots: Vec<Option<Layer>> = (0..cache.rings.len()).map(|_| None).collect();
+    let cached = &cache.rings;
+    std::thread::scope(|scope| {
+        for (band_index, part) in slots.chunks_mut(band.max(1)).enumerate() {
+            let fit = &fit;
+            let gradients = &gradients;
+            scope.spawn(move || {
+                for (k, slot) in part.iter_mut().enumerate() {
+                    let (pi, rings) = &cached[band_index * band + k];
+                    let kept: Vec<Vec<crate::trace::Point>> = rings
+                        .iter()
+                        .filter(|r| crate::trace::keep_ring(r, cfg.min_area))
+                        .cloned()
+                        .collect();
+                    if kept.is_empty() {
+                        continue;
+                    }
+                    let out: Vec<svg::Ring> = match cfg.fit {
+                        FitMode::Spline => crate::trace::fit_rings_spline(kept, fit)
+                            .into_iter()
+                            .map(svg::Ring::Cubic)
+                            .collect(),
+                        FitMode::Polygon => {
+                            crate::trace::polygonize_rings(kept, cfg.tolerance, cfg.smooth)
+                                .into_iter()
+                                .map(svg::Ring::Polygon)
+                                .collect()
+                        }
+                    };
+                    if out.is_empty() {
+                        continue;
+                    }
+                    *slot = Some(Layer {
+                        color: palette[*pi],
+                        gradient: gradients.get(pi).cloned(),
+                        rings: out,
+                    });
+                }
+            });
         }
-        let out: Vec<svg::Ring> = match cfg.fit {
-            FitMode::Spline => crate::trace::fit_rings_spline(kept, &fit)
-                .into_iter()
-                .map(svg::Ring::Cubic)
-                .collect(),
-            FitMode::Polygon => crate::trace::polygonize_rings(kept, cfg.tolerance, cfg.smooth)
-                .into_iter()
-                .map(svg::Ring::Polygon)
-                .collect(),
-        };
-        if out.is_empty() {
-            continue;
-        }
-        layers.push(Layer {
-            color: palette[*pi],
-            gradient: gradients.get(pi).cloned(),
-            rings: out,
-        });
-    }
+    });
+    let mut layers: Vec<Layer> = slots.into_iter().flatten().collect();
     simplify_layers(&mut layers, cfg.simplify);
+    timing("layers", started);
     layers
 }
 

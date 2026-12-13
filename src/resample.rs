@@ -171,6 +171,74 @@ where
 ///
 /// A factor of 0 or 1 returns the image unchanged, so callers can pass the
 /// configured value straight through.
+/// Area-average downscale by a fractional factor.
+///
+/// A picture bigger than the trace budget is traced smaller instead of not at
+/// all: one output pixel is the average of every source pixel it covers, so a
+/// 24 MP photo shrinks to a traceable size without the speckle a nearest-pixel
+/// pick would leave on every edge. Colour is weighted by alpha, so a soft edge
+/// against a transparent field does not turn into a dark rim.
+pub fn shrink(img: &Image, factor: f64) -> Image {
+    if factor <= 1.0 || img.width == 0 || img.height == 0 {
+        return img.clone();
+    }
+    let (w, h) = (img.width, img.height);
+    let ow = ((w as f64 / factor).round() as usize).max(1);
+    let oh = ((h as f64 / factor).round() as usize).max(1);
+    let mut out = vec![Rgba::TRANSPARENT; ow * oh];
+    let sx = w as f64 / ow as f64;
+    let sy = h as f64 / oh as f64;
+
+    // Rows are independent, so the work goes out to the cores a big picture
+    // deserves.
+    let threads = crate::parallel::threads().min(oh).max(1);
+    let band = (oh + threads - 1) / threads;
+    std::thread::scope(|scope| {
+        for (band_index, rows) in out.chunks_mut(band.max(1) * ow).enumerate() {
+            scope.spawn(move || {
+                for (k, row) in rows.chunks_mut(ow).enumerate() {
+                    let y = band_index * band + k;
+                    let y0 = (y as f64 * sy) as usize;
+                    let y1 = (((y + 1) as f64 * sy).ceil() as usize).clamp(y0 + 1, h);
+                    for x in 0..ow {
+                        let x0 = (x as f64 * sx) as usize;
+                        let x1 = (((x + 1) as f64 * sx).ceil() as usize).clamp(x0 + 1, w);
+                        let mut acc = [0u64; 3];
+                        let mut alpha = 0u64;
+                        let mut n = 0u64;
+                        for yy in y0..y1 {
+                            for xx in x0..x1 {
+                                let p = img.pixels[yy * w + xx];
+                                let a = p.a as u64;
+                                acc[0] += p.r as u64 * a;
+                                acc[1] += p.g as u64 * a;
+                                acc[2] += p.b as u64 * a;
+                                alpha += a;
+                                n += 1;
+                            }
+                        }
+                        row[x] = if alpha == 0 || n == 0 {
+                            Rgba::TRANSPARENT
+                        } else {
+                            Rgba::new(
+                                (acc[0] / alpha) as u8,
+                                (acc[1] / alpha) as u8,
+                                (acc[2] / alpha) as u8,
+                                (alpha / n) as u8,
+                            )
+                        };
+                    }
+                }
+            });
+        }
+    });
+    Image {
+        width: ow,
+        height: oh,
+        pixels: out,
+    }
+}
+
 pub fn upscale(img: &Image, factor: u32) -> Image {
     let f = factor as usize;
     if f <= 1 || img.width == 0 || img.height == 0 {

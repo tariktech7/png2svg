@@ -16,6 +16,7 @@ mod decode;
 mod dialog;
 mod editor;
 mod gradient;
+mod parallel;
 mod window;
 mod gui;
 mod image;
@@ -154,12 +155,15 @@ fn convert(input: &Path, cfg: &Config) -> Result<Report, String> {
     // mixed folder needs no per-file extension logic.
     let img = decode::decode_image(&bytes)
         .map_err(|e| format!("{}: {}", input.display(), e))?;
+    pipeline::timing("decode", started);
     // `--upscale` traces a resampled copy and writes the original size back out.
     // It has to happen before quantising, and it hands back a config whose
     // pixel-based tolerances are scaled to match, so the look is unchanged.
     // The reported size stays the *source* size: that is what the user sees.
     let (src_w, src_h) = (img.width, img.height);
+    let prepared = Instant::now();
     let (img, cfg) = pipeline::prepare(&img, cfg);
+    pipeline::timing("prepare", prepared);
 
     let qopts = QOptions {
         mode: cfg.mode,
@@ -175,7 +179,9 @@ fn convert(input: &Path, cfg: &Config) -> Result<Report, String> {
         bw_adaptive_window: cfg.bw_adaptive_window,
         bw_adaptive_t: cfg.bw_adaptive_t,
     };
+    let quantised = Instant::now();
     let mut q = quantize::quantize(&img, &qopts);
+    pipeline::timing("quantise", quantised);
     // "Remove the background" is a rule about the label map, not a colour: every
     // area that reaches the edge goes, so the white inside a logo stays.
     if cfg.remove_background {
@@ -215,9 +221,20 @@ fn convert(input: &Path, cfg: &Config) -> Result<Report, String> {
         .map_err(|e| format!("cannot write {}: {}", out_path.display(), e))?;
 
     let (shapes, points) = pipeline::geometry_counts(&layers);
-    // Measured unconditionally: it costs one pass over the layers, and both the
-    // human report and the machine-readable JSON need it.
-    let geo = pipeline::analyse(&layers, img.width, img.height);
+    // Only measured when someone reads it: the quality report and the JSON both
+    // need the kinks, and no other output does. Measuring a photo anyway used
+    // to add minutes to a conversion that had already finished.
+    let analysed = Instant::now();
+    let geo = if cfg.report || cfg.json {
+        pipeline::analyse(&layers, img.width, img.height)
+    } else {
+        pipeline::Geometry {
+            rings: shapes,
+            segments: points,
+            ..Default::default()
+        }
+    };
+    pipeline::timing("analyse", analysed);
 
     if cfg.report {
         print_quality_report(&geo, &cfg);
