@@ -21,6 +21,7 @@ mod window;
 mod gui;
 mod image;
 mod jpeg;
+mod meshcheck;
 mod pipeline;
 mod png;
 mod pick;

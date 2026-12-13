@@ -301,6 +301,9 @@ struct Preview {
     /// True while a drag turns the model: the picture is drawn small and quick,
     /// then once at full size when the hand lets go.
     dragging: bool,
+    /// What the check said about the solid: closed, how much material, how big,
+    /// and how many areas are too narrow to print.
+    check: crate::meshcheck::Check,
 }
 
 impl EditorApp {
@@ -3107,6 +3110,7 @@ impl EditorApp {
             image_key: 0,
             tex: None,
             dragging: false,
+            check: crate::meshcheck::Check::default(),
         });
         self.rebuild_preview();
     }
@@ -3131,6 +3135,9 @@ impl EditorApp {
         p.image_key = 0;
         match built {
             Ok((tris, colours, report)) => {
+                // The check runs with the build: it is cheap, and a user who
+                // opens the preview should not have to ask for the facts.
+                p.check = crate::meshcheck::check(&tris);
                 p.tris = tris;
                 p.colours = colours;
                 p.report = report;
@@ -3139,6 +3146,7 @@ impl EditorApp {
             Err(message) => {
                 p.tris.clear();
                 p.colours.clear();
+                p.check = crate::meshcheck::Check::default();
                 p.error = Some(message);
             }
         }
@@ -3265,8 +3273,10 @@ impl EditorApp {
                 }
                 ui.add_space(4.0);
                 // An auto-sizing window reports no limit on its first frame, so
-                // the picture gets a sensible size instead of a huge one.
+                // the picture gets a sensible size instead of a huge one. The
+                // room for the two lines of the check is kept free here.
                 let room = ui.available_size();
+                let tucked = if p.report.thin > 0 { 46.0 } else { 26.0 };
                 let size = egui::vec2(
                     if room.x.is_finite() {
                         room.x.clamp(240.0, 1600.0)
@@ -3274,9 +3284,9 @@ impl EditorApp {
                         700.0
                     },
                     if room.y.is_finite() {
-                        room.y.clamp(200.0, 1200.0)
+                        (room.y - tucked).clamp(160.0, 1200.0)
                     } else {
-                        460.0
+                        420.0
                     },
                 );
                 let (rect, response) =
@@ -3339,6 +3349,28 @@ impl EditorApp {
                         rect,
                         egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                         egui::Color32::WHITE,
+                    );
+                }
+                // What the check found: is it closed, how much material, how
+                // big, and which areas are too narrow for a nozzle.
+                ui.add_space(4.0);
+                let solid = if p.check.watertight() {
+                    egui::Color32::from_rgb(126, 200, 140)
+                } else {
+                    WARN
+                };
+                ui.label(egui::RichText::new(p.check.summary()).size(11.0).color(solid));
+                if p.report.thin > 0 {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} area(s) narrower than {:.2} mm (thinnest {:.2} mm) - a {:.1} mm nozzle cannot lay them down on their own",
+                            p.report.thin,
+                            crate::stl::NOZZLE_MM,
+                            p.report.thinnest_mm,
+                            crate::stl::NOZZLE_MM
+                        ))
+                        .size(11.0)
+                        .color(DIM),
                     );
                 }
             });
@@ -5989,6 +6021,38 @@ mod tests {
             lines.iter().any(|x| *x > 100.0 && *x < 960.0),
             "a white line between the two panes: {lines:?}"
         );
+    }
+
+
+
+    #[test]
+    fn the_check_finds_a_closed_solid() {
+        let bytes = std::fs::read("testdata/logo.png").expect("testdata/logo.png");
+        let img = crate::decode::decode_image(&bytes).expect("decode");
+        let built = build_document(&img, tuned_cfg(), 1, 0.0, 4, Some("logo.png"));
+        let mut app = EditorApp::blank(&egui::Context::default());
+        app.apply_built(built);
+        let (width_mm, height_mm) = app.print_size();
+        let options = crate::stl::Options {
+            width_mm,
+            height_mm,
+            thickness_mm: app.stl_thickness,
+            step_mm: crate::stl::DEFAULT_STEP_MM,
+            back: app.stl_back,
+        };
+        let ed = app.editor.as_ref().expect("editor");
+        let (tris, _colours, report) =
+            crate::stl::build_coloured(&app.layers, ed.width, ed.height, &options)
+                .expect("the traced logo must become a solid");
+        let c = crate::meshcheck::check(&tris);
+        assert!(c.watertight(), "the logo prints as one closed solid: {c:?}");
+        assert_eq!(c.open_edges, 0);
+        assert!(c.volume_mm3 > 0.0, "material inside, not outside: {c:?}");
+        // The panel's 100 mm plate, 3 mm thick, plus the raised areas: 30 cm3.
+        assert!(c.cm3() > 28.0 && c.cm3() < 32.0, "volume {}", c.cm3());
+        assert!((c.size_mm[0] - width_mm).abs() < 0.02, "{c:?}");
+        assert!((c.size_mm[2] - report.top_mm).abs() < 1e-6, "{c:?}");
+        assert!(c.summary().starts_with("watertight"), "{}", c.summary());
     }
 
     /// The window turns its own layers into one 3MF part per colour.

@@ -68,7 +68,7 @@ produce a thousand tiny polygons. png2svg is a single Windows program that:
 | **Quality report** | *Quality* in the side panel measures how far the SVG strays from the picture: mean difference (`0` to `255`), the share of pixels that are clearly off, and the six worst 24 px cells. Click one of them and the view jumps to that place, at 3× or closer. |
 | **Clean up slivers** | `--despeckle N` absorbs colour islands of up to N pixels into the neighbouring colour before tracing, so no microscopic areas survive. |
 | **Drop the background** | `--remove-background` makes every area that touches the image edge transparent. The white *inside* a logo (letters, inner frame) stays, and so does a frame or outline around the picture — it only *surrounds* the picture instead of filling it. |
-| **3D print** | *3D print* in the side panel writes an STL for the printer: thickness, width and height, and what the back looks like — flat, mirrored, or straight through. Every colour area rises one step (0.02 mm), so the slicer treats each one as its own surface while the whole piece stays one solid object. *Preview* opens the model in a 3D view in the picture's own colours: drag to turn it, scroll to zoom, *Reset view* to start again. While a heavy model turns, the picture is drawn at half size so it follows the hand, and it sharpens as soon as you let go (40 000 triangles: 7 ms instead of 46 ms per frame). |
+| **3D print** | *3D print* in the side panel writes an STL for the printer: thickness, width and height, and what the back looks like — flat, mirrored, or straight through. Every colour area rises one step (0.02 mm), so the slicer treats each one as its own surface while the whole piece stays one solid object. *Preview* opens the model in a 3D view in the picture's own colours: drag to turn it, scroll to zoom, *Reset view* to start again. While a heavy model turns, the picture is drawn at half size so it follows the hand, and it sharpens as soon as you let go (40 000 triangles: 7 ms instead of 46 ms per frame). Under the picture the **check** runs with the model and shows the facts a slicer cares about: *watertight* or how many edges are open, the volume in cm³, the size on the bed, and how many areas are narrower than a 0.4 mm nozzle, with the narrowest width. A hole in the surface turns that first line amber, so nobody finds out on the printer. |
 | **3MF with colours** | *Export 3MF with colours…* writes the same solid as a 3MF: one object on the plate with **one part per colour**, and each part carries its colour. PrusaSlicer, Orca and Bambu Studio then colour the print by themselves, instead of you painting every area by hand. |
 | **Export** | `Ctrl+S`, or *Save as…* for a chosen path. |
 | **Batch** | *File → Batch convert…* asks for pictures (Ctrl+A takes a whole folder) and converts them all with the settings in the window (palette, curves, trace factor, blur). One file per frame, so the window stays alive: a progress bar, the name of the current picture and a line per file with time and size. Each SVG goes next to its image, and a picture that already has one is skipped until *Replace SVG files that already exist* is on. |
@@ -175,7 +175,12 @@ XML, stored without compression, so the engine needs no extra library for it.
 
 The result is one solid. The base plate holds it together, and each colour area
 sits on its own height, so the slicer sees a separate surface for every colour —
-no second object, no glued parts. The front faces up and reads the right way
+no second object, no glued parts.
+
+A 3D run also reports the size, the height range and how the picture was scaled.
+When an area is narrower than a 0.4 mm nozzle it says so: `thin areas : 2
+narrower than 0.40 mm (thinnest 0.31 mm)`. The same two facts are in the window,
+under the preview picture. The front faces up and reads the right way
 round on the build plate, and the model is exactly the width and height you
 asked for.
 

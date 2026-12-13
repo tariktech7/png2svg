@@ -43,6 +43,10 @@ pub const MIN_AREA_MM2: f64 = 0.01;
 /// could print thousands of separate islands, and the mesh would be enormous.
 pub const MAX_RINGS: usize = 2_000;
 
+/// The nozzle the thin-area warning assumes, in millimetres. A colour area
+/// narrower than this cannot be laid down on its own.
+pub const NOZZLE_MM: f64 = 0.4;
+
 /// What the back of the print looks like.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum BackSide {
@@ -113,6 +117,12 @@ pub struct Report {
     pub rings: usize,
     /// Areas too small to print, left out of the mesh.
     pub dropped: usize,
+    /// Areas narrower than a nozzle, which a slicer cannot lay down on their
+    /// own. The width is estimated as `2 * area / edge length`, which is exact
+    /// for a straight strip.
+    pub thin: usize,
+    /// The narrowest area found, in millimetres. 0 when every area is wide.
+    pub thinnest_mm: f64,
     pub triangles: usize,
     pub back: BackSide,
     /// Millimetres per pixel, per axis. Equal unless the caller stretched the
@@ -150,6 +160,12 @@ impl Report {
                 self.dropped, MIN_AREA_MM2
             ));
         }
+        if self.thin > 0 {
+            v.push(format!(
+                "  thin areas      : {} narrower than {:.2} mm (thinnest {:.2} mm)",
+                self.thin, NOZZLE_MM, self.thinnest_mm
+            ));
+        }
         v
     }
 }
@@ -160,6 +176,20 @@ type P = (f64, f64);
 
 fn dist(a: P, b: P) -> f64 {
     ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt()
+}
+
+/// The length of the outline of a ring, in millimetres.
+fn perimeter(poly: &[P]) -> f64 {
+    if poly.len() < 3 {
+        return 0.0;
+    }
+    let mut sum = 0.0;
+    for i in 0..poly.len() {
+        let a = poly[i];
+        let b = poly[(i + 1) % poly.len()];
+        sum += ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt();
+    }
+    sum
 }
 
 fn area(poly: &[P]) -> f64 {
@@ -835,6 +865,8 @@ pub fn build_coloured(
     let mut rings_seen = 0usize;
     let mut used_layers = 0usize;
     let mut dropped = 0usize;
+    let mut thin = 0usize;
+    let mut thinnest_mm = 0.0f64;
     for (i, layer) in layers.iter().enumerate() {
         // A ring that carries no contour, or one too small to print, is left
         // out: a noisy photo has tens of thousands of them, and no nozzle could
@@ -865,6 +897,18 @@ pub fn build_coloured(
             while simple.len() > MAX_RING_POINTS && tol < 1.0 {
                 tol *= 2.0;
                 simple = simplify_ring(&mapped, tol);
+            }
+            // How wide is this area? For a strip the edge length is twice its
+            // length, so `2 * area / edges` is the width itself.
+            let edge_len = perimeter(&simple);
+            if edge_len > 0.0 {
+                let width = 2.0 * area(&simple).abs() / edge_len;
+                if width < NOZZLE_MM {
+                    thin += 1;
+                }
+                if thinnest_mm == 0.0 || width < thinnest_mm {
+                    thinnest_mm = width;
+                }
             }
             rings.push(simple);
         }
@@ -955,6 +999,8 @@ pub fn build_coloured(
         layers: used_layers,
         rings: rings_seen,
         dropped,
+        thin,
+        thinnest_mm,
         triangles: mesh.tris.len(),
         back: o.back,
         mm_per_px_x: sx,
@@ -1066,6 +1112,35 @@ mod tests {
         assert_eq!(report.bottom_mm, 0.0);
         // The area covers the whole picture, so its cap equals the plate's.
         assert!((cap_area(&tris, 3.0 + DEFAULT_STEP_MM) - 100.0).abs() < 1e-9);
+    }
+
+
+    #[test]
+    fn a_bar_narrower_than_the_nozzle_is_named() {
+        // 1 px = 1 mm here, so this bar is 0.2 mm wide: no nozzle can lay it
+        // down on its own, and the report says so.
+        let thin = vec![square(2.0, 2.0, 2.2, 8.0)];
+        let (_t, report) = build(&[layer(thin)], 10, 10, &opts()).unwrap();
+        assert_eq!(report.thin, 1, "the 0.2 mm bar is thin");
+        assert!(
+            (report.thinnest_mm - 0.19).abs() < 0.02,
+            "the width of a strip is 2 * area / edges: {}",
+            report.thinnest_mm
+        );
+        assert!(
+            report.report_lines().iter().any(|l| l.contains("thin areas")),
+            "the report names it: {:?}",
+            report.report_lines()
+        );
+
+        // A 2 mm bar is fine, and nothing is reported.
+        let wide = vec![square(2.0, 2.0, 4.0, 8.0)];
+        let (_t, report) = build(&[layer(wide)], 10, 10, &opts()).unwrap();
+        assert_eq!(report.thin, 0);
+        assert!(!report
+            .report_lines()
+            .iter()
+            .any(|l| l.contains("thin areas")));
     }
 
     #[test]
