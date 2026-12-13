@@ -298,6 +298,9 @@ struct Preview {
     /// The camera and size the last image was drawn for.
     image_key: u64,
     tex: Option<egui::TextureHandle>,
+    /// True while a drag turns the model: the picture is drawn small and quick,
+    /// then once at full size when the hand lets go.
+    dragging: bool,
 }
 
 impl EditorApp {
@@ -3036,6 +3039,7 @@ impl EditorApp {
             mesh_key: 0,
             image_key: 0,
             tex: None,
+            dragging: false,
         });
         self.rebuild_preview();
     }
@@ -3213,6 +3217,12 @@ impl EditorApp {
                 if response.dragged() {
                     let d = response.drag_delta();
                     p.view.orbit(d.x, d.y);
+                    p.dragging = true;
+                    p.image_key = 0;
+                }
+                if response.drag_stopped() {
+                    // The hand is still: draw the sharp picture once.
+                    p.dragging = false;
                     p.image_key = 0;
                 }
                 if response.hovered() {
@@ -3227,14 +3237,24 @@ impl EditorApp {
                         egui::CursorIcon::Grab
                     });
                 }
+                // A drag draws a quarter of the pixels and no extra samples,
+                // which keeps a heavy model under the hand quick. The picture
+                // after it is sharp again.
+                let share = if p.dragging { 0.5 } else { 1.0 };
                 let px = [
-                    (rect.width() as usize).clamp(80, 1600),
-                    (rect.height() as usize).clamp(80, 1200),
+                    ((rect.width() * share) as usize).clamp(80, 1600),
+                    ((rect.height() * share) as usize).clamp(80, 1200),
                 ];
-                let key = view_key(&p.view, px, p.tris.len());
+                let samples = if p.dragging || p.tris.len() > 6000 {
+                    1
+                } else {
+                    2
+                };
+                let key = view_key(&p.view, px, p.tris.len(), samples);
                 if p.tex.is_none() || p.image_key != key {
-                    let frame =
-                        crate::view3d::render(&p.tris, &p.colours, &p.view, px[0], px[1]);
+                    let frame = crate::view3d::render(
+                        &p.tris, &p.colours, &p.view, px[0], px[1], samples,
+                    );
                     let image = egui::ColorImage::from_rgba_unmultiplied(
                         [frame.width, frame.height],
                         &frame.rgba,
@@ -4433,7 +4453,7 @@ fn pan_to_centre(pane: egui::Vec2, spot: (f32, f32), zoom: f32) -> egui::Vec2 {
 /// Write a screenshot as an uncompressed 24-bit BMP.
 /// The camera, the image size and the model, as one number: the preview draws
 /// a new picture only when it changes.
-fn view_key(view: &crate::view3d::View, px: [usize; 2], tris: usize) -> u64 {
+fn view_key(view: &crate::view3d::View, px: [usize; 2], tris: usize, samples: usize) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     view.yaw.to_bits().hash(&mut h);
@@ -4441,6 +4461,7 @@ fn view_key(view: &crate::view3d::View, px: [usize; 2], tris: usize) -> u64 {
     view.zoom.to_bits().hash(&mut h);
     px.hash(&mut h);
     tris.hash(&mut h);
+    samples.hash(&mut h);
     h.finish()
 }
 
@@ -5753,6 +5774,50 @@ mod tests {
                 _ => None,
             })
             .fold(None, |best: Option<f32>, x| Some(best.map_or(x, |b| b.max(x))))
+    }
+
+    /// A drag on the model draws small and quick, then sharp again once the hand
+    /// lets go.
+    #[test]
+    fn a_drag_draws_the_model_small_until_the_hand_lets_go() {
+        let bytes = std::fs::read("testdata/logo.png").expect("testdata/logo.png");
+        let img = crate::decode::decode_image(&bytes).expect("decode");
+        let built = build_document(&img, tuned_cfg(), 1, 0.0, 4, Some("logo.png"));
+        let ctx = egui::Context::default();
+        let mut app = EditorApp::blank(&ctx);
+        app.restore_checked = true;
+        app.apply_built(built);
+        app.open_preview();
+        frame_full(&mut app, &ctx, Vec::new(), 0.0);
+        frame_full(&mut app, &ctx, Vec::new(), 0.1);
+        let sharp = app.preview.as_ref().unwrap().tex.as_ref().unwrap().size();
+        // A point inside the picture of the open preview window.
+        let at = egui::pos2(630.0, 400.0);
+        let press = |pressed: bool, pos: egui::Pos2| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        };
+        frame_full(
+            &mut app,
+            &ctx,
+            vec![egui::Event::PointerMoved(at), press(true, at)],
+            0.2,
+        );
+        let moved = at + egui::vec2(30.0, 12.0);
+        frame_full(&mut app, &ctx, vec![egui::Event::PointerMoved(moved)], 0.3);
+        let quick = app.preview.as_ref().unwrap().tex.as_ref().unwrap().size();
+        assert!(
+            quick[0] * 2 <= sharp[0] + 4,
+            "a drag draws about half the width: {sharp:?} -> {quick:?}"
+        );
+        frame_full(&mut app, &ctx, vec![press(false, moved)], 0.4);
+        let after = app.preview.as_ref().unwrap().tex.as_ref().unwrap().size();
+        assert!(
+            after[0] + 4 >= sharp[0],
+            "the sharp picture comes back: {after:?}"
+        );
     }
 
     /// A folded section stays folded after a restart.

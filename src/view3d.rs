@@ -61,17 +61,20 @@ const BASE: [f32; 3] = [0.86, 0.85, 0.82];
 
 /// Draw the mesh as seen from `view`, into an image of `width` x `height`
 /// pixels. `colours` holds one RGB colour per triangle, or nothing.
+///
+/// `samples` is 2 for a smooth picture and 1 for a quick one: the window draws
+/// the model with one sample while the user turns it, and with two once the
+/// hand is still again.
 pub fn render(
     tris: &[Triangle],
     colours: &[[u8; 3]],
     view: &View,
     width: usize,
     height: usize,
+    samples: usize,
 ) -> Frame {
     let (width, height) = (width.max(1), height.max(1));
-    // Two samples per pixel give the edges a smooth look; a heavy model drops
-    // to one, so a drag stays quick.
-    let ss = if tris.len() <= 6000 { 2 } else { 1 };
+    let ss = samples.clamp(1, 2);
     let (w, h) = (width * ss, height * ss);
 
     let mut frame = Frame {
@@ -350,9 +353,19 @@ mod tests {
             .count()
     }
 
+    /// The quick pass has to show the same model, only rougher: it is what the
+    /// user sees while turning a heavy part.
+    #[test]
+    fn the_quick_pass_draws_the_same_model() {
+        let sharp = covered(&render(&plate(), &[], &View::default(), 200, 150, 2));
+        let quick = covered(&render(&plate(), &[], &View::default(), 200, 150, 1));
+        let share = (sharp as f64 - quick as f64).abs() / sharp as f64;
+        assert!(share < 0.10, "the shape stays: {sharp} -> {quick}");
+    }
+
     #[test]
     fn the_model_is_drawn_in_the_middle_of_the_view() {
-        let frame = render(&plate(), &[], &View::default(), 200, 150);
+        let frame = render(&plate(), &[], &View::default(), 200, 150, 2);
         assert_eq!(frame.rgba.len(), 200 * 150 * 4);
         let filled = covered(&frame);
         assert!(
@@ -372,27 +385,27 @@ mod tests {
 
     #[test]
     fn turning_the_model_changes_the_picture() {
-        let a = render(&plate(), &[], &View::default(), 160, 120);
+        let a = render(&plate(), &[], &View::default(), 160, 120, 2);
         let mut view = View::default();
         view.orbit(90.0, 0.0);
-        let b = render(&plate(), &[], &view, 160, 120);
+        let b = render(&plate(), &[], &view, 160, 120, 2);
         assert_ne!(a.rgba, b.rgba, "a drag must turn the view");
     }
 
     #[test]
     fn the_wheel_moves_closer_and_further_away() {
         let mut view = View::default();
-        let near_before = covered(&render(&plate(), &[], &view, 200, 150));
+        let near_before = covered(&render(&plate(), &[], &view, 200, 150, 2));
         view.wheel(600.0);
         assert!(view.zoom > 1.0, "the wheel zooms in: {}", view.zoom);
-        let zoomed = covered(&render(&plate(), &[], &view, 200, 150));
+        let zoomed = covered(&render(&plate(), &[], &view, 200, 150, 2));
         assert!(
             zoomed > near_before,
             "closer covers more: {near_before} -> {zoomed}"
         );
         view.wheel(-1400.0);
         assert!(view.zoom < 1.0, "and out again: {}", view.zoom);
-        let away = covered(&render(&plate(), &[], &view, 200, 150));
+        let away = covered(&render(&plate(), &[], &view, 200, 150, 2));
         assert!(
             away < near_before,
             "further away covers less: {near_before} -> {away}"
@@ -416,7 +429,7 @@ mod tests {
 
     #[test]
     fn an_empty_model_draws_the_background_only() {
-        let frame = render(&[], &[], &View::default(), 80, 60);
+        let frame = render(&[], &[], &View::default(), 80, 60, 2);
         assert_eq!(frame.rgba.len(), 80 * 60 * 4);
         assert_eq!(covered(&frame), 0);
         assert_eq!(frame.rgba[3], 255, "the background is opaque");
@@ -430,8 +443,8 @@ mod tests {
         above.pitch = 89.0;
         let mut below = View::default();
         below.pitch = -5.0;
-        let a = covered(&render(&plate(), &[], &above, 200, 150));
-        let b = covered(&render(&plate(), &[], &below, 200, 150));
+        let a = covered(&render(&plate(), &[], &above, 200, 150, 2));
+        let b = covered(&render(&plate(), &[], &below, 200, 150, 2));
         assert!(a > 2000, "seen from above: {a}");
         assert!(b > 2000, "seen from the bed side: {b}");
     }
