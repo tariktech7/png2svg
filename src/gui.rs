@@ -24,15 +24,24 @@ use crate::svg::{Layer, Ring};
 
 // ------------------------------------------------------------------ palette ----
 
-const BG: egui::Color32 = egui::Color32::from_rgb(16, 18, 22);
-const PANEL: egui::Color32 = egui::Color32::from_rgb(24, 27, 33);
-const CARD: egui::Color32 = egui::Color32::from_rgb(31, 35, 42);
-const LINE: egui::Color32 = egui::Color32::from_rgb(45, 50, 60);
-const TEXT: egui::Color32 = egui::Color32::from_rgb(226, 231, 238);
-const DIM: egui::Color32 = egui::Color32::from_rgb(138, 147, 160);
-const ACCENT: egui::Color32 = egui::Color32::from_rgb(86, 156, 255);
-const WARN: egui::Color32 = egui::Color32::from_rgb(255, 138, 76);
-const DANGER: egui::Color32 = egui::Color32::from_rgb(255, 107, 107);
+// A quiet neutral scale with one accent, the way a picture editor should read:
+// the interface steps back and the picture is the brightest thing on screen.
+const BG: egui::Color32 = egui::Color32::from_rgb(20, 22, 26);
+const PANEL: egui::Color32 = egui::Color32::from_rgb(30, 33, 39);
+const CARD: egui::Color32 = egui::Color32::from_rgb(41, 45, 53);
+const CARD_HOVER: egui::Color32 = egui::Color32::from_rgb(51, 56, 66);
+const LINE: egui::Color32 = egui::Color32::from_rgb(55, 60, 70);
+const TEXT: egui::Color32 = egui::Color32::from_rgb(233, 236, 241);
+const DIM: egui::Color32 = egui::Color32::from_rgb(148, 156, 168);
+const FAINT: egui::Color32 = egui::Color32::from_rgb(112, 120, 132);
+const ACCENT: egui::Color32 = egui::Color32::from_rgb(72, 140, 255);
+const ACCENT_DIM: egui::Color32 = egui::Color32::from_rgb(46, 76, 128);
+const WARN: egui::Color32 = egui::Color32::from_rgb(255, 176, 92);
+const DANGER: egui::Color32 = egui::Color32::from_rgb(255, 110, 110);
+/// Radius shared by buttons, cards and the segmented controls.
+const RADIUS: f32 = 7.0;
+/// Height of a control row, so the panel lines up down the whole column.
+const ROW: f32 = 28.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tool {
@@ -159,6 +168,12 @@ pub struct EditorApp {
     input: Option<PathBuf>,
     /// A picture being read and traced on a worker thread.
     loading: Option<Loading>,
+    /// Dev hook: `PNG2SVG_SHOT=<file.bmp>` saves one shot of the window and
+    /// closes it. The GL surface cannot be captured from outside the process,
+    /// so this is how the real window is looked at while the UI is worked on.
+    shot_target: Option<PathBuf>,
+    shot_frames: u32,
+    shot_done: bool,
     /// Untouched source pixels; a re-trace starts from here.
     original: Option<Image>,
     /// Prepared pixels (upscale/denoise applied), what the label map came from.
@@ -292,6 +307,9 @@ impl EditorApp {
             vector_tex: None,
             overlay_tex: None,
             loading: None,
+            shot_target: std::env::var_os("PNG2SVG_SHOT").map(PathBuf::from),
+            shot_frames: 0,
+            shot_done: false,
             marked: None,
             status: "Open a PNG or JPEG to begin.".to_string(),
             warn: None,
@@ -1681,122 +1699,153 @@ impl EditorApp {
     // ---------------------------------------------------------------- layout ----
 
     fn top_bar(&mut self, ctx: &egui::Context) {
-        // A narrow window drops the parts that have a menu entry or a key, so
-        // the two ends of the bar can never run into each other.
+        // A narrow window drops the parts that live in a menu or have a key.
         let compact = ctx.screen_rect().width() < 1180.0;
         egui::TopBottomPanel::top("top")
-            .exact_height(52.0)
-            .frame(egui::Frame::none().fill(PANEL))
+            .exact_height(48.0)
+            .frame(
+                egui::Frame::none().fill(PANEL).inner_margin(egui::Margin {
+                    left: 8.0,
+                    right: 10.0,
+                    top: 0.0,
+                    bottom: 0.0,
+                }),
+            )
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
-                    ui.add_space(6.0);
-                    self.menu_bar(ui);
-                    ui.separator();
-                    ui.add_space(4.0);
+                    // The mark anchors the bar, the way an app icon does in a
+                    // picture editor's title row.
+                    let (mark, _) =
+                        ui.allocate_exact_size(egui::vec2(26.0, 26.0), egui::Sense::hover());
+                    ui.painter().rect_filled(mark, 7.0, ACCENT);
+                    draw_tool_icon(ui.painter(), mark, Icon::Edge, egui::Color32::WHITE);
+                    ui.add_space(8.0);
+                    ui.scope(|ui| {
+                        flat_menu_style(ui);
+                        self.menu_bar(ui);
+                    });
+                    ui.add_space(12.0);
 
-                    if ui
-                        .add(egui::Button::new(egui::RichText::new("Open").color(TEXT)))
-                        .on_hover_text("Open a PNG or JPEG (Ctrl+O)")
-                        .clicked()
-                    {
-                        self.open_dialog();
+                    // What is open, in one line: the name first, the facts small.
+                    let name = self
+                        .input
+                        .as_ref()
+                        .and_then(|p| p.file_name())
+                        .map(|n| n.to_string_lossy().into_owned());
+                    match name {
+                        Some(name) => {
+                            let mut job = egui::text::LayoutJob::default();
+                            job.append(
+                                &name,
+                                0.0,
+                                egui::TextFormat {
+                                    font_id: egui::FontId::proportional(13.5),
+                                    color: TEXT,
+                                    ..Default::default()
+                                },
+                            );
+                            if let Some(img) = &self.original {
+                                job.append(
+                                    &format!(
+                                        "     {} x {}     {} colours",
+                                        img.width,
+                                        img.height,
+                                        self.used_colours()
+                                    ),
+                                    0.0,
+                                    egui::TextFormat {
+                                        font_id: egui::FontId::proportional(11.5),
+                                        color: FAINT,
+                                        ..Default::default()
+                                    },
+                                );
+                            }
+                            ui.add(egui::Label::new(job).selectable(false).truncate(true));
+                        }
+                        None => {
+                            ui.label(egui::RichText::new("No picture open").size(13.0).color(FAINT));
+                        }
                     }
 
-                    let (undo_name, redo_name) = self.undo_state();
-                    let undo_hint = match undo_name {
-                        Some(name) => format!("Undo: {} (Ctrl+Z)", name),
-                        None => "Undo (Ctrl+Z)".to_string(),
-                    };
-                    if ui
-                        .add_enabled(undo_name.is_some(), egui::Button::new("Undo"))
-                        .on_hover_text(undo_hint)
-                        .clicked()
-                    {
-                        self.undo();
-                    }
-                    let redo_hint = match redo_name {
-                        Some(name) => format!("Redo: {} (Ctrl+Shift+Z)", name),
-                        None => "Redo (Ctrl+Shift+Z)".to_string(),
-                    };
-                    if ui
-                        .add_enabled(redo_name.is_some(), egui::Button::new("Redo"))
-                        .on_hover_text(redo_hint)
-                        .clicked()
-                    {
-                        self.redo();
-                    }
-
-                    ui.separator();
-
-                    if compact {
+                    if !compact {
+                        ui.add_space(16.0);
+                        let current = match self.view {
+                            ViewMode::Raster => 0,
+                            ViewMode::Overlay => 1,
+                            ViewMode::Vector => 2,
+                        };
+                        if let Some(pick) = segmented(
+                            ui,
+                            &[
+                                ("Raster", "The quantised pixels: what the tracer sees"),
+                                ("Overlay", "The result over the picture, one colour per area"),
+                                ("Vector", "Only the SVG, drawn from its curves"),
+                            ],
+                            current,
+                        ) {
+                            self.view = match pick {
+                                0 => ViewMode::Raster,
+                                1 => ViewMode::Overlay,
+                                _ => ViewMode::Vector,
+                            };
+                        }
+                        ui.add_space(6.0);
+                        let compare = ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("Compare").size(12.0).color(
+                                        if self.compare {
+                                            egui::Color32::WHITE
+                                        } else {
+                                            DIM
+                                        },
+                                    ),
+                                )
+                                .fill(if self.compare { ACCENT_DIM } else { CARD })
+                                .rounding(RADIUS)
+                                .min_size(egui::vec2(0.0, 24.0)),
+                            )
+                            .on_hover_text(
+                                "Original and result over one picture, with a seam you can drag",
+                            );
+                        if compare.clicked() {
+                            self.compare = !self.compare;
+                            self.fit_pending = true;
+                        }
+                        if self.compare
+                            && ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("Split").size(12.0).color(
+                                            if self.compare_side { TEXT } else { FAINT },
+                                        ),
+                                    )
+                                    .fill(egui::Color32::TRANSPARENT),
+                                )
+                                .on_hover_text("Two panes side by side instead of one seam")
+                                .clicked()
+                        {
+                            self.compare_side = !self.compare_side;
+                            self.fit_pending = true;
+                        }
+                    } else {
                         egui::ComboBox::from_id_source("view-mode")
                             .selected_text(self.view.label())
                             .width(96.0)
                             .show_ui(ui, |ui| {
-                                for mode in [
-                                    ViewMode::Raster,
-                                    ViewMode::Overlay,
-                                    ViewMode::Vector,
-                                ] {
+                                for mode in [ViewMode::Raster, ViewMode::Overlay, ViewMode::Vector]
+                                {
                                     ui.selectable_value(&mut self.view, mode, mode.label());
                                 }
                             });
-                    } else {
-                        for mode in [ViewMode::Raster, ViewMode::Overlay, ViewMode::Vector] {
-                            if ui
-                                .selectable_label(self.view == mode, mode.label())
-                                .clicked()
-                            {
-                                self.view = mode;
-                            }
-                        }
-                    }
-
-                    ui.separator();
-                    if ui
-                        .selectable_label(self.compare, "Compare")
-                        .on_hover_text(
-                            "Original and result over one picture, with a seam you can drag",
-                        )
-                        .clicked()
-                    {
-                        self.compare = !self.compare;
-                        self.fit_pending = true;
-                    }
-                    if self.compare
-                        && ui
-                            .selectable_label(self.compare_side, "Split")
-                            .on_hover_text("Two panes side by side instead of one seam")
-                            .clicked()
-                    {
-                        self.compare_side = !self.compare_side;
-                        self.fit_pending = true;
-                    }
-
-                    ui.separator();
-                    if ui.button("\u{2212}").on_hover_text("Zoom out").clicked() {
-                        self.zoom = (self.zoom / 1.25).clamp(0.02, 32.0);
-                    }
-                    // A fixed slot keeps the + and Fit buttons still while the
-                    // number grows from 100% to 1000%.
-                    ui.add_sized(
-                        [46.0, 20.0],
-                        egui::Label::new(
-                            egui::RichText::new(format!("{:.0}%", self.zoom * 100.0))
-                                .color(DIM),
-                        ),
-                    );
-                    if ui.button("+").on_hover_text("Zoom in").clicked() {
-                        self.zoom = (self.zoom * 1.25).clamp(0.02, 32.0);
-                    }
-                    if !compact && ui.button("Fit").on_hover_text("Fit to window (0)").clicked() {
-                        self.fit_pending = true;
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.add_space(10.0);
+                        // The one action that ends the job sits on the far right.
+                        let open = self.editor.is_some();
                         if ui
-                            .add(
+                            .add_enabled(
+                                open,
                                 egui::Button::new(
                                     egui::RichText::new(if compact {
                                         "Export"
@@ -1806,196 +1855,349 @@ impl EditorApp {
                                     .strong()
                                     .color(egui::Color32::WHITE),
                                 )
-                                .fill(ACCENT)
-                                .rounding(6.0),
+                                .fill(if open {
+                                    ACCENT
+                                } else {
+                                    ACCENT.gamma_multiply(0.35)
+                                })
+                                .rounding(RADIUS)
+                                .min_size(egui::vec2(0.0, 28.0)),
                             )
-                            .on_hover_text("Write the SVG next to the image (Ctrl+S)")
+                            .on_hover_text("Write the SVG next to the picture (Ctrl+S)")
                             .clicked()
                         {
                             self.quick_export();
                         }
                         if !compact
                             && ui
-                                .add(egui::Button::new(egui::RichText::new("Save as\u{2026}")))
+                                .add_enabled(
+                                    open,
+                                    egui::Button::new(
+                                        egui::RichText::new("Save as\u{2026}")
+                                            .size(12.5)
+                                            .color(if open { DIM } else { FAINT }),
+                                    )
+                                    .fill(egui::Color32::TRANSPARENT),
+                                )
                                 .on_hover_text("Choose where the SVG goes")
                                 .clicked()
                         {
                             self.export();
                         }
-                        if ui.button("?").on_hover_text("Keyboard shortcuts").clicked() {
-                            self.show_help = true;
+                        ui.add_space(4.0);
+                        // Zoom as one control, the way a picture editor shows it.
+                        egui::Frame::none()
+                            .fill(CARD)
+                            .rounding(RADIUS)
+                            .inner_margin(egui::Margin::same(2.0))
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(2.0, 0.0);
+                                ui.horizontal(|ui| {
+                                    let fit = !compact
+                                        && ui
+                                            .add(
+                                                egui::Button::new(
+                                                    egui::RichText::new("Fit")
+                                                        .size(12.0)
+                                                        .color(DIM),
+                                                )
+                                                .fill(egui::Color32::TRANSPARENT)
+                                                .min_size(egui::vec2(34.0, 24.0)),
+                                            )
+                                            .on_hover_text("Fit to window (0)")
+                                            .clicked();
+                                    if fit {
+                                        self.fit_pending = true;
+                                    }
+                                    if ui
+                                        .add(
+                                            egui::Button::new(egui::RichText::new("+").size(13.0))
+                                                .fill(egui::Color32::TRANSPARENT)
+                                                .min_size(egui::vec2(24.0, 24.0)),
+                                        )
+                                        .on_hover_text("Zoom in (+)")
+                                        .clicked()
+                                    {
+                                        self.zoom = (self.zoom * 1.25).clamp(0.02, 32.0);
+                                    }
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new(format!(
+                                                    "{:.0}%",
+                                                    self.zoom * 100.0
+                                                ))
+                                                .size(12.0)
+                                                .color(TEXT),
+                                            )
+                                            .fill(egui::Color32::TRANSPARENT)
+                                            .min_size(egui::vec2(48.0, 24.0)),
+                                        )
+                                        .on_hover_text("Click for 100%")
+                                        .clicked()
+                                    {
+                                        self.zoom = 1.0;
+                                    }
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new("\u{2212}").size(13.0),
+                                            )
+                                            .fill(egui::Color32::TRANSPARENT)
+                                            .min_size(egui::vec2(24.0, 24.0)),
+                                        )
+                                        .on_hover_text("Zoom out (\u{2212})")
+                                        .clicked()
+                                    {
+                                        self.zoom = (self.zoom / 1.25).clamp(0.02, 32.0);
+                                    }
+                                });
+                            });
+                        ui.add_space(6.0);
+                        ui.separator();
+                        let (undo_name, redo_name) = self.undo_state();
+                        let redo_hint = match &redo_name {
+                            Some(n) => format!("Redo: {} (Ctrl+Shift+Z)", n),
+                            None => "Redo (Ctrl+Shift+Z)".to_string(),
+                        };
+                        if history_button(ui, false, redo_name.is_some(), &redo_hint) {
+                            self.redo();
+                        }
+                        let undo_hint = match &undo_name {
+                            Some(n) => format!("Undo: {} (Ctrl+Z)", n),
+                            None => "Undo (Ctrl+Z)".to_string(),
+                        };
+                        if history_button(ui, true, undo_name.is_some(), &undo_hint) {
+                            self.undo();
                         }
                     });
                 });
             });
     }
-
     fn menu_bar(&mut self, ui: &mut egui::Ui) {
         ui.menu_button("File", |ui| {
-            if ui.button("Open\u{2026}").clicked() {
+            ui.set_min_width(250.0);
+            if menu_item(ui, "Open\u{2026}", "Ctrl+O", "Open a PNG or JPEG", true) {
                 self.open_dialog();
                 ui.close_menu();
             }
             ui.separator();
-            if ui
-                .add_enabled(self.editor.is_some(), egui::Button::new("Save project\u{2026}"))
-                .on_hover_text("The label map, the palette and the settings in one file")
-                .clicked()
-            {
+            if menu_item(
+                ui,
+                "Save project\u{2026}",
+                "Ctrl+Shift+S",
+                "The label map, the palette and the settings in one file",
+                self.editor.is_some(),
+            ) {
                 self.save_project_as();
                 ui.close_menu();
             }
-            if ui
-                .button("Open project\u{2026}")
-                .on_hover_text("Continue a saved session")
-                .clicked()
-            {
+            if menu_item(ui, "Open project\u{2026}", "", "Continue a saved session", true) {
                 self.open_project();
                 ui.close_menu();
             }
             ui.separator();
-            if ui
-                .button("Batch convert\u{2026}")
-                .on_hover_text(
-                    "Pick several pictures; each one becomes an SVG with the current settings, next to its image",
-                )
-                .clicked()
-            {
+            if menu_item(
+                ui,
+                "Batch convert\u{2026}",
+                "",
+                "Pick several pictures; each one becomes an SVG with the current settings, next to its image",
+                true,
+            ) {
                 self.pick_batch_files();
                 ui.close_menu();
             }
             ui.separator();
-            if ui.add_enabled(self.editor.is_some(), egui::Button::new("Export SVG")) .clicked() {
+            if menu_item(
+                ui,
+                "Export SVG",
+                "Ctrl+S",
+                "Write the SVG next to the picture",
+                self.editor.is_some(),
+            ) {
                 self.quick_export();
                 ui.close_menu();
             }
-            if ui.add_enabled(self.editor.is_some(), egui::Button::new("Save as\u{2026}")).clicked() {
+            if menu_item(
+                ui,
+                "Save as\u{2026}",
+                "",
+                "Choose where the SVG goes",
+                self.editor.is_some(),
+            ) {
                 self.export();
                 ui.close_menu();
             }
             ui.separator();
-            if ui.button("Exit").clicked() {
+            if menu_item(ui, "Exit", "", "", true) {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
             }
         });
+
         ui.menu_button("Edit", |ui| {
+            ui.set_min_width(250.0);
             let (undo_name, redo_name) = self.undo_state();
-            let undo_label = match undo_name {
-                Some(name) => format!("Undo {name}"),
+            let undo_label = match &undo_name {
+                Some(name) => format!("Undo {}", name),
                 None => "Undo".to_string(),
             };
-            if ui
-                .add_enabled(undo_name.is_some(), egui::Button::new(undo_label))
-                .clicked()
-            {
+            if menu_item(ui, &undo_label, "Ctrl+Z", "", undo_name.is_some()) {
                 self.undo();
                 ui.close_menu();
             }
-            let redo_label = match redo_name {
-                Some(name) => format!("Redo {name}"),
+            let redo_label = match &redo_name {
+                Some(name) => format!("Redo {}", name),
                 None => "Redo".to_string(),
             };
-            if ui
-                .add_enabled(redo_name.is_some(), egui::Button::new(redo_label))
-                .clicked()
-            {
+            if menu_item(ui, &redo_label, "Ctrl+Shift+Z", "", redo_name.is_some()) {
                 self.redo();
                 ui.close_menu();
             }
             ui.separator();
-            if ui
-                .add_enabled(!self.selection.is_empty(), egui::Button::new("Merge selection"))
-                .clicked()
-            {
+            if menu_item(
+                ui,
+                "Merge selection",
+                "M",
+                "Merge the selected areas into the marked colour",
+                !self.selection.is_empty(),
+            ) {
                 self.merge_selection();
                 ui.close_menu();
             }
-            if ui
-                .add_enabled(!self.selection.is_empty(), egui::Button::new("Select holes"))
-                .on_hover_text("Also select every area that sits inside the selection (H)")
-                .clicked()
-            {
+            if menu_item(
+                ui,
+                "Select holes",
+                "H",
+                "Also select every area that sits inside the selection",
+                !self.selection.is_empty(),
+            ) {
                 self.select_holes();
                 ui.close_menu();
             }
-            if ui
-                .add_enabled(!self.selection.is_empty(), egui::Button::new("Remove selection"))
-                .clicked()
-            {
+            if menu_item(
+                ui,
+                "Remove selection",
+                "Del",
+                "Make the selected areas transparent",
+                !self.selection.is_empty(),
+            ) {
                 self.remove_selection();
                 ui.close_menu();
             }
-            if ui
-                .add_enabled(self.marked.is_some(), egui::Button::new("Remove colour"))
-                .clicked()
-            {
+            if menu_item(
+                ui,
+                "Remove colour",
+                "Shift+Del",
+                "Make every pixel of the marked colour transparent",
+                self.marked.is_some(),
+            ) {
                 self.remove_colour();
                 ui.close_menu();
             }
-            if ui
-                .add_enabled(self.editor.is_some(), egui::Button::new("Remove background"))
-                .clicked()
-            {
+            if menu_item(
+                ui,
+                "Remove background",
+                "BG",
+                "Everything that touches the image edge",
+                self.editor.is_some(),
+            ) {
                 self.remove_background();
                 ui.close_menu();
             }
         });
+
         ui.menu_button("View", |ui| {
-            if ui.button(if self.compare { "Show one pane" } else { "Compare with original" }).clicked() {
+            ui.set_min_width(250.0);
+            let compare_label = if self.compare {
+                "Compare: on"
+            } else {
+                "Compare: off"
+            };
+            if menu_item(ui, compare_label, "", "Original and result over one picture", true) {
                 self.compare = !self.compare;
                 self.fit_pending = true;
                 ui.close_menu();
             }
-            if self.compare
-                && ui
-                    .selectable_label(self.compare_side, "Split view")
-                    .clicked()
-            {
+            let split_label = if self.compare_side {
+                "Split view: on"
+            } else {
+                "Split view: off"
+            };
+            if menu_item(ui, split_label, "", "Two panes side by side", self.compare) {
                 self.compare_side = !self.compare_side;
                 self.fit_pending = true;
                 ui.close_menu();
             }
             ui.separator();
-            for mode in [ViewMode::Raster, ViewMode::Overlay, ViewMode::Vector] {
-                if ui
-                    .selectable_label(self.view == mode, mode.label())
-                    .clicked()
-                {
+            for (mode, key, hint) in [
+                (ViewMode::Raster, "1", "The quantised pixels"),
+                (ViewMode::Overlay, "2", "The result over the picture"),
+                (ViewMode::Vector, "3", "Only the SVG, drawn from its curves"),
+            ] {
+                let label = if self.view == mode {
+                    format!("{}  \u{2713}", mode.label())
+                } else {
+                    mode.label().to_string()
+                };
+                if menu_item(ui, &label, key, hint, true) {
                     self.view = mode;
                     ui.close_menu();
                 }
             }
             ui.separator();
-            if ui.button("Fit to window").clicked() {
-                self.fit_pending = true;
-                ui.close_menu();
-            }
-            if ui.button("Zoom in").clicked() {
-                self.zoom = (self.zoom * 1.25).clamp(0.02, 32.0);
-                ui.close_menu();
-            }
-            if ui.button("Zoom out").clicked() {
-                self.zoom = (self.zoom / 1.25).clamp(0.02, 32.0);
-                ui.close_menu();
-            }
+            // A submenu, the way a picture editor nests the view controls.
+            ui.menu_button(
+                egui::RichText::new(format!("Zoom  ({:.0}%)", self.zoom * 100.0)).size(13.0),
+                |ui| {
+                    ui.set_min_width(210.0);
+                    if menu_item(ui, "Fit to window", "0", "", true) {
+                        self.fit_pending = true;
+                        ui.close_menu();
+                    }
+                    if menu_item(ui, "Actual size", "", "100%", true) {
+                        self.zoom = 1.0;
+                        self.fit_pending = true;
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if menu_item(ui, "Zoom in", "+", "", true) {
+                        self.zoom = (self.zoom * 1.25).clamp(0.02, 32.0);
+                        ui.close_menu();
+                    }
+                    if menu_item(ui, "Zoom out", "\u{2212}", "", true) {
+                        self.zoom = (self.zoom / 1.25).clamp(0.02, 32.0);
+                        ui.close_menu();
+                    }
+                },
+            );
         });
+
         ui.menu_button("Help", |ui| {
-            if ui.button("Keyboard & mouse").clicked() {
+            ui.set_min_width(250.0);
+            if menu_item(
+                ui,
+                "Keyboard & mouse",
+                "?",
+                "Every key and gesture in one window",
+                true,
+            ) {
                 self.show_help = true;
                 ui.close_menu();
             }
-            if ui.button("About png2svg").clicked() {
+            if menu_item(ui, "About png2svg", "", "", true) {
                 self.show_about = true;
                 ui.close_menu();
             }
             ui.separator();
             // The banner only appears when there is something new. This entry is
             // for the other case: ask on purpose and get an answer either way.
-            if ui
-                .button("Check for updates\u{2026}")
-                .on_hover_text("Ask GitHub for a newer version")
-                .clicked()
-            {
+            if menu_item(
+                ui,
+                "Check for updates\u{2026}",
+                "",
+                "Ask GitHub for a newer version",
+                true,
+            ) {
                 ui.close_menu();
                 self.check_for_update_now(ui.ctx());
             }
@@ -2057,340 +2259,496 @@ impl EditorApp {
 
     fn side_panel(&mut self, ctx: &egui::Context) {
         egui::SidePanel::right("props")
-            .exact_width(352.0)
+            .exact_width(304.0)
             .resizable(false)
-            .frame(
-                egui::Frame::none().fill(PANEL).inner_margin(egui::Margin {
-                    left: 16.0,
-                    right: 16.0,
-                    top: 14.0,
-                    bottom: 0.0,
-                }),
-            )
+            .frame(egui::Frame::none().fill(PANEL))
             .show(ctx, |ui| {
-                // The panel is taller than the window, so it must scroll. The
-                // bar is always visible: a hidden one makes the sections below
-                // the fold look like they are missing.
+                // The margin sits on an inner frame: a margin on the panel's
+                // own frame leaves the scroll area at the full width and the
+                // right-hand values end up under the window edge.
+                egui::Frame::none()
+                    .inner_margin(egui::Margin {
+                        left: 12.0,
+                        right: 12.0,
+                        top: 10.0,
+                        bottom: 0.0,
+                    })
+                    .show(ui, |ui| {
+                // Room for the scroll bar: it is drawn inside the panel, so a
+                // full-width content would slide under it.
+                ui.set_max_width((ui.available_width() - 12.0).max(120.0));
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
-                    .scroll_bar_visibility(
-                        egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
-                    )
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
                     .show(ui, |ui| {
-                        self.section_header(ui, "Selection");
-                    ui.label(
-                        egui::RichText::new(if self.selection.is_empty() {
-                            "Nothing selected".to_string()
+                        if self.editor.is_none() {
+                            // Nothing to tune yet: one honest card instead of
+                            // six sections of dead controls.
+                            section(ui, "Start", true, |ui| {
+                                ui.label(
+                                    egui::RichText::new("Nothing is open yet.")
+                                        .size(12.5)
+                                        .color(TEXT),
+                                );
+                                ui.add_space(2.0);
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Open a PNG or JPEG. This panel then holds the palette, the curve settings and the quality report.",
+                                    )
+                                    .size(11.0)
+                                    .color(FAINT),
+                                );
+                                ui.add_space(10.0);
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Tip: drag a file onto the window, or press Ctrl+O.\nWhen it is open: clean up the colours, then press Ctrl+S.",
+                                    )
+                                    .size(11.0)
+                                    .color(FAINT),
+                                );
+                            });
                         } else {
-                            let pixels: usize = self
-                                .selection
-                                .iter()
-                                .filter_map(|&c| self.editor.as_ref()?.component(c))
-                                .map(|c| c.area)
-                                .sum::<usize>();
-                            if pixels == 0 {
-                                "Nothing selected".to_string()
-                            } else {
-                                format!("{} area(s) \u{00b7} {} pixels", self.selection.len(), pixels)
-                            }
-                        })
-                        .color(DIM),
-                    );
-                    ui.add_space(6.0);
-                    if ui
-                        .add_enabled(!self.selection.is_empty(), egui::Button::new("Select holes"))
-                        .on_hover_text(
-                            "Also select every area that sits completely inside the selection (H)",
-                        )
-                        .clicked()
-                    {
-                        self.select_holes();
-                    }
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add_enabled(!self.selection.is_empty(), egui::Button::new("Merge selection"))
-                            .on_hover_text("Merge into the marked palette colour (M)")
-                            .clicked()
-                        {
-                            self.merge_selection();
+                            self.document_section(ui);
+                            self.presets_section(ui);
+                            self.selection_section(ui);
+                            self.palette_section(ui);
+                            self.vectorize_section(ui);
+                            self.output_section(ui);
+                            self.quality_section(ui);
                         }
-                        if ui
-                            .add_enabled(!self.selection.is_empty(), egui::Button::new("Remove area"))
-                            .on_hover_text("Make the selected areas transparent (Delete)")
-                            .clicked()
-                        {
-                            self.remove_selection();
-                        }
+                        ui.add_space(18.0);
                     });
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add_enabled(self.marked.is_some(), egui::Button::new("Remove colour"))
-                            .on_hover_text("Make every pixel of the marked colour transparent (Shift+Delete)")
-                            .clicked()
-                        {
-                            self.remove_colour();
-                        }
-                        if ui
-                            .add_enabled(
-                                self.editor.is_some(),
-                                egui::Button::new("Remove background"),
-                            )
-                            .on_hover_text("Everything that touches the image edge")
-                            .clicked()
-                        {
-                            self.remove_background();
-                        }
                     });
-                    ui.add_space(4.0);
-                    ui.checkbox(&mut self.multi_select, "Multi-select");
-                    ui.horizontal(|ui| {
-                        ui.selectable_value(&mut self.wheel_mode, WheelMode::Touching, "Any neighbour");
-                        ui.selectable_value(&mut self.wheel_mode, WheelMode::Fragments, "Fragments");
-                    });
-                    ui.label(egui::RichText::new(self.tool.hint()).size(11.0).color(DIM));
-
-                    self.section_header(ui, "Palette");
-                    let used = self.used_colours();
-                    ui.label(egui::RichText::new(format!("{} colours", used)).color(DIM));
-                    self.palette_grid(ui);
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        if ui
-                            .button("From file\u{2026}")
-                            .on_hover_text(
-                                "Fix the palette to the colours in a file: one per line, or comma separated (#rgb, #rrggbb)",
-                            )
-                            .clicked()
-                        {
-                            self.load_palette();
-                        }
-                        if !self.cfg.palette.is_empty() && ui.button("Clear").clicked() {
-                            self.clear_palette();
-                        }
-                    });
-                    if !self.cfg.palette.is_empty() {
-                        let from = self
-                            .palette_path
-                            .as_ref()
-                            .map(|p| p.file_name().unwrap_or_default().to_string_lossy().into_owned());
-                        let text = match from {
-                            Some(name) => format!(
-                                "fixed to {} colours from {}",
-                                self.cfg.palette.len(),
-                                name
-                            ),
-                            None => format!("fixed to {} colours", self.cfg.palette.len()),
-                        };
-                        ui.label(egui::RichText::new(text).size(11.0).color(DIM));
-                    }
-
-                    self.section_header(ui, "Fold");
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().slider_width = 150.0;
-                        ui.add(
-                            egui::Slider::new(&mut self.fold_n, 2..=16).text("keep"),
-                        );
-                        if ui.button("Fold").clicked() {
-                            self.fold();
-                        }
-                    });
-                    ui.label(
-                        egui::RichText::new(
-                            "Each smaller colour folds into the surface it sits on. One undo step.",
-                        )
-                        .size(11.0)
-                        .color(DIM),
-                    );
-
-                    self.section_header(ui, "Preset");
-                    ui.horizontal_wrapped(|ui| {
-                        for kind in [
-                            PresetKind::Logo,
-                            PresetKind::Icon,
-                            PresetKind::Photo,
-                            PresetKind::Scan,
-                            PresetKind::Lineart,
-                        ] {
-                            let on = self.cfg.preset == Some(kind);
-                            let hint = match kind {
-                                PresetKind::Logo => "Sharp corners, small palette",
-                                PresetKind::Icon => "Tiny palette, strong anti-aliasing filter",
-                                PresetKind::Photo => "Many colours, highest curve fidelity",
-                                PresetKind::Scan => "One ink colour, polygon edges, small file",
-                                PresetKind::Lineart => "One ink colour, faithful strokes, no background",
-                            };
-                            if ui
-                                .selectable_label(on, title_case(kind.name()))
-                                .on_hover_text(hint)
-                                .clicked()
-                            {
-                                self.apply_preset(kind);
-                            }
-                        }
-                    });
-
-                    self.section_header(ui, "Vectorize");
-                    let mut changed = false;
-                    let mut fit = self.cfg.fit;
-                    ui.horizontal(|ui| {
-                        let spline = matches!(fit, crate::cli::FitMode::Spline);
-                        if ui.selectable_label(spline, "Spline").clicked() && !spline {
-                            fit = crate::cli::FitMode::Spline;
-                            changed = true;
-                        }
-                        if ui.selectable_label(!spline, "Polygon").clicked() && spline {
-                            fit = crate::cli::FitMode::Polygon;
-                            changed = true;
-                        }
-                    });
-                    self.cfg.fit = fit;
-                    changed |= f64_slider(ui, &mut self.cfg.corner_deg, 10.0, 120.0, "corner");
-                    changed |= f64_slider(ui, &mut self.cfg.length_threshold, 1.0, 12.0, "detail");
-                    changed |= f64_slider(ui, &mut self.cfg.splice_deg, 10.0, 90.0, "splice");
-                    changed |= f64_slider(ui, &mut self.cfg.fit_error, 1.0, 20.0, "fit error");
-                    changed |= f64_slider(ui, &mut self.cfg.simplify, 0.0, 2.0, "simplify");
-                    changed |= f64_slider(ui, &mut self.cfg.min_area, 1.0, 200.0, "drop areas");
-                    changed |= f64_slider(ui, &mut self.cfg.seam_cover, 0.0, 1.5, "seam cover");
-                    if ui
-                        .checkbox(&mut self.cfg.gradients, "gradients")
-                        .on_hover_text(
-                            "Fold a ramp of nested colour bands into one path with a smooth radial gradient. Needs three bands that sit inside each other.",
-                        )
-                        .changed()
-                    {
-                        changed = true;
-                    }
-                    if matches!(self.cfg.fit, crate::cli::FitMode::Polygon) {
-                        changed |= f64_slider(ui, &mut self.cfg.tolerance, 0.0, 6.0, "tolerance");
-                        changed |= ui
-                            .add(
-                                egui::Slider::new(&mut self.cfg.smooth, 0..=5)
-                                    .text("smooth"),
-                            )
-                            .changed();
-                    }
-                    if changed {
-                        // The sliders hold source pixels; the trace runs on the
-                        // upscaled image, so the copy needs the same scaling
-                        // `prepare` would apply.
-                        self.trace_cfg = crate::pipeline::scale_cfg(&self.cfg, self.upscale);
-                        self.render();
-                    }
-                    ui.add_space(6.0);
-                    let mut pick: Option<u8> = None;
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(egui::RichText::new("file").size(12.0).color(DIM));
-                        for (value, name, hint) in [
-                            (0u8, "Plain", "Absolute coordinates: the biggest text"),
-                            (1u8, "Relative", "Relative coordinates: smaller text"),
-                            (2u8, "Compact", "Relative plus shorthand: the smallest text"),
-                        ] {
-                            if ui
-                                .selectable_label(self.cfg.optimize == value, name)
-                                .on_hover_text(hint)
-                                .clicked()
-                            {
-                                pick = Some(value);
-                            }
-                        }
-                    });
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "the SVG is {} KB",
-                            (self.svg.len() as f64 / 1024.0).round() as usize
-                        ))
-                        .size(11.0)
-                        .color(DIM),
-                    );
-                    if let Some(value) = pick {
-                        self.cfg.optimize = value;
-                        self.render();
-                        self.note(format!(
-                            "File size mode changed; the SVG is {} KB now.",
-                            (self.svg.len() as f64 / 1024.0).round() as usize
-                        ));
-                    }
-
-                    self.section_header(ui, "Trace quality");
-                    let mut up = self.upscale;
-                    let mut dn = self.denoise;
-                    let up_resp =
-                        ui.add(egui::Slider::new(&mut up, 1..=4).text("trace at").suffix("\u{00d7}"));
-                    let dn_resp = ui
-                        .add(egui::Slider::new(&mut dn, 0.0..=4.0).text("blur").step_by(0.25));
-                    if up_resp.changed() || dn_resp.changed() {
-                        self.upscale = up;
-                        self.denoise = dn;
-                        // Resampling and quantising again is the expensive part,
-                        // so the preview waits for a pause on big pictures
-                        // instead of stuttering at every step of a drag.
-                        let pixels = self
-                            .original
-                            .as_ref()
-                            .map(|i| i.width * i.height)
-                            .unwrap_or(0);
-                        // Edits are never thrown away by a slider: with a
-                        // history in the stack the new setting waits for
-                        // Re-trace, which asks first.
-                        if pixels <= 1_600_000 && self.edits_at_risk() == 0 {
-                            if let Some(img) = self.original.clone() {
-                                self.rebuild_from(&img);
-                            }
-                        } else {
-                            self.note("New quality setting. Press Re-trace to apply it.");
-                        }
-                    }
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add_enabled(
-                                self.original.is_some(),
-                                egui::Button::new("Re-trace"),
-                            )
-                            .on_hover_text("Start over from the original pixels; edits are discarded")
-                            .clicked()
-                            && self.confirm_rebuild("Re-trace")
-                        {
-                            if let Some(img) = self.original.clone() {
-                                self.rebuild_from(&img);
-                                self.note("Re-traced from the original image.");
-                            }
-                        }
-                    });
-
-                    self.section_header(ui, "Colours");
-                    let mut colors = self.cfg.colors;
-                    let response = ui.add(
-                        egui::Slider::new(&mut colors, 2..=64).text("palette"),
-                    );
-                    if response.drag_stopped() || response.lost_focus() {
-                        if colors != self.cfg.colors
-                            && self.confirm_rebuild(&format!(
-                                "{} colours instead of {}",
-                                colors, self.cfg.colors
-                            ))
-                        {
-                            self.requantize(colors);
-                            self.note(format!("Re-quantised to {} colours.", colors));
-                        }
-                    }
-
-                    self.section_header(ui, "Quality");
-                    self.quality_rows(ui);
-
-                    ui.add_space(20.0);
-                });
             });
     }
 
-    fn section_header(&self, ui: &mut egui::Ui, text: &str) {
-        ui.add_space(14.0);
-        ui.label(
-            egui::RichText::new(text.to_uppercase())
+    /// The picture itself: what is open, and how hard the tracer works on it.
+    fn document_section(&mut self, ui: &mut egui::Ui) {
+        section(ui, "Document", true, |ui| {
+            match (&self.original, &self.input) {
+                (Some(img), path) => {
+                    let name = path
+                        .as_ref()
+                        .and_then(|p| p.file_name())
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "untitled".to_string());
+                    stat_row(ui, "file", &name, false);
+                    stat_row(ui, "size", &format!("{} x {}", img.width, img.height), false);
+                    stat_row(ui, "colours", &format!("{}", self.used_colours()), false);
+                }
+                _ => {
+                    stat_row(ui, "file", "\u{2014}", false);
+                }
+            }
+
+            if self.editor.is_none()
+                && ui
+                    .add(
+                        egui::Button::new(
+                            egui::RichText::new("Open a picture\u{2026}").size(12.5),
+                        )
+                        .fill(CARD)
+                        .rounding(RADIUS)
+                        .min_size(egui::vec2(ui.available_width(), ROW)),
+                    )
+                    .on_hover_text("Open a PNG or JPEG (Ctrl+O)")
+                    .clicked()
+            {
+                self.open_dialog();
+            }
+
+            ui.add_space(10.0);
+            ui.label(egui::RichText::new("TRACE QUALITY").size(10.0).color(FAINT));
+            ui.add_space(2.0);
+
+            let mut up = self.upscale as f64;
+            let up_changed = slider_row(ui, "detail", &mut up, 1.0, 4.0, 0, "x");
+            let mut blur = self.denoise;
+            let blur_changed = slider_row(ui, "blur", &mut blur, 0.0, 4.0, 2, "");
+            if up_changed || blur_changed {
+                self.upscale = up.round() as u32;
+                self.denoise = blur;
+                // Resampling and quantising again is the expensive part, so a
+                // small picture follows the slider and a big one waits for
+                // Re-trace.
+                let pixels = self
+                    .original
+                    .as_ref()
+                    .map(|i| i.width * i.height)
+                    .unwrap_or(0);
+                if pixels <= 1_600_000 && self.edits_at_risk() == 0 {
+                    if let Some(img) = self.original.clone() {
+                        self.rebuild_from(&img);
+                    }
+                } else {
+                    self.note("New quality setting. Press Re-trace to apply it.");
+                }
+            }
+            ui.label(
+                egui::RichText::new("Higher detail resamples the picture before tracing: smoother curves, slower.")
+                    .size(10.5)
+                    .color(FAINT),
+            );
+            if ui
+                .add_enabled(
+                    self.original.is_some(),
+                    egui::Button::new(egui::RichText::new("Re-trace").size(12.5))
+                        .fill(CARD)
+                        .rounding(RADIUS)
+                        .min_size(egui::vec2(ui.available_width(), ROW)),
+                )
+                .on_hover_text("Start over from the original pixels; edits are discarded")
+                .clicked()
+                && self.confirm_rebuild("Re-trace")
+            {
+                if let Some(img) = self.original.clone() {
+                    self.rebuild_from(&img);
+                    self.note("Re-traced from the original image.");
+                }
+            }
+        });
+    }
+
+    /// One-click starting points, so nobody has to tune seven sliders first.
+    fn presets_section(&mut self, ui: &mut egui::Ui) {
+        section(ui, "Presets", false, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                for kind in [
+                    PresetKind::Logo,
+                    PresetKind::Icon,
+                    PresetKind::Photo,
+                    PresetKind::Scan,
+                    PresetKind::Lineart,
+                ] {
+                    let on = self.cfg.preset == Some(kind);
+                    let hint = match kind {
+                        PresetKind::Logo => "Sharp corners, small palette",
+                        PresetKind::Icon => "Tiny palette, strong anti-aliasing filter",
+                        PresetKind::Photo => "Many colours, highest curve fidelity",
+                        PresetKind::Scan => "One ink colour, polygon edges, small file",
+                        PresetKind::Lineart => "One ink colour, faithful strokes, no background",
+                    };
+                    let button = egui::Button::new(
+                        egui::RichText::new(title_case(kind.name()))
+                            .size(12.0)
+                            .color(if on { egui::Color32::WHITE } else { TEXT }),
+                    )
+                    .fill(if on { ACCENT } else { CARD })
+                    .rounding(RADIUS)
+                    .min_size(egui::vec2(0.0, 26.0));
+                    if ui.add(button).on_hover_text(hint).clicked() {
+                        self.apply_preset(kind);
+                    }
+                }
+            });
+            ui.label(
+                egui::RichText::new("A preset sets palette, curves and cleanup for one kind of picture.")
+                    .size(10.5)
+                    .color(FAINT),
+            );
+        });
+    }
+
+    fn selection_section(&mut self, ui: &mut egui::Ui) {
+        section(ui, "Selection", true, |ui| {
+            let pixels: usize = self
+                .selection
+                .iter()
+                .filter_map(|&c| self.editor.as_ref()?.component(c))
+                .map(|c| c.area)
+                .sum();
+            let summary = if self.selection.is_empty() || pixels == 0 {
+                "Nothing selected".to_string()
+            } else {
+                format!("{} area(s) - {} pixels", self.selection.len(), pixels)
+            };
+            ui.label(egui::RichText::new(summary).size(12.0).color(DIM));
+            ui.add_space(4.0);
+
+            let full = ui.available_width();
+            let half = (full - 6.0) / 2.0;
+            let has = !self.selection.is_empty();
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                if ui
+                    .add_enabled(
+                        has,
+                        egui::Button::new(egui::RichText::new("Holes").size(12.0))
+                            .fill(CARD)
+                            .rounding(RADIUS)
+                            .min_size(egui::vec2(half, ROW)),
+                    )
+                    .on_hover_text(
+                        "Also select every area that sits completely inside the selection (H)",
+                    )
+                    .clicked()
+                {
+                    self.select_holes();
+                }
+                if ui
+                    .add_enabled(
+                        has,
+                        egui::Button::new(egui::RichText::new("Merge").size(12.0))
+                            .fill(CARD)
+                            .rounding(RADIUS)
+                            .min_size(egui::vec2(half, ROW)),
+                    )
+                    .on_hover_text("Merge into the marked palette colour (M)")
+                    .clicked()
+                {
+                    self.merge_selection();
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                if ui
+                    .add_enabled(
+                        has,
+                        egui::Button::new(egui::RichText::new("Remove area").size(12.0))
+                            .fill(CARD)
+                            .rounding(RADIUS)
+                            .min_size(egui::vec2(half, ROW)),
+                    )
+                    .on_hover_text("Make the selected areas transparent (Delete)")
+                    .clicked()
+                {
+                    self.remove_selection();
+                }
+                if ui
+                    .add_enabled(
+                        self.marked.is_some(),
+                        egui::Button::new(egui::RichText::new("Remove colour").size(12.0))
+                            .fill(CARD)
+                            .rounding(RADIUS)
+                            .min_size(egui::vec2(half, ROW)),
+                    )
+                    .on_hover_text("Make every pixel of the marked colour transparent (Shift+Delete)")
+                    .clicked()
+                {
+                    self.remove_colour();
+                }
+            });
+            if ui
+                .add_enabled(
+                    self.editor.is_some(),
+                    egui::Button::new(egui::RichText::new("Remove background").size(12.0))
+                        .fill(CARD)
+                        .rounding(RADIUS)
+                        .min_size(egui::vec2(full, ROW)),
+                )
+                .on_hover_text("Everything that touches the image edge (BG)")
+                .clicked()
+            {
+                self.remove_background();
+            }
+
+            ui.add_space(6.0);
+            ui.checkbox(&mut self.multi_select, egui::RichText::new("Multi-select").size(12.0));
+            if let Some(pick) = segmented(
+                ui,
+                &[
+                    ("Any neighbour", "Shift+scroll grows into any touching area"),
+                    ("Fragments", "Shift+scroll grows into small pieces only"),
+                ],
+                match self.wheel_mode {
+                    WheelMode::Touching => 0,
+                    WheelMode::Fragments => 1,
+                },
+            ) {
+                self.wheel_mode = if pick == 0 {
+                    WheelMode::Touching
+                } else {
+                    WheelMode::Fragments
+                };
+            }
+            ui.label(egui::RichText::new(self.tool.hint()).size(10.5).color(FAINT));
+        });
+    }
+
+    fn palette_section(&mut self, ui: &mut egui::Ui) {
+        section(ui, "Palette", true, |ui| {
+            let used = self.used_colours();
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(format!("{} colours", used)).size(12.0).color(DIM));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if !self.cfg.palette.is_empty() && ui.button("Unfix").clicked() {
+                        self.clear_palette();
+                    }
+                    if ui
+                        .button("From file\u{2026}")
+                        .on_hover_text(
+                            "Fix the palette to the colours in a file: one per line, or comma separated (#rgb, #rrggbb)",
+                        )
+                        .clicked()
+                    {
+                        self.load_palette();
+                    }
+                });
+            });
+            self.palette_grid(ui);
+            if !self.cfg.palette.is_empty() {
+                let from = self
+                    .palette_path
+                    .as_ref()
+                    .map(|p| p.file_name().unwrap_or_default().to_string_lossy().into_owned());
+                let text = match from {
+                    Some(name) => format!(
+                        "fixed to {} colours from {}",
+                        self.cfg.palette.len(),
+                        name
+                    ),
+                    None => format!("fixed to {} colours", self.cfg.palette.len()),
+                };
+                ui.label(egui::RichText::new(text).size(10.5).color(FAINT));
+            }
+
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new("FOLD COLOURS").size(10.0).color(FAINT));
+            let mut keep = self.fold_n as f64;
+            let changed = slider_row(ui, "keep", &mut keep, 2.0, 16.0, 0, "");
+            if changed {
+                self.fold_n = keep.round() as usize;
+            }
+            if ui
+                .add(
+                    egui::Button::new(egui::RichText::new("Fold").size(12.5))
+                        .fill(CARD)
+                        .rounding(RADIUS)
+                        .min_size(egui::vec2(ui.available_width(), ROW)),
+                )
+                .on_hover_text("Fold the smallest colours into the surfaces they sit on. One undo step.")
+                .clicked()
+            {
+                self.fold();
+            }
+        });
+    }
+
+    fn vectorize_section(&mut self, ui: &mut egui::Ui) {
+        section(ui, "Vectorize", true, |ui| {
+            let mut changed = false;
+            let spline = matches!(self.cfg.fit, crate::cli::FitMode::Spline);
+            if let Some(pick) = segmented(
+                ui,
+                &[
+                    ("Spline", "Smooth curves fitted to the edge"),
+                    ("Polygon", "Straight lines: smaller files, harder corners"),
+                ],
+                if spline { 0 } else { 1 },
+            ) {
+                self.cfg.fit = if pick == 0 {
+                    crate::cli::FitMode::Spline
+                } else {
+                    crate::cli::FitMode::Polygon
+                };
+                changed = true;
+            }
+            ui.add_space(4.0);
+            changed |= slider_row(ui, "corner", &mut self.cfg.corner_deg, 10.0, 120.0, 0, "\u{00b0}");
+            changed |= slider_row(ui, "detail", &mut self.cfg.length_threshold, 1.0, 12.0, 1, "px");
+            changed |= slider_row(ui, "splice", &mut self.cfg.splice_deg, 10.0, 90.0, 0, "\u{00b0}");
+            changed |= slider_row(ui, "fit error", &mut self.cfg.fit_error, 1.0, 20.0, 1, "px");
+            changed |= slider_row(ui, "simplify", &mut self.cfg.simplify, 0.0, 2.0, 2, "");
+            changed |= slider_row(ui, "drop areas", &mut self.cfg.min_area, 1.0, 200.0, 0, "px");
+            changed |= slider_row(ui, "seam cover", &mut self.cfg.seam_cover, 0.0, 1.5, 2, "");
+            if matches!(self.cfg.fit, crate::cli::FitMode::Polygon) {
+                changed |= slider_row(ui, "tolerance", &mut self.cfg.tolerance, 0.0, 6.0, 2, "px");
+                let mut smooth = self.cfg.smooth as f64;
+                if slider_row(ui, "smooth", &mut smooth, 0.0, 5.0, 0, "") {
+                    self.cfg.smooth = smooth.round() as u32;
+                    changed = true;
+                }
+            }
+            if ui
+                .checkbox(&mut self.cfg.gradients, egui::RichText::new("Gradients").size(12.0))
+                .on_hover_text(
+                    "Fold a ramp of nested colour bands into one path with a smooth radial gradient. Needs three bands that sit inside each other.",
+                )
+                .changed()
+            {
+                changed = true;
+            }
+            if changed {
+                // The sliders hold source pixels; the trace runs on the
+                // upscaled image, so the copy needs the same scaling.
+                self.trace_cfg = crate::pipeline::scale_cfg(&self.cfg, self.upscale);
+                self.render();
+            }
+        });
+    }
+
+    fn output_section(&mut self, ui: &mut egui::Ui) {
+        section(ui, "Output", true, |ui| {
+            let mut colors = self.cfg.colors as f32;
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("palette size").size(12.5).color(TEXT));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        egui::RichText::new(format!("{}", self.cfg.colors))
+                            .size(12.0)
+                            .monospace()
+                            .color(TEXT),
+                    );
+                });
+            });
+            ui.spacing_mut().slider_width = ui.available_width();
+            let resp = ui.add(
+                egui::Slider::new(&mut colors, 2.0..=64.0)
+                    .step_by(1.0)
+                    .show_value(false),
+            );
+            if resp.drag_stopped() || resp.lost_focus() {
+                let colors = colors.round() as usize;
+                if colors != self.cfg.colors
+                    && self.confirm_rebuild(&format!(
+                        "{} colours instead of {}",
+                        colors, self.cfg.colors
+                    ))
+                {
+                    self.requantize(colors);
+                    self.note(format!("Re-quantised to {} colours.", colors));
+                }
+            }
+            ui.label(
+                egui::RichText::new("Re-quantises the picture; this discards your merges, so finish the cleanup first.")
+                    .size(10.5)
+                    .color(FAINT),
+            );
+
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new("FILE SIZE").size(10.0).color(FAINT));
+            if let Some(pick) = segmented(
+                ui,
+                &[
+                    ("Plain", "Absolute coordinates: the biggest text"),
+                    ("Relative", "Relative coordinates: smaller text"),
+                    ("Compact", "Relative plus shorthand: the smallest text"),
+                ],
+                self.cfg.optimize as usize,
+            ) {
+                self.cfg.optimize = pick as u8;
+                self.render();
+                self.note(format!(
+                    "File size mode changed; the SVG is {} KB now.",
+                    (self.svg.len() as f64 / 1024.0).round() as usize
+                ));
+            }
+            ui.label(
+                egui::RichText::new(format!(
+                    "the SVG is {} KB",
+                    (self.svg.len() as f64 / 1024.0).round() as usize
+                ))
                 .size(10.5)
-                .strong()
-                .color(DIM),
-        );
-        ui.add_space(4.0);
+                .color(FAINT),
+            );
+        });
+    }
+
+    fn quality_section(&mut self, ui: &mut egui::Ui) {
+        section(ui, "Quality", false, |ui| {
+            self.quality_rows(ui);
+        });
     }
 
     fn used_colours(&self) -> usize {
@@ -2487,17 +2845,9 @@ impl EditorApp {
                 measured && q.off_share > 0.1,
             ),
         ];
-        egui::Grid::new("quality")
-            .num_columns(2)
-            .spacing([12.0, 4.0])
-            .show(ui, |ui| {
-                for (k, v, loud) in rows {
-                    ui.label(egui::RichText::new(k).size(12.0).color(DIM));
-                    let colour = if loud { WARN } else { TEXT };
-                    ui.label(egui::RichText::new(v).size(12.0).color(colour));
-                    ui.end_row();
-                }
-            });
+        for (k, v, loud) in rows {
+            stat_row(ui, k, &v, loud);
+        }
         if self.last_ms > 0 {
             ui.label(
                 egui::RichText::new(format!("last render: {} ms", self.last_ms))
@@ -2575,36 +2925,75 @@ impl EditorApp {
                     } else {
                         egui::CursorIcon::Default
                     });
-                    // A start screen, not a blank stage: the name, what to do
-                    // and the two keys that save a search through the menu.
-                    let mid = full.center();
-                    ui.painter().text(
-                        mid - egui::vec2(0.0, 46.0),
-                        egui::Align2::CENTER_CENTER,
-                        "png2svg",
-                        egui::FontId::proportional(22.0),
-                        if hover { TEXT } else { DIM },
+                    // A start screen, not a blank stage: one card in the middle
+                    // that says what to do, and a first step that is a button.
+                    let card = egui::Rect::from_center_size(
+                        full.center(),
+                        egui::vec2(470.0, 300.0),
                     );
-                    ui.painter().text(
-                        mid - egui::vec2(0.0, 12.0),
-                        egui::Align2::CENTER_CENTER,
-                        "Open a PNG or JPEG to start",
-                        egui::FontId::proportional(16.0),
-                        if hover { TEXT } else { DIM },
+                    let painter = ui.painter();
+                    painter.rect_filled(
+                        card.translate(egui::vec2(0.0, 3.0)),
+                        16.0,
+                        egui::Color32::from_black_alpha(70),
                     );
-                    ui.painter().text(
-                        mid + egui::vec2(0.0, 14.0),
-                        egui::Align2::CENTER_CENTER,
-                        "Click here, or drag a file onto the window, or press Ctrl+O",
-                        egui::FontId::proportional(12.0),
-                        DIM,
+                    painter.rect_filled(card, 16.0, PANEL);
+                    painter.rect_stroke(
+                        card,
+                        16.0,
+                        egui::Stroke::new(1.0f32, if hover { CARD_HOVER } else { LINE }),
                     );
-                    ui.painter().text(
-                        mid + egui::vec2(0.0, 38.0),
-                        egui::Align2::CENTER_CENTER,
-                        "Ctrl+S saves the SVG next to the picture \u{00b7} the white seam compares it with the result",
-                        egui::FontId::proportional(11.0),
-                        DIM,
+                    let mut child = ui.child_ui(
+                        card.shrink(28.0),
+                        egui::Layout::top_down(egui::Align::Center),
+                    );
+                    let (mark, _) = child.allocate_exact_size(
+                        egui::vec2(56.0, 56.0),
+                        egui::Sense::hover(),
+                    );
+                    let badge = egui::Rect::from_center_size(mark.center(), egui::vec2(52.0, 52.0));
+                    child.painter().rect_filled(badge, 14.0, ACCENT);
+                    draw_tool_icon(child.painter(), badge, Icon::Edge, egui::Color32::WHITE);
+                    child.add_space(10.0);
+                    child.label(
+                        egui::RichText::new("Start with a picture")
+                            .size(18.0)
+                            .color(TEXT),
+                    );
+                    child.add_space(2.0);
+                    child.label(
+                        egui::RichText::new("PNG or JPEG. The SVG is written next to it.")
+                            .size(12.0)
+                            .color(DIM),
+                    );
+                    child.add_space(14.0);
+                    if child
+                        .add_sized(
+                            [210.0, 34.0],
+                            egui::Button::new(
+                                egui::RichText::new("Open a picture\u{2026}")
+                                    .size(13.0)
+                                    .strong()
+                                    .color(egui::Color32::WHITE),
+                            )
+                            .fill(ACCENT)
+                            .rounding(RADIUS),
+                        )
+                        .clicked()
+                    {
+                        self.open_dialog();
+                    }
+                    child.add_space(12.0);
+                    child.label(
+                        egui::RichText::new("or drag a file onto this window  \u{00b7}  Ctrl+O")
+                            .size(11.0)
+                            .color(FAINT),
+                    );
+                    child.add_space(14.0);
+                    child.label(
+                        egui::RichText::new("1  Open      2  Clean up      3  Export")
+                            .size(11.0)
+                            .color(FAINT),
                     );
                     if response.clicked() {
                         self.open_dialog();
@@ -2994,19 +3383,24 @@ impl EditorApp {
 
         painter.rect_stroke(image_rect, 0.0f32, egui::Stroke::new(1.0f32, LINE));
 
-        // The caption sits in the corner of the pane, on a dark plate so it
+        // The caption sits in the corner of the pane, on a soft plate so it
         // stays readable over a bright picture.
         let galley = painter.layout_no_wrap(
             caption.to_string(),
-            egui::FontId::proportional(11.0),
-            DIM,
+            egui::FontId::proportional(10.5),
+            TEXT,
         );
         let plate = egui::Rect::from_min_size(
-            rect.min + egui::vec2(8.0, 8.0),
-            galley.size() + egui::vec2(12.0, 6.0),
+            rect.min + egui::vec2(10.0, 10.0),
+            galley.size() + egui::vec2(14.0, 7.0),
         );
-        painter.rect_filled(plate, 4.0f32, egui::Color32::from_rgba_unmultiplied(0, 0, 0, 150));
-        painter.galley(plate.min + egui::vec2(6.0, 3.0), galley, DIM);
+        painter.rect_filled(plate, 10.0f32, egui::Color32::from_rgba_unmultiplied(18, 20, 24, 200));
+        painter.rect_stroke(
+            plate,
+            10.0f32,
+            egui::Stroke::new(1.0f32, egui::Color32::from_rgba_unmultiplied(90, 98, 112, 120)),
+        );
+        painter.galley(plate.min + egui::vec2(7.0, 3.5), galley, TEXT);
     }
 
     fn rebuild_overlay(&mut self) {
@@ -3058,11 +3452,22 @@ impl EditorApp {
 
     fn status_bar(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::bottom("status")
-            .exact_height(26.0)
-            .frame(egui::Frame::none().fill(PANEL))
+            .exact_height(28.0)
+            .frame(
+                egui::Frame::none().fill(PANEL).inner_margin(egui::Margin {
+                    left: 14.0,
+                    right: 14.0,
+                    top: 0.0,
+                    bottom: 0.0,
+                }),
+            )
             .show(ctx, |ui| {
+                // One hairline separates the bar from the stage.
+                ui.painter().line_segment(
+                    [ui.max_rect().left_top(), ui.max_rect().right_top()],
+                    egui::Stroke::new(1.0f32, LINE),
+                );
                 ui.horizontal_centered(|ui| {
-                    ui.add_space(14.0);
                     let colour = if self.warn.is_some() { DANGER } else { DIM };
                     // The hint on the right keeps its place, and a long status
                     // line is cut with an ellipsis instead of running under it.
@@ -3081,12 +3486,26 @@ impl EditorApp {
                         },
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.add_space(14.0);
                         ui.label(
                             egui::RichText::new("Local \u{00b7} nothing leaves this machine")
                                 .size(11.0)
-                                .color(DIM),
+                                .color(FAINT),
                         );
+                        if self.editor.is_some() {
+                            ui.add_space(14.0);
+                            ui.label(
+                                egui::RichText::new(format!("{} ms", self.last_ms))
+                                    .size(11.0)
+                                    .color(FAINT),
+                            );
+                            ui.add_space(8.0);
+                            ui.label(
+                                egui::RichText::new(format!("{:.0}%", self.zoom * 100.0))
+                                    .size(11.0)
+                                    .monospace()
+                                    .color(FAINT),
+                            );
+                        }
                     });
                 });
             });
@@ -3166,7 +3585,13 @@ impl EditorApp {
                         .spacing([22.0, 5.0])
                         .show(ui, |ui| {
                             for (key, action) in rows.iter() {
-                                ui.label(egui::RichText::new(*key).size(12.5).color(TEXT));
+                                ui.label(
+                                    egui::RichText::new(*key)
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(TEXT)
+                                        .background_color(CARD),
+                                );
                                 ui.label(egui::RichText::new(*action).size(12.5).color(DIM));
                                 ui.end_row();
                             }
@@ -3296,8 +3721,45 @@ impl EditorApp {
     ///
     /// Separate from `eframe::App::update` so a test can draw the real window
     /// with nothing but an `egui::Context`.
+    /// Save one screenshot of the window, when `PNG2SVG_SHOT` is set.
+    fn shot_tick(&mut self, ctx: &egui::Context) {
+        let Some(target) = self.shot_target.clone() else {
+            return;
+        };
+        if self.shot_done {
+            return;
+        }
+        // Paint a few frames first: fonts, textures and a loaded picture all
+        // arrive after the first one.
+        self.shot_frames += 1;
+        if self.shot_frames < 8 || self.loading.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(120));
+            return;
+        }
+        let shot = ctx.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                _ => None,
+            })
+        });
+        match shot {
+            Some(image) => {
+                self.shot_done = true;
+                if let Err(e) = write_bmp(&target, &image) {
+                    eprintln!("shot: {e}");
+                }
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            None => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot);
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
+        }
+    }
+
     fn frame(&mut self, ctx: &egui::Context) {
         self.poll_load(ctx);
+        self.shot_tick(ctx);
         let title = match &self.input {
             Some(path) => format!(
                 "{} \u{2014} png2svg",
@@ -3422,6 +3884,35 @@ fn tuned_cfg() -> Config {
 /// window.
 fn pan_to_centre(pane: egui::Vec2, spot: (f32, f32), zoom: f32) -> egui::Vec2 {
     pane / 2.0 - egui::vec2(spot.0, spot.1) * zoom
+}
+
+/// Write a screenshot as an uncompressed 24-bit BMP.
+fn write_bmp(path: &std::path::Path, image: &egui::ColorImage) -> std::io::Result<()> {
+    let (w, h) = (image.size[0], image.size[1]);
+    let row = w * 3;
+    let pad = (4 - row % 4) % 4;
+    let data_len = (row + pad) * h;
+    let mut out = Vec::with_capacity(54 + data_len);
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&((54 + data_len) as u32).to_le_bytes());
+    out.extend_from_slice(&[0, 0, 0, 0]);
+    out.extend_from_slice(&54u32.to_le_bytes());
+    out.extend_from_slice(&40u32.to_le_bytes());
+    out.extend_from_slice(&(w as i32).to_le_bytes());
+    out.extend_from_slice(&(h as i32).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&24u16.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&(data_len as u32).to_le_bytes());
+    out.extend_from_slice(&[0u8; 16]);
+    for y in (0..h).rev() {
+        for x in 0..w {
+            let p = image.pixels[y * w + x];
+            out.extend_from_slice(&[p.b(), p.g(), p.r()]);
+        }
+        out.extend(std::iter::repeat(0u8).take(pad));
+    }
+    std::fs::write(path, out)
 }
 
 /// The whole pipeline for one picture: prepare, quantise, trace, preview.
@@ -3679,11 +4170,7 @@ fn rail_button(ui: &mut egui::Ui, size: f32, icon: Icon, on: bool) -> egui::Resp
         let fill = if on {
             ACCENT
         } else if hovered {
-            egui::Color32::from_rgb(
-                CARD.r().saturating_add(14),
-                CARD.g().saturating_add(14),
-                CARD.b().saturating_add(14),
-            )
+            CARD_HOVER
         } else {
             CARD
         };
@@ -3794,15 +4281,249 @@ fn draw_tool_icon(painter: &egui::Painter, rect: egui::Rect, icon: Icon, colour:
 /// egui's `Slider` only speaks `f32`; without this it silently falls back to
 /// that conversion and says so on every single one. Converting here keeps the
 /// engine's own `f64` config values, which is where the precision belongs.
-fn f64_slider(ui: &mut egui::Ui, value: &mut f64, min: f64, max: f64, text: &str) -> bool {
-    let mut shown = *value as f32;
-    let response = ui.add(egui::Slider::new(&mut shown, min as f32..=max as f32).text(text));
-    if response.changed() {
-        *value = shown as f64;
-        true
-    } else {
-        false
+/// A collapsible section: one row with a chevron and a small title, then the
+/// controls under it. The open state is remembered for the running window, so
+/// a user who folds a group away finds it folded the next time.
+fn section<R>(
+    ui: &mut egui::Ui,
+    title: &str,
+    default_open: bool,
+    add: impl FnOnce(&mut egui::Ui) -> R,
+) -> Option<R> {
+    let id = ui.make_persistent_id(("section", title));
+    let mut open: bool = ui.data(|d| d.get_temp(id)).unwrap_or(default_open);
+    let width = ui.available_width();
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 32.0), egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let hovered = response.hovered();
+        let painter = ui.painter();
+        if hovered {
+            painter.rect_filled(
+                rect.shrink2(egui::vec2(2.0, 2.0)),
+                RADIUS,
+                CARD.gamma_multiply(0.55),
+            );
+        }
+        let (cx, cy) = (rect.left() + 8.0, rect.center().y);
+        let stroke = egui::Stroke::new(1.6f32, if hovered { TEXT } else { DIM });
+        if open {
+            painter.line_segment(
+                [egui::pos2(cx, cy - 2.0), egui::pos2(cx + 4.0, cy + 2.0)],
+                stroke,
+            );
+            painter.line_segment(
+                [egui::pos2(cx + 4.0, cy + 2.0), egui::pos2(cx + 8.0, cy - 2.0)],
+                stroke,
+            );
+        } else {
+            painter.line_segment(
+                [egui::pos2(cx, cy - 4.0), egui::pos2(cx + 4.0, cy)],
+                stroke,
+            );
+            painter.line_segment(
+                [egui::pos2(cx + 4.0, cy), egui::pos2(cx, cy + 4.0)],
+                stroke,
+            );
+        }
+        painter.text(
+            egui::pos2(rect.left() + 22.0, cy),
+            egui::Align2::LEFT_CENTER,
+            title.to_uppercase(),
+            egui::FontId::proportional(10.5),
+            if hovered { TEXT } else { DIM },
+        );
+        painter.line_segment(
+            [
+                egui::pos2(rect.left(), rect.bottom()),
+                egui::pos2(rect.right(), rect.bottom()),
+            ],
+            egui::Stroke::new(1.0f32, LINE),
+        );
     }
+    if response.clicked() {
+        open = !open;
+        ui.data_mut(|d| d.insert_temp(id, open));
+    }
+    if open {
+        ui.add_space(8.0);
+        let out = add(ui);
+        ui.add_space(4.0);
+        Some(out)
+    } else {
+        None
+    }
+}
+
+/// Label and value on one line, the slider under it. Every parameter in the
+/// panel uses this row, so the whole column lines up.
+fn slider_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut f64,
+    min: f64,
+    max: f64,
+    decimals: usize,
+    suffix: &str,
+) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.label(egui::RichText::new(label).size(12.5).color(TEXT));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let mut shown = *value;
+            let speed = ((max - min) / 200.0).max(0.01);
+            let drag = ui.add(
+                egui::DragValue::new(&mut shown)
+                    .speed(speed)
+                    .clamp_range(min..=max)
+                    .fixed_decimals(decimals)
+                    .suffix(suffix),
+            );
+            if drag.changed() {
+                *value = shown;
+                changed = true;
+            }
+        });
+    });
+    let mut shown = *value as f32;
+    ui.spacing_mut().slider_width = ui.available_width();
+    let slider = ui.add(egui::Slider::new(&mut shown, min as f32..=max as f32).show_value(false));
+    if slider.changed() {
+        *value = shown as f64;
+        changed = true;
+    }
+    changed
+}
+
+/// A read-only row: the name in dim, the value on the right.
+fn stat_row(ui: &mut egui::Ui, label: &str, value: &str, loud: bool) {
+    // Painted, not laid out: a nested layout adds one item gap at the end and
+    // the value then stands past the edge every other row follows.
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), 20.0),
+        egui::Sense::hover(),
+    );
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        painter.text(
+            egui::pos2(rect.left(), rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            label,
+            egui::FontId::proportional(12.0),
+            DIM,
+        );
+        painter.text(
+            egui::pos2(rect.right(), rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            value,
+            egui::FontId::monospace(12.0),
+            if loud { WARN } else { TEXT },
+        );
+    }
+}
+
+/// One choice out of a few, drawn as one connected control.
+fn segmented(ui: &mut egui::Ui, items: &[(&str, &str)], current: usize) -> Option<usize> {
+    let mut picked = None;
+    egui::Frame::none()
+        .fill(CARD)
+        .rounding(RADIUS)
+        .inner_margin(egui::Margin::same(2.0))
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(2.0, 2.0);
+            ui.horizontal(|ui| {
+                for (i, (label, hint)) in items.iter().enumerate() {
+                    let on = i == current;
+                    let text = egui::RichText::new(*label).size(12.0).color(if on {
+                        egui::Color32::WHITE
+                    } else {
+                        DIM
+                    });
+                    let button = egui::Button::new(text)
+                        .rounding(RADIUS - 2.0)
+                        .fill(if on { ACCENT } else { egui::Color32::TRANSPARENT })
+                        .min_size(egui::vec2(0.0, 22.0));
+                    if ui.add(button).on_hover_text(*hint).clicked() && !on {
+                        picked = Some(i);
+                    }
+                }
+            });
+        });
+    picked
+}
+
+/// Menus read as words, not as buttons: the bar stays quiet until the pointer
+/// arrives.
+fn flat_menu_style(ui: &mut egui::Ui) {
+    let v = ui.visuals_mut();
+    v.widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
+    v.widgets.inactive.bg_fill = egui::Color32::TRANSPARENT;
+    v.widgets.inactive.bg_stroke = egui::Stroke::NONE;
+    v.widgets.inactive.fg_stroke = egui::Stroke::new(1.0f32, DIM);
+    v.widgets.hovered.weak_bg_fill = CARD;
+    v.widgets.hovered.bg_fill = CARD;
+    v.widgets.hovered.bg_stroke = egui::Stroke::NONE;
+    v.widgets.hovered.fg_stroke = egui::Stroke::new(1.0f32, TEXT);
+    v.widgets.active.weak_bg_fill = CARD;
+    v.widgets.active.bg_fill = CARD;
+    v.widgets.active.fg_stroke = egui::Stroke::new(1.0f32, TEXT);
+}
+
+/// One item of a menu: the label, its key on the right, a hint on hover.
+fn menu_item(
+    ui: &mut egui::Ui,
+    label: &str,
+    shortcut: &str,
+    hint: &str,
+    enabled: bool,
+) -> bool {
+    let button = egui::Button::new(
+        egui::RichText::new(label)
+            .size(13.0)
+            .color(if enabled { TEXT } else { FAINT }),
+    )
+    .shortcut_text(egui::RichText::new(shortcut).size(11.0).color(FAINT))
+    .fill(egui::Color32::TRANSPARENT)
+    .min_size(egui::vec2(232.0, 26.0));
+    let response = ui.add_enabled(enabled, button);
+    if hint.is_empty() {
+        response.clicked()
+    } else {
+        response.on_hover_text(hint).clicked()
+    }
+}
+
+/// A small arrow for the history buttons: a line and a head.
+fn history_button(ui: &mut egui::Ui, back: bool, enabled: bool, hint: &str) -> bool {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::click());
+    let hovered = response.hovered() && enabled;
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        if hovered {
+            painter.rect_filled(rect, RADIUS, CARD);
+        }
+        let colour = if !enabled {
+            FAINT.gamma_multiply(0.7)
+        } else if hovered {
+            TEXT
+        } else {
+            DIM
+        };
+        let y = rect.center().y;
+        let (x0, x1) = (rect.left() + 8.0, rect.right() - 8.0);
+        painter.line_segment([egui::pos2(x0, y), egui::pos2(x1, y)], egui::Stroke::new(1.6f32, colour));
+        let head_x = if back { x0 } else { x1 };
+        let dir = if back { 1.0 } else { -1.0 };
+        painter.line_segment(
+            [egui::pos2(head_x, y), egui::pos2(head_x + 4.0 * dir, y - 4.0)],
+            egui::Stroke::new(1.6f32, colour),
+        );
+        painter.line_segment(
+            [egui::pos2(head_x, y), egui::pos2(head_x + 4.0 * dir, y + 4.0)],
+            egui::Stroke::new(1.6f32, colour),
+        );
+    }
+    response.on_hover_text(hint).clicked() && enabled
 }
 
 fn flatten_ring(ring: &Ring) -> Vec<(f64, f64)> {
@@ -3862,16 +4583,42 @@ fn apply_style(ctx: &egui::Context, dark: bool) {
         v
     };
     style.visuals = visuals;
-    style.spacing.item_spacing = egui::vec2(8.0, 7.0);
+    style.spacing.item_spacing = egui::vec2(8.0, 8.0);
     style.spacing.button_padding = egui::vec2(10.0, 5.0);
-    style.spacing.slider_width = 150.0;
+    style.spacing.slider_width = 160.0;
+    style.spacing.indent = 14.0;
+    style.spacing.interact_size.y = ROW;
+    style.spacing.scroll.bar_width = 10.0;
+    // A thin rail and a small handle: the default rail is a heavy bar with a
+    // big knob, and seven of them in a column shout.
+    style.spacing.slider_rail_height = 4.0;
+    style.visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0f32, TEXT);
+    style.visuals.window_rounding = egui::Rounding::same(10.0);
+    style.visuals.menu_rounding = egui::Rounding::same(10.0);
+    style.visuals.widgets.noninteractive.rounding = egui::Rounding::same(RADIUS);
+    style.visuals.widgets.inactive.rounding = egui::Rounding::same(RADIUS);
+    style.visuals.widgets.hovered.rounding = egui::Rounding::same(RADIUS);
+    style.visuals.widgets.active.rounding = egui::Rounding::same(RADIUS);
+    style.visuals.widgets.open.rounding = egui::Rounding::same(RADIUS);
     style.text_styles.insert(
         egui::TextStyle::Body,
-        egui::FontId::proportional(13.0),
+        egui::FontId::proportional(13.5),
     );
     style.text_styles.insert(
         egui::TextStyle::Button,
         egui::FontId::proportional(13.0),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Small,
+        egui::FontId::proportional(11.5),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Heading,
+        egui::FontId::proportional(15.0),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Monospace,
+        egui::FontId::monospace(12.5),
     );
     ctx.set_style(style);
 }
@@ -4155,13 +4902,18 @@ mod tests {
         app.restore_checked = true; // a test never reads the real autosave
         let texts = frame_texts(&mut app, &ctx, Vec::new());
         let says = |want: &str| texts.iter().any(|t| t.contains(want));
-        assert!(says("Open a PNG or JPEG to start"), "{texts:?}");
+        assert!(says("Start with a picture"), "{texts:?}");
+        assert!(says("Open a picture"), "one button does the first step: {texts:?}");
         assert!(says("Ctrl+O"), "the ways to open are named: {texts:?}");
         assert!(says("Ctrl+S"), "the start names the useful keys: {texts:?}");
+        assert!(
+            says("Nothing is open yet"),
+            "the panel says why it is short: {texts:?}"
+        );
         assert!(app.editor.is_none(), "nothing is opened by itself");
         let again = frame_texts(&mut app, &ctx, Vec::new());
         assert!(
-            again.iter().any(|t| t.contains("Open a PNG or JPEG to start")),
+            again.iter().any(|t| t.contains("Start with a picture")),
             "the start stays the start: {again:?}"
         );
     }

@@ -8,6 +8,28 @@ Bézier curves, and lets you clean up the result before you export.
 
 ![The png2svg editor](docs/screenshot.png)
 
+## The window
+
+One row for the picture and the actions that end the job, one rail for the tools,
+one column for the settings, one line of status at the bottom.
+
+- **Top bar** — the menus, the file name with its size and colour count, the view
+  switch (*Raster*, *Overlay*, *Vector*), *Compare*, undo and redo, zoom and
+  *Export SVG*. Same order every time; below 1180 px the wide parts fold into the
+  menus instead of running together.
+- **Tool rail** — select, circle colour, edge fix and remove, then background
+  removal. The active tool is a filled square, and every tooltip names the tool
+  and its key (`Select (V)`).
+- **Properties panel** — collapsible sections in the order of the job: *Document*,
+  *Presets*, *Selection*, *Palette*, *Vectorize*, *Output*, *Quality*. A section
+  you close stays closed for the session. Every parameter is one row: the name on
+  the left, the exact value on the right, the slider under it.
+- **Status bar** — what just happened, the zoom, the time of the last render, and
+  a reminder that nothing leaves the machine.
+- **Start screen** — one card that opens the first picture, or you drop it on the
+  window. Until something is open the panel says so instead of showing dead
+  controls.
+
 ## Why it exists
 
 Most PNG-to-SVG tools are web pages that upload your file, or vectorisers that
