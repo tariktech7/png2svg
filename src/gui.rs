@@ -259,11 +259,15 @@ pub struct EditorApp {
     compare_side: bool,
     /// A folder run, while its window is open.
     batch: Option<BatchUi>,
+    /// Width of the right-hand column in points. The user drags it, and the
+    /// next start opens with the same width.
+    panel_width: f32,
 }
 
 impl EditorApp {
-    fn new(cc: &eframe::CreationContext<'_>, input: Option<PathBuf>) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, input: Option<PathBuf>, panel_width: f32) -> Self {
         let mut app = EditorApp::blank(&cc.egui_ctx);
+        app.panel_width = panel_width;
         if let Some(path) = input {
             app.load(&path);
         }
@@ -336,6 +340,7 @@ impl EditorApp {
             wipe: 0.5,
             compare_side: false,
             batch: None,
+            panel_width: crate::window::START_PANEL_WIDTH,
         }
     }
 
@@ -1137,7 +1142,8 @@ impl EditorApp {
             let v = i.viewport();
             (v.inner_rect, v.outer_rect, v.maximized)
         });
-        let state = window_state(inner, outer, maximized, crate::window::load());
+        let mut state = window_state(inner, outer, maximized, crate::window::load());
+        state.panel_width = self.panel_width;
         crate::window::save(&state);
     }
 
@@ -1760,7 +1766,20 @@ impl EditorApp {
                                     },
                                 );
                             }
-                            ui.add(egui::Label::new(job).selectable(false).truncate(true));
+                            // A long name gets a capped share of the bar, so the
+                            // view modes and the export group keep their room.
+                            let reserve = if compact { 430.0 } else { 800.0 };
+                            let room = (ui.available_width() - reserve).max(90.0);
+                            let natural = ui.fonts(|f| f.layout_job(job.clone())).size().x;
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(natural.min(room), 22.0),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.add(
+                                        egui::Label::new(job).selectable(false).truncate(true),
+                                    );
+                                },
+                            );
                         }
                         None => {
                             ui.label(egui::RichText::new("No picture open").size(13.0).color(FAINT));
@@ -2258,9 +2277,12 @@ impl EditorApp {
     }
 
     fn side_panel(&mut self, ctx: &egui::Context) {
-        egui::SidePanel::right("props")
-            .exact_width(304.0)
-            .resizable(false)
+        // The column is the user's to size: the handle between picture and
+        // column drags, and the width stays for the next start.
+        let showed = egui::SidePanel::right("props")
+            .resizable(true)
+            .default_width(self.panel_width)
+            .width_range(crate::window::MIN_PANEL_WIDTH..=crate::window::MAX_PANEL_WIDTH)
             .frame(egui::Frame::none().fill(PANEL))
             .show(ctx, |ui| {
                 // The margin sits on an inner frame: a margin on the panel's
@@ -2274,13 +2296,15 @@ impl EditorApp {
                         bottom: 0.0,
                     })
                     .show(ui, |ui| {
-                // Room for the scroll bar: it is drawn inside the panel, so a
-                // full-width content would slide under it.
-                ui.set_max_width((ui.available_width() - 12.0).max(120.0));
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
                     .show(ui, |ui| {
+                        // Room for the scroll bar: it is drawn inside the
+                        // column, so a full-width row would slide under it.
+                        // Set here, not around the scroll area: a narrower
+                        // frame would make the column shrink every frame.
+                        ui.set_max_width((ui.available_width() - 12.0).max(120.0));
                         if self.editor.is_none() {
                             // Nothing to tune yet: one honest card instead of
                             // six sections of dead controls.
@@ -2320,6 +2344,33 @@ impl EditorApp {
                     });
                     });
             });
+        // A quiet handle: the edge lights up under the pointer, so the column
+        // reads as draggable without a second control.
+        let rect = showed.response.rect;
+        let hot = ctx.pointer_hover_pos().map_or(false, |p| {
+            (p.x - rect.left()).abs() <= 4.0 && p.y > rect.top() && p.y < rect.bottom()
+        });
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Middle,
+            egui::Id::new("panel-grab"),
+        ));
+        painter.line_segment(
+            [rect.left_top(), rect.left_bottom()],
+            egui::Stroke::new(
+                if hot { 2.0f32 } else { 1.0 },
+                if hot { ACCENT } else { LINE },
+            ),
+        );
+        if hot {
+            ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        }
+        let dragged = showed.response.rect.width();
+        if dragged.is_finite() && (dragged - self.panel_width).abs() > 0.5 {
+            self.panel_width = dragged.clamp(
+                crate::window::MIN_PANEL_WIDTH,
+                crate::window::MAX_PANEL_WIDTH,
+            );
+        }
     }
 
     /// The picture itself: what is open, and how hard the tracer works on it.
@@ -4403,23 +4454,64 @@ fn stat_row(ui: &mut egui::Ui, label: &str, value: &str, loud: bool) {
         egui::vec2(ui.available_width(), 20.0),
         egui::Sense::hover(),
     );
-    if ui.is_rect_visible(rect) {
-        let painter = ui.painter();
-        painter.text(
-            egui::pos2(rect.left(), rect.center().y),
-            egui::Align2::LEFT_CENTER,
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let painter = ui.painter();
+    let value_colour = if loud { WARN } else { TEXT };
+    let value_font = egui::FontId::monospace(12.0);
+    // The value keeps its right edge at every column width. Only a value wider
+    // than the whole row is trimmed, and then with an ellipsis, never cut.
+    let mut value_galley =
+        painter.layout_no_wrap(value.to_owned(), value_font.clone(), value_colour);
+    if value_galley.size().x > rect.width() {
+        value_galley = painter.layout_job(fit_one_line(
+            value,
+            value_font,
+            value_colour,
+            rect.width(),
+        ));
+    }
+    let value_left = rect.right() - value_galley.size().x;
+    // The name gives way first: a long file name must not push the value out.
+    let room = (value_left - rect.left() - 8.0).max(0.0);
+    if room >= 10.0 {
+        let name = painter.layout_job(fit_one_line(
             label,
             egui::FontId::proportional(12.0),
             DIM,
-        );
-        painter.text(
-            egui::pos2(rect.right(), rect.center().y),
-            egui::Align2::RIGHT_CENTER,
-            value,
-            egui::FontId::monospace(12.0),
-            if loud { WARN } else { TEXT },
+            room,
+        ));
+        painter.galley(
+            egui::pos2(rect.left(), rect.center().y - name.size().y / 2.0),
+            name,
+            DIM,
         );
     }
+    painter.galley(
+        egui::pos2(value_left, rect.center().y - value_galley.size().y / 2.0),
+        value_galley,
+        value_colour,
+    );
+}
+
+/// One line of text that stops at `width` with an ellipsis instead of running
+/// under the edge of a narrow column.
+fn fit_one_line(
+    text: &str,
+    font: egui::FontId,
+    colour: egui::Color32,
+    width: f32,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, colour);
+    job.wrap = egui::text::TextWrapping {
+        max_width: width.max(1.0),
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('\u{2026}'),
+        ..Default::default()
+    };
+    job
 }
 
 /// One choice out of a few, drawn as one connected control.
@@ -4686,10 +4778,11 @@ pub fn run(input: Option<PathBuf>) -> Result<(), String> {
         ..Default::default()
     };
 
+    let panel_width = remembered.panel_width;
     eframe::run_native(
         "png2svg",
         options,
-        Box::new(move |cc| Box::new(EditorApp::new(cc, input))),
+        Box::new(move |cc| Box::new(EditorApp::new(cc, input, panel_width))),
     )
     .map_err(|e| format!("cannot start the window: {e}"))
 }
@@ -5128,6 +5221,7 @@ mod tests {
             x: Some(10.0),
             y: Some(20.0),
             maximized: false,
+            panel_width: crate::window::START_PANEL_WIDTH,
         };
         let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1920.0, 1040.0));
         let state = window_state(Some(screen), Some(screen), Some(true), previous);

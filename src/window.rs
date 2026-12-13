@@ -1,5 +1,5 @@
 //! What the window remembers between runs: its size, where it sat on the
-//! screen, and whether it was maximised.
+//! screen, whether it was maximised, and how wide the right-hand column is.
 //!
 //! The start window used to be maximised on every launch, wherever the user had
 //! put it the time before. This keeps the last shape so the next start looks
@@ -16,6 +16,11 @@ pub const START_WIDTH: f32 = 1280.0;
 pub const START_HEIGHT: f32 = 840.0;
 /// Nothing this big is a real window; a corrupt file must not open one.
 const MAX_SIDE: f32 = 16000.0;
+/// The right-hand column, in points. Narrower than this and the rows crowd;
+/// wider than this and the picture loses too much room.
+pub const MIN_PANEL_WIDTH: f32 = 250.0;
+pub const MAX_PANEL_WIDTH: f32 = 560.0;
+pub const START_PANEL_WIDTH: f32 = 304.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct WindowState {
@@ -26,6 +31,8 @@ pub struct WindowState {
     pub x: Option<f32>,
     pub y: Option<f32>,
     pub maximized: bool,
+    /// Width of the right-hand column, dragged by the user.
+    pub panel_width: f32,
 }
 
 impl Default for WindowState {
@@ -36,6 +43,7 @@ impl Default for WindowState {
             x: None,
             y: None,
             maximized: false,
+            panel_width: START_PANEL_WIDTH,
         }
     }
 }
@@ -75,6 +83,13 @@ impl WindowState {
                 "maximized" => {
                     state.maximized = matches!(value, "1" | "true" | "yes" | "on");
                 }
+                "panel" => {
+                    if let Ok(w) = value.parse::<f32>() {
+                        if w.is_finite() {
+                            state.panel_width = w.clamp(MIN_PANEL_WIDTH, MAX_PANEL_WIDTH);
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -99,6 +114,10 @@ impl WindowState {
             ));
         }
         text.push_str(&format!("maximized={}\n", if self.maximized { 1 } else { 0 }));
+        text.push_str(&format!(
+            "panel={}\n",
+            self.panel_width.clamp(MIN_PANEL_WIDTH, MAX_PANEL_WIDTH).round() as i64
+        ));
         text
     }
 
@@ -179,8 +198,27 @@ mod tests {
             x: Some(-120.0),
             y: Some(40.0),
             maximized: true,
+            panel_width: 402.0,
         };
         assert_eq!(WindowState::parse(&state.to_text()), state);
+    }
+
+    #[test]
+    fn the_column_width_comes_back_and_stays_sane() {
+        let state = WindowState {
+            panel_width: 402.0,
+            ..WindowState::default()
+        };
+        assert_eq!(WindowState::parse(&state.to_text()).panel_width, 402.0);
+        // A hand-edited file cannot squeeze or blow up the column.
+        assert_eq!(WindowState::parse("panel=10\n").panel_width, MIN_PANEL_WIDTH);
+        assert_eq!(WindowState::parse("panel=9000\n").panel_width, MAX_PANEL_WIDTH);
+        assert_eq!(WindowState::parse("panel=wide\n").panel_width, START_PANEL_WIDTH);
+        assert_eq!(
+            WindowState::parse("size=1000x700\n").panel_width,
+            START_PANEL_WIDTH,
+            "an older file without the key keeps the default"
+        );
     }
 
     #[test]
@@ -220,6 +258,7 @@ mod tests {
             x: Some(32.0),
             y: Some(16.0),
             maximized: false,
+            panel_width: 320.0,
         };
         save_at(&file, &state).unwrap();
         assert_eq!(load_at(&file), state);

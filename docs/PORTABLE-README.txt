@@ -24,6 +24,7 @@ Left rail:  icons for select (V), circle colour (B), edge fix (E), remove (X),
             and remove background (BG). Hover a button to see its name.
 Canvas:     click selects, scroll grows, Shift+scroll takes small fragments
 Right:      palette, fold, vector settings, trace quality, live numbers
+            (drag the left edge of this column to make it wider or narrower)
 
 Keys
 ----

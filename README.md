@@ -23,7 +23,10 @@ one column for the settings, one line of status at the bottom.
 - **Properties panel** — collapsible sections in the order of the job: *Document*,
   *Presets*, *Selection*, *Palette*, *Vectorize*, *Output*, *Quality*. A section
   you close stays closed for the session. Every parameter is one row: the name on
-  the left, the exact value on the right, the slider under it.
+  the left, the exact value on the right, the slider under it. The edge between
+  the picture and the column drags, and the next start opens with the same width;
+  at a narrow width the values stay whole, and only a long name is shortened with
+  an ellipsis.
 - **Status bar** — what just happened, the zoom, the time of the last render, and
   a reminder that nothing leaves the machine.
 - **Start screen** — one card that opens the first picture, or you drop it on the
