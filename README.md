@@ -24,9 +24,10 @@ one column for the settings, one line of status at the bottom.
   *Presets*, *Selection*, *Palette*, *Vectorize*, *Output*, *Quality*. A section
   you close stays closed for the session. Every parameter is one row: the name on
   the left, the exact value on the right, the slider under it. The edge between
-  the picture and the column drags, and the next start opens with the same width;
-  at a narrow width the values stay whole, and only a long name is shortened with
-  an ellipsis.
+  the picture and the column drags, a double click on that edge puts the width
+  back to the start value, and the next start opens with the same width; at a
+  narrow width the values stay whole, and only a long name is shortened with an
+  ellipsis.
 - **Status bar** — what just happened, the zoom, the time of the last render, and
   a reminder that nothing leaves the machine.
 - **Start screen** — one card that opens the first picture, or you drop it on the

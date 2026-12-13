@@ -264,6 +264,9 @@ pub struct EditorApp {
     /// Width of the right-hand column in points. The user drags it, and the
     /// next start opens with the same width.
     panel_width: f32,
+    /// Counts the resets of that width. egui keeps the dragged width per panel
+    /// id, so a reset opens the column under a fresh id.
+    panel_epoch: u32,
     /// The traced geometry, kept so a print export needs no second trace.
     layers: Vec<Layer>,
     /// 3D print: body thickness, printed size and the back of the model.
@@ -372,6 +375,7 @@ impl EditorApp {
             compare_side: false,
             batch: None,
             panel_width: crate::window::START_PANEL_WIDTH,
+            panel_epoch: 0,
             layers: Vec::new(),
             stl_thickness: crate::stl::DEFAULT_THICKNESS_MM,
             stl_width: crate::stl::DEFAULT_LONG_SIDE_MM,
@@ -2325,8 +2329,13 @@ impl EditorApp {
 
     fn side_panel(&mut self, ctx: &egui::Context) {
         // The column is the user's to size: the handle between picture and
-        // column drags, and the width stays for the next start.
-        let showed = egui::SidePanel::right("props")
+        // column drags, a double click on it puts the width back, and the width
+        // stays for the next start.
+        // egui keeps the dragged width of a panel under its id and does not let
+        // anyone write it, so the reset moves to a fresh id and the panel opens
+        // at its start width again.
+        let id = egui::Id::new(("props", self.panel_epoch));
+        let showed = egui::SidePanel::right(id)
             .resizable(true)
             .default_width(self.panel_width)
             .width_range(crate::window::MIN_PANEL_WIDTH..=crate::window::MAX_PANEL_WIDTH)
@@ -2412,8 +2421,16 @@ impl EditorApp {
         if hot {
             ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
         }
+        // A double click on the edge puts the column back to its start width,
+        // so nobody has to drag it back by eye.
+        let twice = ctx.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary));
+        let reset = twice && hot;
+        if reset {
+            self.panel_width = crate::window::START_PANEL_WIDTH;
+            self.panel_epoch = self.panel_epoch.wrapping_add(1);
+        }
         let dragged = showed.response.rect.width();
-        if dragged.is_finite() && (dragged - self.panel_width).abs() > 0.5 {
+        if !reset && dragged.is_finite() && (dragged - self.panel_width).abs() > 0.5 {
             self.panel_width = dragged.clamp(
                 crate::window::MIN_PANEL_WIDTH,
                 crate::window::MAX_PANEL_WIDTH,
@@ -5665,6 +5682,60 @@ mod tests {
         }];
         frame_texts(&mut app, &ctx, press);
         assert!(matches!(app.tool, Tool::Circle), "B picks the circle tool");
+    }
+
+    /// The x of the column's left edge, read from the line the panel draws
+    /// there every frame.
+    fn panel_edge(out: &egui::FullOutput) -> Option<f32> {
+        out.shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::LineSegment { points, .. } => {
+                    let (a, b) = (points[0], points[1]);
+                    let vertical = (a.x - b.x).abs() < 0.5 && (a.y - b.y).abs() > 100.0;
+                    vertical.then_some(a.x)
+                }
+                _ => None,
+            })
+            .fold(None, |best: Option<f32>, x| Some(best.map_or(x, |b| b.max(x))))
+    }
+
+    /// A double click on the edge of the properties column puts its width back.
+    #[test]
+    fn a_double_click_on_the_panel_edge_restores_the_start_width() {
+        let ctx = egui::Context::default();
+        let mut app = EditorApp::blank(&ctx);
+        app.restore_checked = true;
+        app.panel_width = 240.0;
+        let out = frame_full(&mut app, &ctx, Vec::new(), 0.0);
+        let edge = panel_edge(&out).expect("the column draws its edge");
+        let at = egui::pos2(edge, 400.0);
+        let press = |pressed: bool| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        };
+        frame_full(
+            &mut app,
+            &ctx,
+            vec![egui::Event::PointerMoved(at), press(true), press(false)],
+            0.10,
+        );
+        // The second click inside the double-click window is the double click.
+        frame_full(&mut app, &ctx, vec![press(true), press(false)], 0.20);
+        assert_eq!(
+            app.panel_width,
+            crate::window::START_PANEL_WIDTH,
+            "the width is back to the start"
+        );
+        let out = frame_full(&mut app, &ctx, Vec::new(), 0.30);
+        let now = panel_edge(&out).expect("the column draws its edge");
+        // The column is wider again, so its left edge moved further left.
+        assert!(
+            now < edge - 40.0,
+            "the column itself is back at the start width: {edge} -> {now}"
+        );
     }
 
     /// Split view is two panes, and a white line in the gap says so.
