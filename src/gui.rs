@@ -264,6 +264,8 @@ pub struct EditorApp {
     /// Width of the right-hand column in points. The user drags it, and the
     /// next start opens with the same width.
     panel_width: f32,
+    /// The sections of that column the user folded away, by title.
+    closed_sections: Vec<String>,
     /// Counts the resets of that width. egui keeps the dragged width per panel
     /// id, so a reset opens the column under a fresh id.
     panel_epoch: u32,
@@ -302,6 +304,11 @@ impl EditorApp {
     fn new(cc: &eframe::CreationContext<'_>, input: Option<PathBuf>, panel_width: f32) -> Self {
         let mut app = EditorApp::blank(&cc.egui_ctx);
         app.panel_width = panel_width;
+        // The sections the last start folded away stay folded, exactly like the
+        // width of the column.
+        let remembered = crate::window::load();
+        app.closed_sections = remembered.closed_sections;
+        app.seed_sections(&cc.egui_ctx);
         if let Some(path) = input {
             app.load(&path);
         }
@@ -375,6 +382,7 @@ impl EditorApp {
             compare_side: false,
             batch: None,
             panel_width: crate::window::START_PANEL_WIDTH,
+            closed_sections: Vec::new(),
             panel_epoch: 0,
             layers: Vec::new(),
             stl_thickness: crate::stl::DEFAULT_THICKNESS_MM,
@@ -1187,14 +1195,41 @@ impl EditorApp {
         self.note("The old session was dropped.");
     }
 
+    /// Write the folded sections into the window state of egui, before the first
+    /// frame draws them: a section with no state yet would open by itself.
+    fn seed_sections(&self, ctx: &egui::Context) {
+        for title in SECTION_TITLES {
+            let open = !self.closed_sections.iter().any(|name| name == title);
+            ctx.data_mut(|d| d.insert_temp(section_id(title), open));
+        }
+    }
+
+    /// The sections folded away right now. A section that was never drawn since
+    /// the start keeps what the last run remembered.
+    fn folded_now(&mut self, ctx: &egui::Context) -> Vec<String> {
+        for title in SECTION_TITLES {
+            match ctx.data(|d| d.get_temp::<bool>(section_id(title))) {
+                Some(false) => {
+                    if !self.closed_sections.iter().any(|name| name == title) {
+                        self.closed_sections.push(title.to_string());
+                    }
+                }
+                Some(true) => self.closed_sections.retain(|name| name != title),
+                None => {}
+            }
+        }
+        self.closed_sections.clone()
+    }
+
     /// Keep the shape of the window for the next start.
-    fn save_window(&self, ctx: &egui::Context) {
+    fn save_window(&mut self, ctx: &egui::Context) {
         let (inner, outer, maximized) = ctx.input(|i| {
             let v = i.viewport();
             (v.inner_rect, v.outer_rect, v.maximized)
         });
         let mut state = window_state(inner, outer, maximized, crate::window::load());
         state.panel_width = self.panel_width;
+        state.closed_sections = self.folded_now(ctx);
         crate::window::save(&state);
     }
 
@@ -4807,13 +4842,33 @@ fn draw_tool_icon(painter: &egui::Painter, rect: egui::Rect, icon: Icon, colour:
 /// A collapsible section: one row with a chevron and a small title, then the
 /// controls under it. The open state is remembered for the running window, so
 /// a user who folds a group away finds it folded the next time.
+/// Every section of the properties column, in the order it is drawn. The file
+/// that keeps the window keeps which of them are folded away.
+const SECTION_TITLES: [&str; 9] = [
+    "Start",
+    "Document",
+    "Presets",
+    "Selection",
+    "Palette",
+    "Vectorize",
+    "Output",
+    "3D print",
+    "Quality",
+];
+
+/// Where the open state of one section lives. The plain title, not a nested id,
+/// so the app can seed it at start and read it back when it saves the window.
+fn section_id(title: &str) -> egui::Id {
+    egui::Id::new(("panel-section", title))
+}
+
 fn section<R>(
     ui: &mut egui::Ui,
     title: &str,
     default_open: bool,
     add: impl FnOnce(&mut egui::Ui) -> R,
 ) -> Option<R> {
-    let id = ui.make_persistent_id(("section", title));
+    let id = section_id(title);
     let mut open: bool = ui.data(|d| d.get_temp(id)).unwrap_or(default_open);
     let width = ui.available_width();
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 32.0), egui::Sense::click());
@@ -5700,6 +5755,37 @@ mod tests {
             .fold(None, |best: Option<f32>, x| Some(best.map_or(x, |b| b.max(x))))
     }
 
+    /// A folded section stays folded after a restart.
+    #[test]
+    fn a_folded_section_comes_back_folded() {
+        let ctx = egui::Context::default();
+        let mut app = EditorApp::blank(&ctx);
+        app.restore_checked = true;
+        // Nothing is folded yet: every section starts as it is drawn.
+        assert!(app.folded_now(&ctx).is_empty());
+        // The user folds Quality away.
+        ctx.data_mut(|d| d.insert_temp(section_id("Quality"), false));
+        assert_eq!(app.folded_now(&ctx), vec!["Quality".to_string()]);
+        // The next start reads that from the window file and seeds it.
+        let next = egui::Context::default();
+        let mut again = EditorApp::blank(&next);
+        again.closed_sections = vec!["Quality".to_string()];
+        again.seed_sections(&next);
+        assert_eq!(
+            next.data(|d| d.get_temp::<bool>(section_id("Quality"))),
+            Some(false),
+            "Quality opens folded"
+        );
+        assert_eq!(
+            next.data(|d| d.get_temp::<bool>(section_id("Document"))),
+            Some(true),
+            "and the others open as usual"
+        );
+        // Opening it again takes it out of the list.
+        next.data_mut(|d| d.insert_temp(section_id("Quality"), true));
+        assert!(again.folded_now(&next).is_empty());
+    }
+
     /// A double click on the edge of the properties column puts its width back.
     #[test]
     fn a_double_click_on_the_panel_edge_restores_the_start_width() {
@@ -5878,6 +5964,7 @@ mod tests {
             y: Some(20.0),
             maximized: false,
             panel_width: crate::window::START_PANEL_WIDTH,
+            closed_sections: vec!["Quality".to_string()],
         };
         let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1920.0, 1040.0));
         let state = window_state(Some(screen), Some(screen), Some(true), previous);

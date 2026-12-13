@@ -22,7 +22,8 @@ one column for the settings, one line of status at the bottom.
   and its key (`Select (V)`).
 - **Properties panel** — collapsible sections in the order of the job: *Document*,
   *Presets*, *Selection*, *Palette*, *Vectorize*, *Output*, *Quality*. A section
-  you close stays closed for the session. Every parameter is one row: the name on
+  you close stays closed, also on the next start: the folded ones are kept in the
+  same small file as the window size. Every parameter is one row: the name on
   the left, the exact value on the right, the slider under it. The edge between
   the picture and the column drags, a double click on that edge puts the width
   back to the start value, and the next start opens with the same width; at a

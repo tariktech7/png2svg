@@ -33,6 +33,8 @@ pub struct WindowState {
     pub maximized: bool,
     /// Width of the right-hand column, dragged by the user.
     pub panel_width: f32,
+    /// The sections of that column the user folded away, by title.
+    pub closed_sections: Vec<String>,
 }
 
 impl Default for WindowState {
@@ -44,6 +46,7 @@ impl Default for WindowState {
             y: None,
             maximized: false,
             panel_width: START_PANEL_WIDTH,
+            closed_sections: Vec::new(),
         }
     }
 }
@@ -90,6 +93,21 @@ impl WindowState {
                         }
                     }
                 }
+                "closed" => {
+                    state.closed_sections = value
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|name| {
+                            !name.is_empty()
+                                && name.len() <= 40
+                                && name
+                                    .chars()
+                                    .all(|c| c.is_ascii_alphanumeric() || c == ' ' || c == '-')
+                        })
+                        .take(24)
+                        .map(str::to_string)
+                        .collect();
+                }
                 _ => {}
             }
         }
@@ -118,6 +136,9 @@ impl WindowState {
             "panel={}\n",
             self.panel_width.clamp(MIN_PANEL_WIDTH, MAX_PANEL_WIDTH).round() as i64
         ));
+        if !self.closed_sections.is_empty() {
+            text.push_str(&format!("closed={}\n", self.closed_sections.join(",")));
+        }
         text
     }
 
@@ -199,8 +220,28 @@ mod tests {
             y: Some(40.0),
             maximized: true,
             panel_width: 402.0,
+            closed_sections: vec!["Quality".to_string(), "3D print".to_string()],
         };
         assert_eq!(WindowState::parse(&state.to_text()), state);
+    }
+
+    #[test]
+    fn the_folded_sections_come_back_and_stay_sane() {
+        let state = WindowState {
+            closed_sections: vec!["Output".to_string(), "Quality".to_string()],
+            ..WindowState::default()
+        };
+        assert_eq!(
+            WindowState::parse(&state.to_text()).closed_sections,
+            state.closed_sections
+        );
+        // An older file without the key folds nothing away.
+        assert!(WindowState::parse("size=1000x700\n")
+            .closed_sections
+            .is_empty());
+        // Junk is dropped instead of opening a strange section later.
+        let odd = WindowState::parse("closed=Quality, ,<script>,Output\n");
+        assert_eq!(odd.closed_sections, vec!["Quality", "Output"]);
     }
 
     #[test]
@@ -259,6 +300,7 @@ mod tests {
             y: Some(16.0),
             maximized: false,
             panel_width: 320.0,
+            closed_sections: vec!["Palette".to_string()],
         };
         save_at(&file, &state).unwrap();
         assert_eq!(load_at(&file), state);
