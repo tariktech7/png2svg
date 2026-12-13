@@ -154,6 +154,8 @@ struct Built {
     vector_size: (usize, usize),
     quality: crate::quality::Report,
     ring_cache: crate::pipeline::RingCache,
+    /// The vector layers themselves, in the pixel size of `editor`.
+    layers: Vec<Layer>,
     ms: u128,
 }
 
@@ -262,6 +264,16 @@ pub struct EditorApp {
     /// Width of the right-hand column in points. The user drags it, and the
     /// next start opens with the same width.
     panel_width: f32,
+    /// The traced geometry, kept so a print export needs no second trace.
+    layers: Vec<Layer>,
+    /// 3D print: body thickness, printed size and the back of the model.
+    stl_thickness: f64,
+    stl_width: f64,
+    stl_height: f64,
+    /// Height follows the picture while this is on. It is on by default, so
+    /// nobody stretches a logo by accident.
+    stl_keep: bool,
+    stl_back: crate::stl::BackSide,
 }
 
 impl EditorApp {
@@ -341,6 +353,12 @@ impl EditorApp {
             compare_side: false,
             batch: None,
             panel_width: crate::window::START_PANEL_WIDTH,
+            layers: Vec::new(),
+            stl_thickness: crate::stl::DEFAULT_THICKNESS_MM,
+            stl_width: crate::stl::DEFAULT_LONG_SIDE_MM,
+            stl_height: crate::stl::DEFAULT_LONG_SIDE_MM,
+            stl_keep: true,
+            stl_back: crate::stl::BackSide::Flat,
         }
     }
 
@@ -426,6 +444,14 @@ impl EditorApp {
         self.vector_buf = built.vector_buf;
         self.vector_size = built.vector_size;
         self.quality = built.quality;
+        self.layers = built.layers;
+        // A new picture starts at its own proportions, not at the square the
+        // last one may have left behind.
+        if let Some(img) = &self.original {
+            let (w, h) = crate::stl::resolve_size(img.width, img.height, None, None);
+            self.stl_width = w;
+            self.stl_height = h;
+        }
         self.raster_tex = None;
         self.vector_tex = None;
         self.overlay_tex = None;
@@ -522,6 +548,7 @@ impl EditorApp {
             None => crate::quality::Report::default(),
         };
         crate::pipeline::timing("gui quality", t);
+        self.layers = layers;
         self.raster_tex = None;
         self.vector_tex = None;
         self.overlay_tex = None;
@@ -2338,6 +2365,7 @@ impl EditorApp {
                             self.palette_section(ui);
                             self.vectorize_section(ui);
                             self.output_section(ui);
+                            self.print_section(ui);
                             self.quality_section(ui);
                         }
                         ui.add_space(18.0);
@@ -2794,6 +2822,157 @@ impl EditorApp {
                 .color(FAINT),
             );
         });
+    }
+
+    /// The picture as a printable solid: one object, every colour area its own
+    /// raised surface.
+    fn print_section(&mut self, ui: &mut egui::Ui) {
+        section(ui, "3D print", true, |ui| {
+            let mut thickness = self.stl_thickness;
+            if slider_row(ui, "thickness", &mut thickness, 0.4, 10.0, 1, " mm") {
+                self.stl_thickness = thickness;
+            }
+
+            let mut width = self.stl_width;
+            if slider_row(ui, "width", &mut width, 10.0, 400.0, 1, " mm") {
+                self.stl_width = width;
+            }
+
+            if ui
+                .checkbox(
+                    &mut self.stl_keep,
+                    egui::RichText::new("Keep proportions").size(12.0),
+                )
+                .on_hover_text(
+                    "The height follows the picture. Clear the box to set width and height yourself, which stretches the result.",
+                )
+                .changed()
+                && self.stl_keep
+            {
+                // Back on: snap the height to the picture again.
+                let (_, h) = self.print_size();
+                self.stl_height = h;
+            }
+
+            if self.stl_keep {
+                let (_, h) = self.print_size();
+                stat_row(ui, "height", &format!("{:.1} mm", h), false);
+            } else {
+                let mut height = self.stl_height;
+                if slider_row(ui, "height", &mut height, 10.0, 400.0, 1, " mm") {
+                    self.stl_height = height;
+                }
+            }
+
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new("BACK").size(10.0).color(FAINT));
+            let current = match self.stl_back {
+                crate::stl::BackSide::Flat => 0,
+                crate::stl::BackSide::Mirror => 1,
+                crate::stl::BackSide::Through => 2,
+            };
+            if let Some(pick) = segmented(
+                ui,
+                &[
+                    ("Flat", "One colour on the back, like a plain plate"),
+                    ("Mirror", "The picture again on the back, readable from behind"),
+                    (
+                        "Through",
+                        "The picture straight through, so it reads the wrong way round from behind",
+                    ),
+                ],
+                current,
+            ) {
+                self.stl_back = match pick {
+                    0 => crate::stl::BackSide::Flat,
+                    1 => crate::stl::BackSide::Mirror,
+                    _ => crate::stl::BackSide::Through,
+                };
+            }
+
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(
+                    "One object. Every colour area rises one step (0.02 mm), so each one is its own surface in the slicer.",
+                )
+                .size(10.5)
+                .color(FAINT),
+            );
+            if ui
+                .add_enabled(
+                    self.editor.is_some(),
+                    egui::Button::new(egui::RichText::new("Export STL\u{2026}").size(12.5))
+                        .fill(CARD)
+                        .rounding(RADIUS)
+                        .min_size(egui::vec2(ui.available_width(), ROW)),
+                )
+                .on_hover_text("Write a printable model next to the picture")
+                .clicked()
+            {
+                self.export_stl();
+            }
+        });
+    }
+
+    /// The printed size in millimetres. While "keep proportions" is on, the
+    /// height follows the picture; otherwise both numbers are the user's.
+    fn print_size(&self) -> (f64, f64) {
+        if !self.stl_keep {
+            return (self.stl_width, self.stl_height);
+        }
+        let (w, h) = match (&self.editor, &self.original) {
+            (Some(ed), _) => (ed.width, ed.height),
+            (None, Some(img)) => (img.width, img.height),
+            (None, None) => return (self.stl_width, self.stl_height),
+        };
+        crate::stl::resolve_size(w, h, Some(self.stl_width), None)
+    }
+
+    /// Write the traced layers as an STL. The layers are already in the window,
+    /// so this needs no second trace.
+    fn export_stl(&mut self) {
+        let Some(ed) = &self.editor else { return };
+        let (w, h) = (ed.width, ed.height);
+        let stem = self
+            .input
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "png2svg".to_string());
+        let Some(path) = crate::dialog::save_stl(&format!("{}.stl", stem)) else {
+            return;
+        };
+        let (width_mm, height_mm) = self.print_size();
+        let options = crate::stl::Options {
+            width_mm,
+            height_mm,
+            thickness_mm: self.stl_thickness,
+            step_mm: crate::stl::DEFAULT_STEP_MM,
+            back: self.stl_back,
+        };
+        let outcome = crate::stl::build(&self.layers, w, h, &options).and_then(|(tris, report)| {
+            crate::stl::write(&path, &tris)
+                .map(|_| report)
+                .map_err(|e| format!("Cannot write {}: {}", path.display(), e))
+        });
+        match outcome {
+            Ok(report) => {
+                let name = path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                self.note(format!(
+                    "{} \u{00b7} {:.1} x {:.1} x {:.2} mm \u{00b7} {} triangles",
+                    name,
+                    report.width_mm,
+                    report.height_mm,
+                    report.total_mm(),
+                    report.triangles
+                ));
+            }
+            Err(message) => self.fail(message),
+        }
     }
 
     fn quality_section(&mut self, ui: &mut egui::Ui) {
@@ -4036,6 +4215,7 @@ fn build_document(
         vector_size: (q.width * vs, q.height * vs),
         quality,
         ring_cache,
+        layers,
         ms: started.elapsed().as_millis(),
     }
 }
@@ -5210,6 +5390,71 @@ mod tests {
         }];
         frame_texts(&mut app, &ctx, press);
         assert!(matches!(app.tool, Tool::Circle), "B picks the circle tool");
+    }
+
+    /// The window hands its own layers to the STL writer: no second trace, one
+    /// object, and a file a slicer can open.
+    #[test]
+    fn a_loaded_picture_becomes_one_stl_object() {
+        let bytes = std::fs::read("testdata/logo.png").expect("testdata/logo.png");
+        let img = crate::decode::decode_image(&bytes).expect("decode");
+        let built = build_document(&img, tuned_cfg(), 1, 0.0, 4, Some("logo.png"));
+        let mut app = EditorApp::blank(&egui::Context::default());
+        app.apply_built(built);
+        assert!(!app.layers.is_empty(), "the layers arrive with the document");
+
+        let (width_mm, height_mm) = app.print_size();
+        let options = crate::stl::Options {
+            width_mm,
+            height_mm,
+            thickness_mm: app.stl_thickness,
+            step_mm: crate::stl::DEFAULT_STEP_MM,
+            back: app.stl_back,
+        };
+        let ed = app.editor.as_ref().expect("editor");
+        let (tris, report) = crate::stl::build(&app.layers, ed.width, ed.height, &options)
+            .expect("the traced logo must become a solid");
+        assert_eq!(tris.len(), report.triangles);
+        assert!(report.triangles > 0, "a solid needs triangles");
+        assert!(
+            (report.width_mm - width_mm).abs() < 1e-9,
+            "the printed width is the one the panel shows"
+        );
+
+        let dir = std::env::temp_dir().join(format!("png2svg-gui-stl-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("logo.stl");
+        crate::stl::write(&path, &tris).unwrap();
+        let len = std::fs::metadata(&path).unwrap().len() as usize;
+        assert_eq!(len, 84 + tris.len() * 50, "a binary STL: header, count, faces");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The printed height follows the picture until the box is cleared.
+    #[test]
+    fn the_print_height_follows_the_picture_until_the_box_is_cleared() {
+        let ctx = egui::Context::default();
+        let mut app = EditorApp::blank(&ctx);
+        // 400 x 200 px: twice as wide as tall.
+        app.original = Some(Image {
+            width: 400,
+            height: 200,
+            pixels: vec![Rgba::new(0, 0, 0, 255); 400 * 200],
+        });
+        app.stl_keep = true;
+        app.stl_width = 80.0;
+        assert_eq!(
+            app.print_size(),
+            (80.0, 40.0),
+            "the height follows the picture, so nothing is stretched"
+        );
+        app.stl_keep = false;
+        app.stl_height = 60.0;
+        assert_eq!(
+            app.print_size(),
+            (80.0, 60.0),
+            "with the box cleared both numbers are the user's"
+        );
     }
 
     /// A window closed maximised must not come back 1920 wide in a 1280 screen.

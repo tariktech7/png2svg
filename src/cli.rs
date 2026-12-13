@@ -225,6 +225,14 @@ pub struct Config {
     pub flatness: f64,
     /// Explicit fill rule; `None` = evenodd on screen, nonzero in 3D.
     pub fill_rule: Option<crate::svg::FillRule>,
+    /// `--stl`: write a printable STL instead of an SVG.
+    pub stl: bool,
+    /// Body thickness of the print, in millimetres.
+    pub thickness_mm: f64,
+    /// What the back of the print looks like.
+    pub back: crate::stl::BackSide,
+    /// Height difference between two neighbouring colour areas, in millimetres.
+    pub step_mm: f64,
     // ===== END 3D target block =====
     pub kmeans: u32,
     /// Significant bits per RGB channel when forming regions (1..=8). Lower
@@ -309,6 +317,10 @@ impl Default for Config {
             nozzle_mm: DEFAULT_NOZZLE_MM,
             flatness: 0.0,
             fill_rule: None,
+            stl: false,
+            thickness_mm: crate::stl::DEFAULT_THICKNESS_MM,
+            back: crate::stl::BackSide::Flat,
+            step_mm: crate::stl::DEFAULT_STEP_MM,
             // ===== END 3D target block =====
             kmeans: 4,
             color_precision: 8,
@@ -669,6 +681,19 @@ PALETTE SELECTION:
         --fill-rule <nonzero|evenodd>
                              hole winding; 3d defaults to nonzero, screen
                              stays evenodd (default per target)
+        --stl                write a printable STL instead of an SVG: one
+                             object, a body of --thickness-mm, and every
+                             colour area raised by its own step so each one
+                             is its own surface in the slicer
+        --thickness-mm <F>   body thickness under the areas (default 3)
+        --step-mm <F>        height difference between two neighbouring
+                             areas (default 0.02)
+        --back <flat|mirror|through>
+                             the back of the print: flat = one colour,
+                             mirror = the picture again, readable from
+                             behind, through = the picture straight
+                             through, so it reads the wrong way round
+                             (default flat)
 
 PRESETS (named bundles of the flags above; every flag set explicitly wins):
         --preset <logo|icon|photo|scan|lineart>
@@ -782,6 +807,7 @@ EXAMPLES:
     png2svg scan.png --mode bw --threshold 140 --fg '#1b1b1b'
     png2svg icons/*.png --colors 4 --min-area 6 --json
     png2svg logo.png --target 3d --width-mm 60 -o logo-3d.svg
+    png2svg logo.png --stl --width-mm 80 --thickness-mm 3 -o logo.stl
     png2svg serve logo.png
 ",
         version = VERSION
@@ -1404,6 +1430,37 @@ pub fn parse(args: Vec<String>) -> Result<Config, CliError> {
                         )))
                     }
                 });
+            }
+            "--stl" => cfg.stl = true,
+            "--thickness-mm" | "--thickness" => {
+                let v: f64 = number!(f64);
+                if !v.is_finite() || v <= 0.0 {
+                    return Err(CliError::Message(
+                        "--thickness-mm must be a positive number of millimetres".into(),
+                    ));
+                }
+                cfg.thickness_mm = v;
+            }
+            "--step-mm" => {
+                let v: f64 = number!(f64);
+                if !v.is_finite() || v <= 0.0 {
+                    return Err(CliError::Message(
+                        "--step-mm must be a positive number of millimetres".into(),
+                    ));
+                }
+                cfg.step_mm = v;
+            }
+            "--back" => {
+                let v = value!().to_ascii_lowercase();
+                cfg.back = match crate::stl::BackSide::from_name(&v) {
+                    Some(b) => b,
+                    None => {
+                        return Err(CliError::Message(format!(
+                            "unknown --back '{}' (expected 'flat', 'mirror' or 'through')",
+                            v
+                        )))
+                    }
+                };
             }
             // ===== END 3D target block =====
             // Settings layer (A4, Phase B): resolved in the pre-scan above,

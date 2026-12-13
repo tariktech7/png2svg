@@ -171,6 +171,16 @@ pub fn save_svg(default_name: &str) -> Option<PathBuf> {
     )
 }
 
+/// Choose where a printable STL goes.
+pub fn save_stl(default_name: &str) -> Option<PathBuf> {
+    dialog(
+        true,
+        "Export STL",
+        "STL (*.stl)\0*.stl\0All files\0*.*\0\0",
+        default_name,
+    )
+}
+
 #[cfg(windows)]
 #[allow(unsafe_code)]
 fn dialog(save: bool, title: &str, filter: &str, default_name: &str) -> Option<PathBuf> {

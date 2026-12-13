@@ -30,6 +30,7 @@ mod quality;
 mod quantize;
 mod resample;
 mod server;
+mod stl;
 mod svg;
 mod threed;
 mod trace;
@@ -145,6 +146,9 @@ fn output_path_for(input: &Path, cfg: &Config) -> PathBuf {
     if let Some(o) = &cfg.output {
         return o.clone();
     }
+    if cfg.stl {
+        return input.with_extension("stl");
+    }
     input.with_extension("svg")
 }
 
@@ -193,7 +197,25 @@ fn convert(input: &Path, cfg: &Config) -> Result<Report, String> {
     // reversed for nonzero, open/self-intersecting rings refused), so it needs
     // the layer vector, not just the document. stdout keeps its contract (one
     // machine-readable line per file); the 3D summary goes to stderr.
-    let (document, layers, threed_summary) = if cfg.is_3d() {
+    let (document, layers, threed_summary, printed) = if cfg.stl {
+        // A printable solid: the same layers, extruded into one object.
+        let layers = pipeline::build_layers_from(&q.labels, &q.palette, q.width, q.height, &cfg);
+        let (width_mm, height_mm) = stl::resolve_size(q.width, q.height, cfg.width_mm, cfg.height_mm);
+        let options = stl::Options {
+            width_mm,
+            height_mm,
+            thickness_mm: cfg.thickness_mm,
+            step_mm: cfg.step_mm,
+            back: cfg.back,
+        };
+        let (tris, report) = stl::build(&layers, q.width, q.height, &options)?;
+        (
+            None,
+            layers,
+            Some(report.report_lines()),
+            Some(stl::encode(&tris)),
+        )
+    } else if cfg.is_3d() {
         let mut layers =
             pipeline::build_layers_from(&q.labels, &q.palette, q.width, q.height, &cfg);
         let (document, report) = threed::render_document(
@@ -204,10 +226,10 @@ fn convert(input: &Path, cfg: &Config) -> Result<Report, String> {
             Some(&title),
         )
         .map_err(|e| e.to_string())?;
-        (document, layers, Some(report.report_lines()))
+        (Some(document), layers, Some(report.report_lines()), None)
     } else {
         let (document, layers) = pipeline::render(&q, &cfg, Some(&title));
-        (document, layers, None)
+        (Some(document), layers, None, None)
     };
 
     let out_path = output_path_for(input, &cfg);
@@ -217,7 +239,13 @@ fn convert(input: &Path, cfg: &Config) -> Result<Report, String> {
                 .map_err(|e| format!("cannot create {}: {}", parent.display(), e))?;
         }
     }
-    fs::write(&out_path, document.as_bytes())
+    let payload: &[u8] = match (&document, &printed) {
+        (Some(doc), _) => doc.as_bytes(),
+        (None, Some(bytes)) => bytes,
+        // One of the two is always set: every branch above fills one.
+        (None, None) => b"",
+    };
+    fs::write(&out_path, payload)
         .map_err(|e| format!("cannot write {}: {}", out_path.display(), e))?;
 
     let (shapes, points) = pipeline::geometry_counts(&layers);
@@ -257,7 +285,7 @@ fn convert(input: &Path, cfg: &Config) -> Result<Report, String> {
         shapes,
         points,
         input_bytes: bytes.len() as u64,
-        output_bytes: document.len() as u64,
+        output_bytes: payload.len() as u64,
         millis: started.elapsed().as_millis(),
         mean_kink: geo.mean_kink_deg,
         worst_kink: geo.worst_kink_deg,

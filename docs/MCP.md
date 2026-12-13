@@ -43,12 +43,35 @@ palette; never return SVG text, return the path; check `crossings` and
 | `vectorize` | The default. Inspects the image, picks palette size, denoise and trace resolution, converts, measures the result, retries once if the geometry is defective. Returns a short summary and the output path. |
 | `inspect_image` | Reports size, format, colour count, style, transparency, saturation, edge density and suggested settings, without converting. |
 | `refine` | Converts again with a few fields changed and keeps the rest (e.g. `colours: 8` after the user says "fewer colours"). |
+| `make_stl` | Converts straight into a printable binary STL: one object, a body of `thicknessMm`, and every colour area raised 0.02 mm more than the one before, so each area keeps its own surface and colour in the slicer. `back: "mirror"` repeats the picture so it reads correctly from behind, `through` passes it through, `flat` (default) leaves one colour on the back. |
 
 Main arguments of `vectorize` and `refine`: `path`, `output`, `colours`,
 `denoise`, `upscale`, `minArea`, `despeckle`, `clean`, `preset`, `fit`,
 `detail`, `badge`, `palette`, `removeBackground`, `corner`, `splice`,
 `fitError`, `length`, `notes` (the user's own words; keywords are mapped to
 settings).
+
+## Recipe for a 3D print
+
+```
+make_stl { path: "logo.png", widthMm: 80, thicknessMm: 3, badge: true, back: "mirror" }
+```
+
+One call, one file. `widthMm` alone keeps the picture in proportion and the
+height follows; give `widthMm` and `heightMm` together only when the user
+really wants the model stretched. The answer is three lines:
+
+```
+ok C:/work/logo.stl
+size 80 x 80 x 3.16 mm · 5748 triangles · 281 KB
+print: one object · mirror back · body 3 mm · every colour area raised 0.02 mm, so each one is its own surface
+```
+
+The height in the answer is the body plus the relief, so a 3 mm body with six
+colour areas measures a little over 3 mm. Palette and trace settings come from
+the same autopilot as `vectorize`, so a logo wants `badge: true` or a real
+`palette`. The CLI path is `png2svg convert logo.png --stl --width-mm 80
+--thickness-mm 3 --back mirror -o logo.stl`.
 
 ## Recipe for a crest, badge or logo
 
@@ -78,6 +101,6 @@ the pixels differ from the source (a thin band along the edges only).
 ## Tests
 
 ```
-node mcp/test.js            # 37 checks, spawns the real server
+node mcp/test.js            # 46 checks, spawns the real server
 node mcp/test.js image.png  # same, on your own picture
 ```
