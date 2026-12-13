@@ -3567,6 +3567,20 @@ impl EditorApp {
                     self.paint_pane(ui, left, left_img, self.view, caption);
                 }
 
+                if side {
+                    // A white line in the gap, so the eye reads two panes and
+                    // not one picture that stops in the middle.
+                    let x = full.center().x;
+                    ui.painter_at(full).rect_filled(
+                        egui::Rect::from_min_max(
+                            egui::pos2(x - 1.0, full.min.y),
+                            egui::pos2(x + 1.0, full.max.y),
+                        ),
+                        0.0f32,
+                        egui::Color32::from_rgba_unmultiplied(255, 255, 255, 120),
+                    );
+                }
+
                 if wipe {
                     let painter = ui.painter_at(full);
                     painter.rect_filled(
@@ -5651,6 +5665,41 @@ mod tests {
         }];
         frame_texts(&mut app, &ctx, press);
         assert!(matches!(app.tool, Tool::Circle), "B picks the circle tool");
+    }
+
+    /// Split view is two panes, and a white line in the gap says so.
+    #[test]
+    fn split_view_draws_a_white_line_between_the_panes() {
+        let bytes = std::fs::read("testdata/logo.png").expect("testdata/logo.png");
+        let img = crate::decode::decode_image(&bytes).expect("decode");
+        let built = build_document(&img, tuned_cfg(), 1, 0.0, 4, Some("logo.png"));
+        let ctx = egui::Context::default();
+        let mut app = EditorApp::blank(&ctx);
+        app.restore_checked = true;
+        app.apply_built(built);
+        app.compare = true;
+        app.compare_side = true;
+        let out = frame_full(&mut app, &ctx, Vec::new(), 0.0);
+        let lines: Vec<f32> = out
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(r) => {
+                    let light = r.fill.r() >= 60
+                        && r.fill.r() == r.fill.g()
+                        && r.fill.g() == r.fill.b();
+                    let stands = r.rect.width() <= 3.0 && r.rect.height() > 200.0;
+                    (light && stands).then_some(r.rect.center().x)
+                }
+                _ => None,
+            })
+            .collect();
+        // The stage sits between the tool rail and the side panel, so the line
+        // is the one standing in the middle of it.
+        assert!(
+            lines.iter().any(|x| *x > 100.0 && *x < 960.0),
+            "a white line between the two panes: {lines:?}"
+        );
     }
 
     /// The preview opens with the model the panel describes and draws it.
