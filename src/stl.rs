@@ -629,7 +629,9 @@ fn ear_clip(mut poly: Vec<P>, out: &mut Vec<[P; 3]>) {
 
 // ----------------------------------------------------------------------- mesh --
 
-type Triangle = [[f64; 3]; 3];
+/// One triangle of the mesh: three corners in millimetres, x and y on the bed,
+/// z up.
+pub type Triangle = [[f64; 3]; 3];
 
 #[derive(Default)]
 struct Mesh {
@@ -772,6 +774,22 @@ pub const DEFAULT_LONG_SIDE_MM: f64 = 100.0;
 ///
 /// `layers` are the SVG layers of the picture; `w` and `h` are its pixel size.
 pub fn build(layers: &[Layer], w: usize, h: usize, o: &Options) -> Result<(Vec<Triangle>, Report), String> {
+    build_coloured(layers, w, h, o).map(|(tris, _, report)| (tris, report))
+}
+
+/// The same model, with the colour of every triangle.
+///
+/// An STL carries no colour, but a picture does: the preview paints each area
+/// with its own palette colour, so the print looks like the print and not like
+/// a blank plate. The body under the areas is a neutral grey.
+pub fn build_coloured(
+    layers: &[Layer],
+    w: usize,
+    h: usize,
+    o: &Options,
+) -> Result<(Vec<Triangle>, Vec<[u8; 3]>, Report), String> {
+    /// The body: a light grey, like the filament most people have.
+    const BODY: [u8; 3] = [214, 212, 206];
     if w == 0 || h == 0 {
         return Err("the picture has no pixels".to_string());
     }
@@ -810,6 +828,7 @@ pub fn build(layers: &[Layer], w: usize, h: usize, o: &Options) -> Result<(Vec<T
     let mut mesh = Mesh::default();
     // Plate: the whole picture, so separate letters stay one object.
     mesh.box_up(0.0, 0.0, o.width_mm, o.height_mm, 0.0, o.thickness_mm);
+    let mut colours: Vec<[u8; 3]> = vec![BODY; mesh.tris.len()];
 
     let started = std::time::Instant::now();
     let mut cap_time = std::time::Duration::ZERO;
@@ -886,11 +905,13 @@ pub fn build(layers: &[Layer], w: usize, h: usize, o: &Options) -> Result<(Vec<T
         } else {
             o.thickness_mm
         };
+        let tint = [layer.color.r, layer.color.g, layer.color.b];
         mesh.cap(&caps, top, true);
         mesh.cap(&caps, low, false);
         for (r, &hole) in rings.iter().zip(holes.iter()) {
             mesh.wall(r, low, top, hole);
         }
+        colours.resize(mesh.tris.len(), tint);
         // Back: nothing, the same picture again, or the same picture straight
         // through.
         match o.back {
@@ -904,11 +925,13 @@ pub fn build(layers: &[Layer], w: usize, h: usize, o: &Options) -> Result<(Vec<T
                 // Mirroring does not change which ring is a hole.
                 let back_caps = triangulate(&back_rings, &holes);
                 let low = -step;
+                let tint = [layer.color.r, layer.color.g, layer.color.b];
                 mesh.cap(&back_caps, low, false);
                 mesh.cap(&back_caps, 0.0, true);
                 for (r, &hole) in back_rings.iter().zip(holes.iter()) {
                     mesh.wall(r, low, 0.0, hole);
                 }
+                colours.resize(mesh.tris.len(), tint);
             }
             // Already one closed tube from `low` to `top`.
             BackSide::Through => {}
@@ -940,7 +963,8 @@ pub fn build(layers: &[Layer], w: usize, h: usize, o: &Options) -> Result<(Vec<T
     if mesh.tris.is_empty() {
         return Err("nothing to print: every area was empty".to_string());
     }
-    Ok((mesh.tris, report))
+    colours.resize(mesh.tris.len(), BODY);
+    Ok((mesh.tris, colours, report))
 }
 
 /// Write a binary STL. A slicer reads it as one object with several surfaces.

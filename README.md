@@ -66,7 +66,7 @@ produce a thousand tiny polygons. png2svg is a single Windows program that:
 | **Quality report** | *Quality* in the side panel measures how far the SVG strays from the picture: mean difference (`0` to `255`), the share of pixels that are clearly off, and the six worst 24 px cells. Click one of them and the view jumps to that place, at 3× or closer. |
 | **Clean up slivers** | `--despeckle N` absorbs colour islands of up to N pixels into the neighbouring colour before tracing, so no microscopic areas survive. |
 | **Drop the background** | `--remove-background` makes every area that touches the image edge transparent. The white *inside* a logo (letters, inner frame) stays, and so does a frame or outline around the picture — it only *surrounds* the picture instead of filling it. |
-| **3D print** | *3D print* in the side panel writes an STL for the printer: thickness, width and height, and what the back looks like — flat, mirrored, or straight through. Every colour area rises one step (0.02 mm), so the slicer treats each one as its own surface while the whole piece stays one solid object. |
+| **3D print** | *3D print* in the side panel writes an STL for the printer: thickness, width and height, and what the back looks like — flat, mirrored, or straight through. Every colour area rises one step (0.02 mm), so the slicer treats each one as its own surface while the whole piece stays one solid object. *Preview* opens the model in a 3D view in the picture's own colours: drag to turn it, scroll to zoom, *Reset view* to start again. |
 | **Export** | `Ctrl+S`, or *Save as…* for a chosen path. |
 | **Batch** | *File → Batch convert…* asks for pictures (Ctrl+A takes a whole folder) and converts them all with the settings in the window (palette, curves, trace factor, blur). One file per frame, so the window stays alive: a progress bar, the name of the current picture and a line per file with time and size. Each SVG goes next to its image, and a picture that already has one is skipped until *Replace SVG files that already exist* is on. |
 | **Project file** | *File → Save project…* writes the working state to one `.pspj` file: the label map, the palette, the settings and the path of the picture. *Open project…* puts it back, merges and all. The label map is run-length encoded, so a 400×400 session is a few kB. |
@@ -145,7 +145,8 @@ editor empty.
 ## Print it in 3D
 
 `--stl` writes the same picture as a printable model instead of an SVG. The
-window does it too: *3D print* in the side panel, then *Export STL…*.
+window does it too: *3D print* in the side panel, then *Preview* to look at the
+model or *Export STL…* to write it.
 
 ```bash
 png2svg convert logo.png --stl --width-mm 80 --thickness-mm 3 -o logo.stl

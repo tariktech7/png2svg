@@ -274,6 +274,25 @@ pub struct EditorApp {
     /// nobody stretches a logo by accident.
     stl_keep: bool,
     stl_back: crate::stl::BackSide,
+    /// The print preview, while its window is open.
+    preview: Option<Preview>,
+}
+
+/// The print preview window: the mesh it shows, where the camera stands and the
+/// picture drawn for that camera.
+struct Preview {
+    view: crate::view3d::View,
+    tris: Vec<crate::stl::Triangle>,
+    /// One colour per triangle: the picture in its own colours.
+    colours: Vec<[u8; 3]>,
+    report: crate::stl::Report,
+    /// Why the model could not be built, if it could not.
+    error: Option<String>,
+    /// The settings and the picture the mesh was built from.
+    mesh_key: u64,
+    /// The camera and size the last image was drawn for.
+    image_key: u64,
+    tex: Option<egui::TextureHandle>,
 }
 
 impl EditorApp {
@@ -359,6 +378,7 @@ impl EditorApp {
             stl_height: crate::stl::DEFAULT_LONG_SIDE_MM,
             stl_keep: true,
             stl_back: crate::stl::BackSide::Flat,
+            preview: None,
         }
     }
 
@@ -2898,20 +2918,107 @@ impl EditorApp {
                 .size(10.5)
                 .color(FAINT),
             );
-            if ui
-                .add_enabled(
-                    self.editor.is_some(),
-                    egui::Button::new(egui::RichText::new("Export STL\u{2026}").size(12.5))
-                        .fill(CARD)
-                        .rounding(RADIUS)
-                        .min_size(egui::vec2(ui.available_width(), ROW)),
-                )
-                .on_hover_text("Write a printable model next to the picture")
-                .clicked()
-            {
+            let ready = self.editor.is_some();
+            let mut look = false;
+            let mut write = false;
+            ui.horizontal(|ui| {
+                let half = ((ui.available_width() - 6.0) * 0.5).max(60.0);
+                look = ui
+                    .add_enabled(
+                        ready,
+                        egui::Button::new(egui::RichText::new("Preview").size(12.5))
+                            .fill(CARD)
+                            .rounding(RADIUS)
+                            .min_size(egui::vec2(half, ROW)),
+                    )
+                    .on_hover_text("Look at the model: drag to turn it, scroll to zoom")
+                    .clicked();
+                write = ui
+                    .add_enabled(
+                        ready,
+                        egui::Button::new(egui::RichText::new("Export STL\u{2026}").size(12.5))
+                            .fill(CARD)
+                            .rounding(RADIUS)
+                            .min_size(egui::vec2(ui.available_width(), ROW)),
+                    )
+                    .on_hover_text("Write a printable model next to the picture")
+                    .clicked();
+            });
+            if look {
+                self.open_preview();
+            }
+            if write {
                 self.export_stl();
             }
         });
+    }
+
+    /// The settings and the picture the printed model is built from, as one
+    /// number: the preview rebuilds only when it changes.
+    fn preview_mesh_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.stl_thickness.to_bits().hash(&mut h);
+        self.stl_width.to_bits().hash(&mut h);
+        self.stl_height.to_bits().hash(&mut h);
+        self.stl_keep.hash(&mut h);
+        let (w, hh) = self.print_size();
+        w.to_bits().hash(&mut h);
+        hh.to_bits().hash(&mut h);
+        (self.stl_back as u8).hash(&mut h);
+        self.layers.len().hash(&mut h);
+        for layer in &self.layers {
+            layer.rings.len().hash(&mut h);
+        }
+        h.finish()
+    }
+
+    /// Open the preview with the model the panel describes right now.
+    fn open_preview(&mut self) {
+        self.preview = Some(Preview {
+            view: crate::view3d::View::default(),
+            tris: Vec::new(),
+            colours: Vec::new(),
+            report: crate::stl::Report::default(),
+            error: None,
+            mesh_key: 0,
+            image_key: 0,
+            tex: None,
+        });
+        self.rebuild_preview();
+    }
+
+    /// Build the mesh the preview shows. The layers are already in the window,
+    /// so this is the same work as the export, without writing a file.
+    fn rebuild_preview(&mut self) {
+        let Some(ed) = &self.editor else { return };
+        let (w, h) = (ed.width, ed.height);
+        let (width_mm, height_mm) = self.print_size();
+        let options = crate::stl::Options {
+            width_mm,
+            height_mm,
+            thickness_mm: self.stl_thickness,
+            step_mm: crate::stl::DEFAULT_STEP_MM,
+            back: self.stl_back,
+        };
+        let key = self.preview_mesh_key();
+        let built = crate::stl::build_coloured(&self.layers, w, h, &options);
+        let Some(p) = self.preview.as_mut() else { return };
+        p.mesh_key = key;
+        p.image_key = 0;
+        match built {
+            Ok((tris, colours, report)) => {
+                p.tris = tris;
+                p.colours = colours;
+                p.report = report;
+                p.error = None;
+            }
+            Err(message) => {
+                p.tris.clear();
+                p.colours.clear();
+                p.error = Some(message);
+            }
+        }
     }
 
     /// The printed size in millimetres. While "keep proportions" is on, the
@@ -2972,6 +3079,138 @@ impl EditorApp {
                 ));
             }
             Err(message) => self.fail(message),
+        }
+    }
+
+    /// The print in a 3D space: drag to turn it, scroll to zoom.
+    fn preview_window(&mut self, ctx: &egui::Context) {
+        if self.preview.is_none() {
+            return;
+        }
+        // The panel may have changed since the window opened.
+        if self.preview.as_ref().map(|p| p.mesh_key) != Some(self.preview_mesh_key()) {
+            self.rebuild_preview();
+        }
+        let Some(p) = self.preview.as_mut() else { return };
+        let mut open = true;
+        let mut reset = false;
+        let screen = ctx.screen_rect();
+        egui::Window::new("3D preview")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(720.0)
+            .default_height(560.0)
+            .min_width(360.0)
+            .min_height(300.0)
+            .default_pos(egui::pos2(
+                (screen.width() - 740.0) / 2.0,
+                (screen.height() - 600.0) / 2.0,
+            ))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if let Some(e) = &p.error {
+                        ui.label(egui::RichText::new(e).size(11.5).color(WARN));
+                    } else {
+                        ui.label(
+                            egui::RichText::new("drag to turn \u{00b7} scroll to zoom")
+                                .size(11.0)
+                                .color(DIM),
+                        );
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Reset view").clicked() {
+                            reset = true;
+                        }
+                        if !p.tris.is_empty() {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{:.1} \u{00d7} {:.1} \u{00d7} {:.2} mm \u{00b7} {} triangles",
+                                    p.report.width_mm,
+                                    p.report.height_mm,
+                                    p.report.total_mm(),
+                                    p.tris.len()
+                                ))
+                                .size(11.0)
+                                .color(DIM),
+                            );
+                        }
+                    });
+                });
+                if p.error.is_some() {
+                    return;
+                }
+                ui.add_space(4.0);
+                // An auto-sizing window reports no limit on its first frame, so
+                // the picture gets a sensible size instead of a huge one.
+                let room = ui.available_size();
+                let size = egui::vec2(
+                    if room.x.is_finite() {
+                        room.x.clamp(240.0, 1600.0)
+                    } else {
+                        700.0
+                    },
+                    if room.y.is_finite() {
+                        room.y.clamp(200.0, 1200.0)
+                    } else {
+                        460.0
+                    },
+                );
+                let (rect, response) =
+                    ui.allocate_exact_size(size, egui::Sense::click_and_drag());
+                if response.dragged() {
+                    let d = response.drag_delta();
+                    p.view.orbit(d.x, d.y);
+                    p.image_key = 0;
+                }
+                if response.hovered() {
+                    let scroll = ui.input(|i| i.raw_scroll_delta.y);
+                    if scroll != 0.0 {
+                        p.view.wheel(scroll);
+                        p.image_key = 0;
+                    }
+                    ui.ctx().set_cursor_icon(if response.dragged() {
+                        egui::CursorIcon::Grabbing
+                    } else {
+                        egui::CursorIcon::Grab
+                    });
+                }
+                let px = [
+                    (rect.width() as usize).clamp(80, 1600),
+                    (rect.height() as usize).clamp(80, 1200),
+                ];
+                let key = view_key(&p.view, px, p.tris.len());
+                if p.tex.is_none() || p.image_key != key {
+                    let frame =
+                        crate::view3d::render(&p.tris, &p.colours, &p.view, px[0], px[1]);
+                    let image = egui::ColorImage::from_rgba_unmultiplied(
+                        [frame.width, frame.height],
+                        &frame.rgba,
+                    );
+                    p.tex = Some(ui.ctx().load_texture(
+                        "view3d",
+                        image,
+                        egui::TextureOptions::LINEAR,
+                    ));
+                    p.image_key = key;
+                }
+                if let Some(tex) = &p.tex {
+                    ui.painter().image(
+                        tex.id(),
+                        rect,
+                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                        egui::Color32::WHITE,
+                    );
+                }
+            });
+        if reset {
+            if let Some(p) = self.preview.as_mut() {
+                p.view.reset();
+                p.image_key = 0;
+            }
+        }
+        if !open {
+            self.preview = None;
         }
     }
 
@@ -3990,6 +4229,14 @@ impl EditorApp {
     fn frame(&mut self, ctx: &egui::Context) {
         self.poll_load(ctx);
         self.shot_tick(ctx);
+        // Dev hook: `PNG2SVG_SHOT_PREVIEW=1` opens the preview, so a screenshot
+        // can show it without a click.
+        if self.preview.is_none()
+            && self.editor.is_some()
+            && std::env::var_os("PNG2SVG_SHOT_PREVIEW").is_some()
+        {
+            self.open_preview();
+        }
         let title = match &self.input {
             Some(path) => format!(
                 "{} \u{2014} png2svg",
@@ -4038,6 +4285,7 @@ impl EditorApp {
         self.side_panel(ctx);
         self.canvas(ctx);
         self.batch_window(ctx);
+        self.preview_window(ctx);
         self.update_banner(ctx);
         self.help_window(ctx);
         self.about_window(ctx);
@@ -4117,6 +4365,19 @@ fn pan_to_centre(pane: egui::Vec2, spot: (f32, f32), zoom: f32) -> egui::Vec2 {
 }
 
 /// Write a screenshot as an uncompressed 24-bit BMP.
+/// The camera, the image size and the model, as one number: the preview draws
+/// a new picture only when it changes.
+fn view_key(view: &crate::view3d::View, px: [usize; 2], tris: usize) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    view.yaw.to_bits().hash(&mut h);
+    view.pitch.to_bits().hash(&mut h);
+    view.zoom.to_bits().hash(&mut h);
+    px.hash(&mut h);
+    tris.hash(&mut h);
+    h.finish()
+}
+
 fn write_bmp(path: &std::path::Path, image: &egui::ColorImage) -> std::io::Result<()> {
     let (w, h) = (image.size[0], image.size[1]);
     let row = w * 3;
@@ -5390,6 +5651,36 @@ mod tests {
         }];
         frame_texts(&mut app, &ctx, press);
         assert!(matches!(app.tool, Tool::Circle), "B picks the circle tool");
+    }
+
+    /// The preview opens with the model the panel describes and draws it.
+    #[test]
+    fn the_preview_window_draws_the_print() {
+        let bytes = std::fs::read("testdata/logo.png").expect("testdata/logo.png");
+        let img = crate::decode::decode_image(&bytes).expect("decode");
+        let built = build_document(&img, tuned_cfg(), 1, 0.0, 4, Some("logo.png"));
+        let ctx = egui::Context::default();
+        let mut app = EditorApp::blank(&ctx);
+        app.restore_checked = true;
+        app.apply_built(built);
+        app.open_preview();
+        let p = app.preview.as_ref().expect("the preview is open");
+        assert!(!p.tris.is_empty(), "the solid is built: {:?}", p.error);
+        assert!(p.error.is_none(), "{:?}", p.error);
+        // The first frame sizes the window; the second is what the user sees.
+        frame_texts(&mut app, &ctx, Vec::new());
+        let texts = frame_texts(&mut app, &ctx, Vec::new());
+        let says = |want: &str| texts.iter().any(|t| t.contains(want));
+        assert!(says("3D preview"), "{texts:?}");
+        assert!(says("drag to turn"), "{texts:?}");
+        let p = app.preview.as_ref().unwrap();
+        assert!(p.tex.is_some(), "the model is drawn into a texture");
+        // A turn draws a new picture instead of showing the old one.
+        let before = p.image_key;
+        app.preview.as_mut().unwrap().view.orbit(70.0, 20.0);
+        frame_texts(&mut app, &ctx, Vec::new());
+        let p = app.preview.as_ref().unwrap();
+        assert_ne!(p.image_key, before, "a turn redraws the model");
     }
 
     /// The window hands its own layers to the STL writer: no second trace, one

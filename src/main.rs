@@ -35,6 +35,7 @@ mod svg;
 mod threed;
 mod trace;
 mod update;
+mod view3d;
 
 use std::fs;
 use std::path::{Path, PathBuf};
