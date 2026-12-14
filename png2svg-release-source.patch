@@ -1,0 +1,1161 @@
+diff --git a/installer/Cargo.lock b/installer/Cargo.lock
+index 638a730..c1264ca 100644
+--- a/installer/Cargo.lock
++++ b/installer/Cargo.lock
+@@ -4,4 +4,4 @@ version = 4
+ 
+ [[package]]
+ name = "png2svg-setup"
+-version = "1.3.1"
++version = "1.11.1"
+diff --git a/installer/Cargo.toml b/installer/Cargo.toml
+index 54d5bb9..e3c5c0d 100644
+--- a/installer/Cargo.toml
++++ b/installer/Cargo.toml
+@@ -1,6 +1,6 @@
+ [package]
+ name = "png2svg-setup"
+-version = "1.3.1"
++version = "1.11.1"
+ edition = "2021"
+ description = "Installer for png2svg"
+ license = "MIT"
+diff --git a/integrations/mcp/server.js b/integrations/mcp/server.js
+new file mode 100644
+index 0000000..45a5582
+--- /dev/null
++++ b/integrations/mcp/server.js
+@@ -0,0 +1,211 @@
++'use strict';
++
++const { execFile } = require('node:child_process');
++const { constants, existsSync } = require('node:fs');
++const fs = require('node:fs/promises');
++const path = require('node:path');
++const readline = require('node:readline');
++const { promisify } = require('node:util');
++
++const run = promisify(execFile);
++const filename = process.platform === 'win32' ? 'png2svg.exe' : 'png2svg';
++const candidates = [
++  path.resolve(__dirname, '..', filename),
++  path.resolve(__dirname, '..', '..', 'target', 'release', filename),
++];
++const binary = process.env.PNG2SVG_BIN
++  ? path.resolve(process.env.PNG2SVG_BIN)
++  : candidates.find(p => existsSync(p)) || filename;
++const supported = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
++const str = description => ({ type: 'string', description, minLength: 1 });
++const number = (minimum, maximum) => ({ type: 'number', minimum, maximum });
++const integer = (minimum, maximum) => ({ type: 'integer', minimum, maximum });
++const choice = (...values) => ({ type: 'string', enum: values });
++const source = { path: str('Absolute path to a local PNG or JPEG file.') };
++const shared = {
++  ...source,
++  output: str('Absolute output path. Defaults to the input name with a new extension. Existing files are not replaced.'),
++  palette: { type: 'array', minItems: 2, maxItems: 254, items: { type: 'string', pattern: '^#[a-fA-F0-9]{6}$' } },
++  badge: { type: 'boolean' },
++  removeBackground: { type: 'boolean' },
++  denoise: number(0, 4),
++  upscale: integer(1, 4),
++  minArea: number(0, 1_000_000),
++  despeckle: integer(0, 1_000_000),
++  corner: number(0, 180),
++  splice: number(0, 180),
++  fitError: number(0.01, 100),
++  length: number(0.01, 100),
++  fit: choice('spline', 'polygon'),
++};
++const svg = { ...shared, colours: integer(2, 254), preset: choice('logo', 'icon', 'photo', 'scan', 'lineart') };
++const tools = [
++  ['inspect_image', 'Inspect a local PNG/JPEG and suggest conversion settings. Writes nothing.', source],
++  ['vectorize', 'Convert a local PNG/JPEG to editable SVG. Chooses settings from image stats unless supplied.', svg],
++  ['refine', 'Convert to a new SVG with explicit adjustments. Repeat any non-default settings you want to keep.', svg],
++  ['make_stl', 'Create an STL or a multicolour 3MF directly from a local PNG/JPEG. Specify the width in mm if known.', {
++    ...shared,
++    format: choice('stl', '3mf'),
++    widthMm: number(0.01, 5000),
++    heightMm: number(0.01, 5000),
++    thicknessMm: number(0.4, 10),
++    back: choice('flat', 'mirror', 'through'),
++  }],
++].map(([name, description, properties]) => ({
++  name, description, inputSchema: { type: 'object', properties, required: ['path'], additionalProperties: false },
++}));
++
++function validate(value, schema) {
++  switch (schema.type) {
++    case 'object':
++      if (!value || Array.isArray(value) || typeof value !== 'object') return false;
++      return schema.required.every(k => Object.hasOwn(value, k)) && Object.entries(value)
++        .every(([k, v]) => Object.hasOwn(schema.properties, k) && validate(v, schema.properties[k]));
++    case 'string':
++      return typeof value === 'string' && !value.includes('\0') &&
++        (!schema.minLength || value.length >= schema.minLength) &&
++        (!schema.enum || schema.enum.includes(value)) &&
++        (!schema.pattern || new RegExp(schema.pattern).test(value));
++    case 'array':
++      return Array.isArray(value) && value.length >= schema.minItems && value.length <= schema.maxItems &&
++        value.every(v => validate(v, schema.items));
++    case 'boolean':
++      return typeof value === 'boolean';
++    case 'integer':
++    case 'number':
++      return Number.isFinite(value) && (schema.type !== 'integer' || Number.isInteger(value)) &&
++        value >= schema.minimum && value <= schema.maximum;
++    default:
++      return false;
++  }
++}
++
++async function convertCli(args) {
++  try {
++    const { stdout } = await run(binary, ['convert', ...args], {
++      cwd: __dirname, shell: false, windowsHide: true, timeout: 120_000, maxBuffer: 256 * 1024,
++    });
++    return JSON.parse(stdout.trim());
++  } catch (error) {
++    if (error.code === 'ENOENT') throw new Error('png2svg not found. Set PNG2SVG_BIN to the executable path.');
++    if (error.killed) throw new Error('png2svg timed out or exceeded its output limit.');
++    if (error instanceof SyntaxError) throw new Error('png2svg returned no readable result.');
++    throw new Error(String(error.stderr || 'png2svg conversion failed.').trim().slice(0, 900));
++  }
++}
++
++async function callTool(params) {
++  const tool = tools.find(t => t.name === params?.name);
++  if (!tool || !validate(params.arguments, tool.inputSchema)) throw new Error('Unknown tool or invalid arguments.');
++  const args = params.arguments;
++  if (!path.isAbsolute(args.path) || !/\.(?:png|jpe?g)$/i.test(args.path)) {
++    throw new Error('Use an absolute local path ending in .png, .jpg or .jpeg.');
++  }
++  const input = path.normalize(args.path);
++  if (!(await fs.stat(input)).isFile()) throw new Error('The input must be a regular image file.');
++  if (tool.name === 'inspect_image') return convertCli([input, '--stats', '--json']);
++
++  const format = tool.name === 'make_stl' ? args.format ?? 'stl' : 'svg';
++  const parsed = path.parse(input);
++  const output = args.output ?? path.join(parsed.dir, `${parsed.name}.${format}`);
++  if (!path.isAbsolute(output) || path.extname(output).toLowerCase() !== `.${format}`) {
++    throw new Error(`Use an absolute output path ending in .${format}.`);
++  }
++
++  const opts = [input, '--json'];
++  const settings = { ...args };
++  if (args.badge) {
++    Object.assign(settings, {
++      colours: args.colours ?? 6,
++      denoise: args.denoise ?? 0,
++      upscale: args.upscale ?? 4,
++      minArea: args.minArea ?? 30,
++      despeckle: args.despeckle ?? 20,
++      removeBackground: args.removeBackground ?? true,
++      corner: args.corner ?? 45,
++      splice: args.splice ?? 45,
++      fitError: args.fitError ?? 6,
++      length: args.length ?? 4,
++    });
++  } else if (!args.preset) {
++    const stats = await convertCli([input, '--stats', '--json']);
++    settings.colours ??= Math.min(254, Math.max(2, stats.suggestedColours || 8));
++    settings.denoise ??= stats.suggestedDenoise;
++    settings.upscale ??= stats.suggestedUpscale;
++  }
++  if (format !== 'svg') opts.push(`--${format}`);
++  if (settings.palette !== undefined) opts.push('--palette', settings.palette.join(','));
++  if (settings.removeBackground) opts.push('--remove-background');
++  const flags = {
++    colours: 'colors', denoise: 'denoise', upscale: 'upscale', minArea: 'min-area', despeckle: 'despeckle',
++    corner: 'corner', splice: 'splice', fitError: 'fit-error', length: 'length', fit: 'fit', preset: 'preset',
++    widthMm: 'width-mm', heightMm: 'height-mm', thicknessMm: 'thickness-mm', back: 'back',
++  };
++  for (const [k, flag] of Object.entries(flags)) {
++    if (settings[k] !== undefined) opts.push(`--${flag}`, String(settings[k]));
++  }
++
++  const temp = await fs.mkdtemp(path.join(path.dirname(output), '.png2svg-'));
++  const staged = path.join(temp, `output.${format}`);
++  try {
++    const [report] = await convertCli([...opts, '-o', staged]);
++    if (!report || !(await fs.stat(staged)).size) throw new Error('No output was produced.');
++    await fs.copyFile(staged, output, constants.COPYFILE_EXCL);
++    return { ...report, output, format };
++  } catch (error) {
++    if (error.code === 'EEXIST') throw new Error('The output already exists. Choose a new filename.');
++    throw error;
++  } finally {
++    await fs.rm(temp, { recursive: true, force: true });
++  }
++}
++
++const send = message => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n');
++
++async function handle(line) {
++  let msg;
++  try { msg = JSON.parse(line); } catch {
++    send({ id: null, error: { code: -32700, message: 'Parse error' } });
++    return;
++  }
++  if (!msg || msg.jsonrpc !== '2.0' || typeof msg.method !== 'string') {
++    send({ id: null, error: { code: -32600, message: 'Invalid Request' } });
++    return;
++  }
++  if (!Object.hasOwn(msg, 'id')) return; // Notifications have no reply.
++  const reply = result => send({ id: msg.id, result });
++  switch (msg.method) {
++    case 'initialize':
++      reply({
++        protocolVersion: supported.includes(msg.params?.protocolVersion) ? msg.params.protocolVersion : supported[0],
++        capabilities: { tools: {} },
++        serverInfo: { name: 'png2svg', version: '1.0.0' },
++        instructions: 'Use absolute local paths. For SVG call vectorize; for 3D call make_stl with format 3mf or stl. Return the file path, not its contents.',
++      });
++      break;
++    case 'ping':
++      reply({});
++      break;
++    case 'tools/list':
++      reply({ tools });
++      break;
++    case 'tools/call':
++      try {
++        const result = await callTool(msg.params);
++        reply({ content: [{ type: 'text', text: JSON.stringify(result) }] });
++      } catch (error) {
++        reply({ isError: true, content: [{ type: 'text', text: error.message }] });
++      }
++      break;
++    default:
++      send({ id: msg.id, error: { code: -32601, message: 'Method not found' } });
++  }
++}
++
++(async () => {
++  const lines = readline.createInterface({ input: process.stdin, crlfDelay: Infinity, terminal: false });
++  for await (const line of lines) if (line.trim()) await handle(line);
++})().catch(error => {
++  console.error(error.message);
++  process.exitCode = 1;
++});
+diff --git a/integrations/mcp/test.js b/integrations/mcp/test.js
+new file mode 100644
+index 0000000..34f2eef
+--- /dev/null
++++ b/integrations/mcp/test.js
+@@ -0,0 +1,61 @@
++'use strict';
++
++const assert = require('node:assert/strict');
++const { spawnSync } = require('node:child_process');
++const fs = require('node:fs');
++const os = require('node:os');
++const path = require('node:path');
++const test = require('node:test');
++
++test('local MCP client can inspect and export SVG, STL and 3MF', () => {
++  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'png2svg MCP '));
++  try {
++    const png = path.join(temp, 'logo test.png');
++    const jpg = path.join(temp, 'logo test.jpg');
++    const svg = path.join(temp, 'logo test.svg');
++    const sidecar = path.join(temp, 'already exists.svg');
++    fs.copyFileSync(path.resolve(__dirname, '../../testdata/logo.png'), png);
++    fs.copyFileSync(path.resolve(__dirname, '../../testdata/jpeg/baseline-420.jpg'), jpg);
++    fs.writeFileSync(sidecar, '<svg><!-- original --></svg>');
++    const call = (id, name, args) => ({ id, method: 'tools/call', params: { name, arguments: args } });
++    const input = [
++      { id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25' } },
++      { method: 'notifications/initialized' },
++      { id: 2, method: 'tools/list' },
++      call(3, 'inspect_image', { path: png }),
++      call(4, 'vectorize', { path: jpg, output: svg, colours: 6 }),
++      call(5, 'make_stl', { path: png, format: 'stl', widthMm: 80 }),
++      call(6, 'make_stl', { path: png, format: '3mf', widthMm: 80 }),
++      call(7, 'refine', { path: png, output: sidecar, colours: 4 }),
++      call(8, 'vectorize', { path: 'relative.png' }),
++      call(9, 'vectorize', { path: png, flags: [] }),
++    ].map(request => JSON.stringify({ jsonrpc: '2.0', ...request })).join('\n') + '\n';
++
++    const server = process.env.PNG2SVG_MCP_SERVER || path.join(__dirname, 'server.js');
++    const child = spawnSync(process.execPath, [server], {
++      input, encoding: 'utf8', timeout: 60_000, env: process.env,
++    });
++    assert.equal(child.status, 0, child.stderr || String(child.error ?? ''));
++    const messages = child.stdout.trim().split('\n').map(line => JSON.parse(line));
++    assert.deepEqual(messages.map(x => x.id), [1, 2, 3, 4, 5, 6, 7, 8, 9]);
++    const results = new Map(messages.map(x => [x.id, x.result]));
++    assert.equal(results.get(1).protocolVersion, '2025-11-25');
++    assert.deepEqual(results.get(2).tools.map(t => t.name), ['inspect_image', 'vectorize', 'refine', 'make_stl']);
++    const data = id => JSON.parse(results.get(id).content[0].text);
++    assert.equal(data(3).width, 256);
++    assert.equal(data(4).output, svg);
++    assert.match(fs.readFileSync(svg, 'utf8'), /<svg/);
++    const stl = fs.readFileSync(data(5).output);
++    assert.equal(stl.length, 84 + 50 * stl.readUInt32LE(80));
++    assert.equal(data(6).format, '3mf');
++    assert.equal(fs.readFileSync(data(6).output).subarray(0, 4).toString('hex'), '504b0304');
++    assert.equal(results.get(7).isError, true);
++    assert.match(results.get(7).content[0].text, /exists/);
++    assert.equal(fs.readFileSync(sidecar, 'utf8'), '<svg><!-- original --></svg>');
++    assert.equal(results.get(8).isError, true);
++    assert.equal(results.get(9).isError, true);
++    assert.ok(!fs.readdirSync(temp).some(name => name.startsWith('.png2svg-')));
++  } finally {
++    fs.rmSync(temp, { recursive: true, force: true });
++  }
++});
+diff --git a/src/cli.rs b/src/cli.rs
+index 0e71d63..9f91095 100644
+--- a/src/cli.rs
++++ b/src/cli.rs
+@@ -42,7 +42,6 @@ pub const DEFAULT_NOZZLE_MM: f64 = 0.4;
+ /// parsed flags by [`Config::threed_options`] so flag validation and flag
+ /// consumption cannot drift apart. The fields are read by `crate::threed`,
+ /// which the pipeline integration wires in.
+-#[allow(dead_code)]
+ #[derive(Clone, Debug)]
+ pub struct Target3dOptions {
+     pub width_mm: Option<f64>,
+@@ -55,7 +54,6 @@ pub struct Target3dOptions {
+     pub include_size: bool,
+     pub background: Option<Rgba>,
+ }
+-// ===== END 3D target block =====
+ 
+ /// Which layer of the precedence chain last set a field. The chain is
+ /// `Default -> --preset -> png2svg.toml -> CLI` (docs/SETTINGS.md §3.1), and
+@@ -213,7 +211,7 @@ pub struct Config {
+     /// A logo on a plain field loses the field and keeps the white inside it,
+     /// which is what "remove the background" means for a picture like that.
+     pub remove_background: bool,
+-    // ===== BEGIN 3D target block (owner: A6 svg3d-engineer) =====
++    // 3D target options
+     pub target: Target,
+     /// Physical width in mm; the height follows the image aspect ratio.
+     pub width_mm: Option<f64>,
+@@ -235,7 +233,6 @@ pub struct Config {
+     pub back: crate::stl::BackSide,
+     /// Height difference between two neighbouring colour areas, in millimetres.
+     pub step_mm: f64,
+-    // ===== END 3D target block =====
+     pub kmeans: u32,
+     /// Significant bits per RGB channel when forming regions (1..=8). Lower
+     /// merges near-identical colours, which is what decides how many gradient
+@@ -312,7 +309,7 @@ impl Default for Config {
+             upscale: 1,
+             denoise: 0.0,
+             remove_background: false,
+-            // ===== BEGIN 3D target block (owner: A6 svg3d-engineer) =====
++            // 3D target options
+             target: Target::Screen,
+             width_mm: None,
+             height_mm: None,
+@@ -324,7 +321,6 @@ impl Default for Config {
+             thickness_mm: crate::stl::DEFAULT_THICKNESS_MM,
+             back: crate::stl::BackSide::Flat,
+             step_mm: crate::stl::DEFAULT_STEP_MM,
+-            // ===== END 3D target block =====
+             kmeans: 4,
+             color_precision: 8,
+             palette: Vec::new(),
+@@ -517,11 +513,7 @@ impl Config {
+     }
+ }
+ 
+-// ===== BEGIN 3D target block (owner: A6 svg3d-engineer) =====
+-// `is_3d` / `threed_options` are consumed by the pipeline integration (the
+-// Lead wires `render_document` behind `cfg.is_3d()`); they are exercised by
+-// the threed tests already.
+-#[allow(dead_code)]
++// 3D target options
+ impl Config {
+     /// Whether the 3D target is active.
+     pub fn is_3d(&self) -> bool {
+@@ -553,7 +545,6 @@ impl Config {
+         }
+     }
+ }
+-// ===== END 3D target block =====
+ 
+ pub fn help_text() -> String {
+     format!(
+@@ -1375,7 +1366,7 @@ pub fn parse(args: Vec<String>) -> Result<Config, CliError> {
+                 }
+                 cfg.upscale = v as u32;
+             }
+-            // ===== BEGIN 3D target block (owner: A6 svg3d-engineer) =====
++            // 3D target options
+             "--target" => {
+                 let v = value!().to_ascii_lowercase();
+                 cfg.target = match v.as_str() {
+@@ -1470,8 +1461,7 @@ pub fn parse(args: Vec<String>) -> Result<Config, CliError> {
+                     }
+                 };
+             }
+-            // ===== END 3D target block =====
+-            // Settings layer (A4, Phase B): resolved in the pre-scan above,
++            // Settings are resolved in the pre-scan above,
+             // before the file layer, because every flag set here must win.
+             "--preset" => {
+                 value!(); // consumed; the bundle is already layered in
+diff --git a/src/editor.rs b/src/editor.rs
+index 0c073ed..248d8b5 100644
+--- a/src/editor.rs
++++ b/src/editor.rs
+@@ -1074,31 +1074,6 @@ impl Editor {
+         }
+         self.adjacency = adj;
+     }
+-
+-    // ----------------------------------------------------------- rendering ----
+-
+-    /// The label map painted with the palette. Transparent pixels stay
+-    /// transparent, and the editor draws a checkerboard behind them.
+-    /// Plain label→colour raster. The serve route renders through
+-    /// `Session::render_raster`; this one stays for direct/batch callers.
+-    #[allow(dead_code)]
+-    pub fn render_image(&self) -> Vec<Rgba> {
+-        self.labels
+-            .iter()
+-            .map(|&l| {
+-                if l < 0 {
+-                    Rgba {
+-                        r: 0,
+-                        g: 0,
+-                        b: 0,
+-                        a: 0,
+-                    }
+-                } else {
+-                    self.palette[l as usize]
+-                }
+-            })
+-            .collect()
+-    }
+ }
+ 
+ #[cfg(test)]
+diff --git a/src/gui.rs b/src/gui.rs
+index 3b0bdee..d2ceb5e 100644
+--- a/src/gui.rs
++++ b/src/gui.rs
+@@ -1868,7 +1868,7 @@ impl EditorApp {
+                                 egui::Layout::left_to_right(egui::Align::Center),
+                                 |ui| {
+                                     ui.add(
+-                                        egui::Label::new(job).selectable(false).truncate(true),
++                                        egui::Label::new(job).selectable(false).truncate(),
+                                     );
+                                 },
+                             );
+@@ -3623,6 +3623,7 @@ impl EditorApp {
+                     let mut child = ui.child_ui(
+                         card.shrink(28.0),
+                         egui::Layout::top_down(egui::Align::Center),
++                        None,
+                     );
+                     let (mark, _) = child.allocate_exact_size(
+                         egui::vec2(56.0, 56.0),
+@@ -4172,7 +4173,7 @@ impl EditorApp {
+                                 egui::Label::new(
+                                     egui::RichText::new(&self.status).size(11.5).color(colour),
+                                 )
+-                                .truncate(true),
++                                .truncate(),
+                             );
+                         },
+                     );
+@@ -5110,7 +5111,7 @@ fn slider_row(
+             let drag = ui.add(
+                 egui::DragValue::new(&mut shown)
+                     .speed(speed)
+-                    .clamp_range(min..=max)
++                    .range(min..=max)
+                     .fixed_decimals(decimals)
+                     .suffix(suffix),
+             );
+@@ -5466,7 +5467,7 @@ pub fn run(input: Option<PathBuf>) -> Result<(), String> {
+     eframe::run_native(
+         "png2svg",
+         options,
+-        Box::new(move |cc| Box::new(EditorApp::new(cc, input, panel_width))),
++        Box::new(move |cc| Ok(Box::new(EditorApp::new(cc, input, panel_width)))),
+     )
+     .map_err(|e| format!("cannot start the window: {e}"))
+ }
+diff --git a/src/pipeline.rs b/src/pipeline.rs
+index 93b9449..99993d1 100644
+--- a/src/pipeline.rs
++++ b/src/pipeline.rs
+@@ -442,14 +442,15 @@ pub struct RingCache {
+     /// there because folding a ramp changes the map the outlines come from.
+     key: Option<(u64, usize, bool)>,
+     rings: Vec<(usize, Vec<Vec<crate::trace::Point>>)>,
++    #[cfg(test)]
+     scans: usize,
+ }
+ 
+ impl RingCache {
+     /// How many full mask scans this cache has paid for. A re-render that only
+     /// changes the curves must not add any; the tests read this.
+-    #[allow(dead_code)]
+-    pub fn scans(&self) -> usize {
++    #[cfg(test)]
++    fn scans(&self) -> usize {
+         self.scans
+     }
+ 
+@@ -479,7 +480,6 @@ pub fn build_layers_cached(
+     let (labels, gradients) = gradient_labels(labels, palette, w, h, cfg);
+     if cache.key != Some(key) {
+         cache.clear();
+-        cache.scans = 0;
+         let mut buckets: Vec<Vec<u32>> = vec![Vec::new(); palette.len()];
+         for (i, &l) in labels.iter().enumerate() {
+             if l >= 0 && (l as usize) < buckets.len() {
+@@ -492,7 +492,10 @@ pub fn build_layers_cached(
+         let band = (buckets.len() + threads - 1) / threads.max(1);
+         let mut slots: Vec<Option<(usize, Vec<Vec<crate::trace::Point>>)>> =
+             (0..buckets.len()).map(|_| None).collect();
+-        cache.scans = buckets.iter().filter(|b| !b.is_empty()).count();
++        #[cfg(test)]
++        {
++            cache.scans = buckets.iter().filter(|b| !b.is_empty()).count();
++        }
+         std::thread::scope(|scope| {
+             for (band_index, part) in slots.chunks_mut(band.max(1)).enumerate() {
+                 let buckets = &buckets;
+diff --git a/src/threed.rs b/src/threed.rs
+index 31cbc04..e576c3a 100644
+--- a/src/threed.rs
++++ b/src/threed.rs
+@@ -17,12 +17,6 @@
+ //! * **Flattening.** `flatness > 0` converts Bezier chains to polygons within
+ //!   a pixel tolerance, for consumers that dislike curve segments.
+ 
+-// Parts of this module's surface (unit helpers, defect descriptions, the
+-// document seam) are consumed by the CLI integration and the tests below
+-// rather than by other modules of the crate, so the binary-only dead-code
+-// lint is relaxed here instead of at every item.
+-#![allow(dead_code)]
+-
+ use crate::cli::Target3dOptions;
+ use crate::curve::{self, Cubic};
+ use crate::svg::{self, FillRule, Layer, Options as SvgOptions, RenderStyle, Ring};
+@@ -30,17 +24,21 @@ use crate::svg::{self, FillRule, Layer, Options as SvgOptions, RenderStyle, Ring
+ /// 1 mm in CSS pixels: 96/25.4 = 3.7795275590551185.
+ pub const PX_PER_MM: f64 = 96.0 / 25.4;
+ /// 1 px in millimetres: 25.4/96 = 0.2645833333333333.
+-pub const MM_PER_PX: f64 = 25.4 / 96.0;
++#[cfg(test)]
++const MM_PER_PX: f64 = 25.4 / 96.0;
+ /// Default nozzle diameter for the thin-wall warning (mm).
+-pub const DEFAULT_NOZZLE_MM: f64 = 0.4;
++#[cfg(test)]
++use crate::cli::DEFAULT_NOZZLE_MM;
+ 
+ /// Pixels to millimetres.
+-pub fn px_to_mm(px: f64) -> f64 {
++#[cfg(test)]
++fn px_to_mm(px: f64) -> f64 {
+     px * MM_PER_PX
+ }
+ 
+ /// Millimetres to pixels.
+-pub fn mm_to_px(mm: f64) -> f64 {
++#[cfg(test)]
++fn mm_to_px(mm: f64) -> f64 {
+     mm * PX_PER_MM
+ }
+ 
+@@ -212,6 +210,7 @@ pub struct ThreedReport {
+     pub rings_flattened: usize,
+     pub duplicate_nodes_removed: usize,
+     pub thin_walls: Vec<WallWarn>,
++    #[cfg(test)]
+     pub forced_include_size: bool,
+ }
+ 
+@@ -889,6 +888,7 @@ pub fn prepare(
+     };
+     // A 3D document without width/height has no physical size at all, which is
+     // the very defect this mode exists to fix, so the size attributes stay.
++    #[cfg(test)]
+     let forced_include_size = !opts.include_size;
+     opts.include_size = true;
+ 
+@@ -908,6 +908,7 @@ pub fn prepare(
+         rings_flattened,
+         duplicate_nodes_removed,
+         thin_walls: thin,
++        #[cfg(test)]
+         forced_include_size,
+     };
+     Ok((opts, style, report))
+diff --git a/src/update.rs b/src/update.rs
+index ae1ad02..23faae2 100644
+--- a/src/update.rs
++++ b/src/update.rs
+@@ -15,9 +15,12 @@ use std::path::{Path, PathBuf};
+ use std::process::Command;
+ 
+ /// Where the releases live. Public, so no token is involved.
++#[cfg(windows)]
+ const REPO: &str = "tariktech7/png2svg";
+ /// File name of the plain program asset the updater downloads.
++#[cfg(any(windows, test))]
+ const ASSET_NAME: &str = "png2svg.exe";
++#[cfg(windows)]
+ const MAX_JSON: usize = 2 * 1024 * 1024;
+ const MAX_PROGRAM: usize = 128 * 1024 * 1024;
+ /// Name of the old copy while a swap is in progress.
+@@ -35,6 +38,7 @@ pub struct Release {
+ // ---------------------------------------------------------------- versions ---
+ 
+ /// `1.2.3`, `v1.2.3` and `1.2` all parse; anything else is `None`.
++#[cfg(any(windows, test))]
+ pub fn version_triple(text: &str) -> Option<(u64, u64, u64)> {
+     let text = text.trim();
+     let text = text.strip_prefix(['v', 'V']).unwrap_or(text);
+@@ -55,6 +59,7 @@ pub fn version_triple(text: &str) -> Option<(u64, u64, u64)> {
+ }
+ 
+ /// Is `candidate` a later version than `current`?
++#[cfg(any(windows, test))]
+ pub fn is_newer(candidate: &str, current: &str) -> bool {
+     match (version_triple(candidate), version_triple(current)) {
+         (Some(new), Some(old)) => new > old,
+@@ -65,6 +70,7 @@ pub fn is_newer(candidate: &str, current: &str) -> bool {
+ // -------------------------------------------------------------------- JSON ---
+ 
+ /// Every string value stored under `key`, in document order.
++#[cfg(any(windows, test))]
+ fn json_strings(json: &str, key: &str) -> Vec<String> {
+     let needle = format!("\"{}\"", key);
+     let mut out = Vec::new();
+@@ -88,6 +94,7 @@ fn json_strings(json: &str, key: &str) -> Vec<String> {
+ ///
+ /// A release also carries a portable zip and a setup program; only the bare
+ /// `.exe` can replace a running installation without unpacking anything.
++#[cfg(any(windows, test))]
+ fn program_asset(json: &str) -> Option<String> {
+     let urls = json_strings(json, "browser_download_url");
+     let wanted = format!("/{}", ASSET_NAME);
+@@ -98,6 +105,7 @@ fn program_asset(json: &str) -> Option<String> {
+ }
+ 
+ /// Read the newest release out of GitHub's `releases/latest` answer.
++#[cfg(any(windows, test))]
+ pub fn release_from_json(json: &str) -> Option<Release> {
+     let tag = json_strings(json, "tag_name").into_iter().next()?;
+     let version = tag.trim_start_matches(['v', 'V']).to_string();
+@@ -111,6 +119,7 @@ pub fn release_from_json(json: &str) -> Option<Release> {
+ // -------------------------------------------------------------------- HTTP ---
+ 
+ /// Split `https://host:port/path?query` into its parts.
++#[cfg(any(windows, test))]
+ fn split_url(url: &str) -> Option<(String, u16, String, bool)> {
+     let (rest, secure) = if let Some(rest) = url.strip_prefix("https://") {
+         (rest, true)
+@@ -136,13 +145,16 @@ fn split_url(url: &str) -> Option<(String, u16, String, bool)> {
+     Some((host, port, path.to_string(), secure))
+ }
+ 
++#[cfg(windows)]
+ fn wide(text: &str) -> Vec<u16> {
+     text.encode_utf16().chain(std::iter::once(0)).collect()
+ }
+ 
+ /// One WinHTTP handle, closed however the request ends.
++#[cfg(windows)]
+ struct Handle(*mut core::ffi::c_void);
+ 
++#[cfg(windows)]
+ impl Drop for Handle {
+     #[allow(unsafe_code)]
+     fn drop(&mut self) {
+@@ -156,6 +168,7 @@ impl Drop for Handle {
+ 
+ /// GET a URL and return the body. Follows redirects (GitHub answers release
+ /// downloads with one).
++#[cfg(windows)]
+ #[allow(unsafe_code)]
+ fn http_get(url: &str, limit: usize) -> Result<Vec<u8>, String> {
+     let (host, port, path, secure) = split_url(url).ok_or_else(|| format!("bad url: {url}"))?;
+@@ -284,6 +297,7 @@ fn http_get(url: &str, limit: usize) -> Result<Vec<u8>, String> {
+ 
+ /// Where the newest release is asked for. `PNG2SVG_UPDATE_URL` points the check
+ /// at something else, which is how the update is tested without publishing.
++#[cfg(windows)]
+ fn api_url() -> String {
+     match std::env::var("PNG2SVG_UPDATE_URL") {
+         Ok(url) if !url.trim().is_empty() => url,
+@@ -293,6 +307,7 @@ fn api_url() -> String {
+ 
+ /// Look for a newer release. `None` covers every "nothing to do" case: no
+ /// network, no answer, no newer version.
++#[cfg(windows)]
+ pub fn check() -> Option<Release> {
+     if std::env::var_os("PNG2SVG_NO_UPDATE").is_some() {
+         return None;
+@@ -303,6 +318,18 @@ pub fn check() -> Option<Release> {
+     is_newer(&release.version, env!("CARGO_PKG_VERSION")).then_some(release)
+ }
+ 
++// The app and its export tests can run on other platforms; Windows
++// release files are never offered to those builds.
++#[cfg(not(windows))]
++pub fn check() -> Option<Release> {
++    None
++}
++
++#[cfg(not(windows))]
++fn http_get(_url: &str, _limit: usize) -> Result<Vec<u8>, String> {
++    Err("automatic updates are supported only on Windows".to_string())
++}
++
+ // ----------------------------------------------------------------- install ---
+ 
+ /// Can this program write next to itself? Asked *before* the window closes, so
+@@ -374,6 +401,7 @@ pub fn install_and_restart(
+ }
+ 
+ /// Wait until a process ends, so its file is no longer in use.
++#[cfg(windows)]
+ #[allow(unsafe_code)]
+ fn wait_for_exit(pid: u32, millis: u32) {
+     if pid == 0 {
+@@ -392,6 +420,9 @@ fn wait_for_exit(pid: u32, millis: u32) {
+     }
+ }
+ 
++#[cfg(not(windows))]
++fn wait_for_exit(_pid: u32, _millis: u32) {}
++
+ /// Move the old file aside, put this build in its place, start it.
+ fn swap(target: &Path) -> Result<(), String> {
+     let me = std::env::current_exe().map_err(|e| format!("cannot find the download: {e}"))?;
+diff --git a/tools/dev-server.js b/tools/dev-server.js
+deleted file mode 100644
+index 7e8e65e..0000000
+--- a/tools/dev-server.js
++++ /dev/null
+@@ -1,30 +0,0 @@
+-#!/usr/bin/env node
+-// Run the editor UI from src/web against a running png2svg backend.
+-//
+-//   png2svg serve testdata/editor/fragments.png --port 8792 --no-open
+-//   node tools/dev-server.js --port 8791 --backend 8792
+-//
+-// Then open http://127.0.0.1:8791. Editing src/web/style.css and reloading is
+-// enough - no Rust rebuild, no cache to bust.
+-'use strict';
+-
+-const path = require('path');
+-const { createServer } = require('../electron/static-server');
+-
+-const argv = process.argv.slice(2);
+-const arg = (name, fallback) => {
+-  const i = argv.indexOf('--' + name);
+-  return i >= 0 && argv[i + 1] ? argv[i + 1] : fallback;
+-};
+-
+-const port = Number(arg('port', 8791));
+-const backendPort = Number(arg('backend', 8792));
+-const root = path.resolve(arg('root', path.join(__dirname, '..', 'src', 'web')));
+-
+-const server = createServer({ root, backendPort });
+-
+-server.listen(port, '127.0.0.1', () => {
+-  console.log(`editor UI   http://127.0.0.1:${port}`);
+-  console.log(`backend     http://127.0.0.1:${backendPort}`);
+-  console.log(`assets      ${root}`);
+-});
+diff --git a/tools/launch-browser.js b/tools/launch-browser.js
+deleted file mode 100644
+index 6756396..0000000
+--- a/tools/launch-browser.js
++++ /dev/null
+@@ -1,99 +0,0 @@
+-#!/usr/bin/env node
+-// Launch png2svg in the browser, serving the current UI from src/web.
+-//
+-// The Rust binary embeds its own copy of the front end, which means a CSS edit
+-// needs a Rust rebuild before the browser sees it. This launcher sidesteps
+-// that: it starts the binary as a headless backend and serves the UI from
+-// disk, so what opens is always what is in the source tree.
+-//
+-//   node tools/launch-browser.js [--port 8730] [--backend 8731] [--no-open]
+-'use strict';
+-
+-const path = require('path');
+-const net = require('net');
+-const { spawn, exec } = require('child_process');
+-const { createServer } = require('../electron/static-server');
+-const { findBackend } = require('../electron/find-backend');
+-
+-const ROOT = path.join(__dirname, '..');
+-
+-const argv = process.argv.slice(2);
+-const arg = (name, fallback) => {
+-  const i = argv.indexOf('--' + name);
+-  return i >= 0 && argv[i + 1] ? argv[i + 1] : fallback;
+-};
+-
+-const FRONT = Number(arg('port', 8730));
+-const BACK = Number(arg('backend', 8731));
+-const OPEN = !argv.includes('--no-open');
+-
+-function binary() {
+-  const found = findBackend(ROOT, (m, p, why) => console.error(`${m} ${p} ${why}`));
+-  return found && found.path ? found.path : null;
+-}
+-
+-function waitForPort(port, timeoutMs = 15000) {
+-  const deadline = Date.now() + timeoutMs;
+-  return new Promise((resolve, reject) => {
+-    const attempt = () => {
+-      const socket = net.connect(port, '127.0.0.1');
+-      socket.once('connect', () => { socket.destroy(); resolve(); });
+-      socket.once('error', () => {
+-        socket.destroy();
+-        if (Date.now() > deadline) reject(new Error('png2svg backend did not start'));
+-        else setTimeout(attempt, 150);
+-      });
+-    };
+-    attempt();
+-  });
+-}
+-
+-let backend = null;
+-
+-function stop() {
+-  if (backend) {
+-    try { backend.kill(); } catch (e) { /* already gone */ }
+-    backend = null;
+-  }
+-  process.exit(0);
+-}
+-
+-async function main() {
+-  const exe = binary();
+-  if (!exe) {
+-    console.error(
+-      'No runnable png2svg.exe was found.\n' +
+-      'Build it with `cargo build --release`. If a build exists but Windows\n' +
+-      'refuses to start it, an application-control policy is blocking the\n' +
+-      'unsigned exe: allow it in Windows Security and try again.'
+-    );
+-    process.exit(1);
+-  }
+-
+-  backend = spawn(exe, ['serve', '--blank', '--port', String(BACK), '--no-open'], {
+-    cwd: ROOT,
+-    stdio: 'ignore',
+-    windowsHide: true
+-  });
+-  backend.on('exit', () => { backend = null; });
+-
+-  await waitForPort(BACK);
+-
+-  const server = createServer({ root: path.join(ROOT, 'src', 'web'), backendPort: BACK });
+-  server.listen(FRONT, '127.0.0.1', () => {
+-    const url = `http://127.0.0.1:${FRONT}/`;
+-    console.log(`png2svg  ${url}`);
+-    if (OPEN) {
+-      exec(process.platform === 'win32' ? `start "" "${url}"` : `xdg-open "${url}"`);
+-    }
+-  });
+-}
+-
+-process.on('SIGINT', stop);
+-process.on('SIGTERM', stop);
+-process.on('exit', stop);
+-
+-main().catch((err) => {
+-  console.error(String(err && err.message ? err.message : err));
+-  stop();
+-});
+diff --git a/tools/package-windows.ps1 b/tools/package-windows.ps1
+new file mode 100644
+index 0000000..9cf8d3e
+--- /dev/null
++++ b/tools/package-windows.ps1
+@@ -0,0 +1,94 @@
++Set-StrictMode -Version Latest
++$ErrorActionPreference = 'Stop'
++$PSNativeCommandUseErrorActionPreference = $true
++
++Push-Location (Join-Path $PSScriptRoot '..')
++try {
++    $metadata = cargo metadata --format-version 1 --no-deps --locked | ConvertFrom-Json
++    $app = $metadata.packages | Where-Object name -eq 'png2svg'
++    $version = $app.version
++    $setupMetadata = cargo metadata --manifest-path installer/Cargo.toml --format-version 1 --no-deps --locked | ConvertFrom-Json
++    if (($setupMetadata.packages | Where-Object name -eq 'png2svg-setup').version -ne $version) {
++        throw 'The program and installer versions must match.'
++    }
++    cargo build --release --locked --target x86_64-pc-windows-msvc
++    $exe = Join-Path $metadata.target_directory 'x86_64-pc-windows-msvc/release/png2svg.exe'
++    $reported = (Start-Process -FilePath $exe -ArgumentList '--version' -Wait -PassThru -NoNewWindow -RedirectStandardOutput (Join-Path $env:TEMP "png2svg-version-$PID.txt"))
++    $versionFile = Join-Path $env:TEMP "png2svg-version-$PID.txt"
++    try {
++        $versionOutput = if (Test-Path $versionFile) { (Get-Content $versionFile -Raw).Trim() }
++        if ($reported.ExitCode -ne 0 -or $versionOutput -ne "png2svg $version") {
++            throw "Unexpected binary version: $versionOutput"
++        }
++    } finally { Remove-Item $versionFile -ErrorAction SilentlyContinue }
++
++    $build = New-Item -ItemType Directory -Force -Path 'dist'
++    $portable = New-Item -ItemType Directory -Force -Path (Join-Path $build.FullName 'portable')
++    $fixture = (Resolve-Path 'testdata/logo-interlaced.png').Path
++    foreach ($extension in @('svg', '3mf')) {
++        $out = Join-Path $build.FullName "smoke.$extension"
++        Remove-Item $out -ErrorAction SilentlyContinue
++        $formatFlag = if ($extension -eq "3mf") { "--3mf " } else { "" }
++        $result = Start-Process -FilePath $exe -ArgumentList "convert `"$fixture`" ${formatFlag}-o `"$out`"" -Wait -PassThru -NoNewWindow
++        if ($result.ExitCode -ne 0 -or !(Test-Path $out) -or (Get-Item $out).Length -lt 100) {
++            throw "Smoke export failed for $extension."
++        }
++        if ($extension -eq 'svg' -and ([xml](Get-Content $out -Raw)).DocumentElement.LocalName -ne 'svg') {
++            throw 'SVG smoke output has no SVG root.'
++        }
++        if ($extension -eq '3mf') {
++            $archive = [IO.Compression.ZipFile]::OpenRead($out)
++            try {
++                if (!$archive.GetEntry('3D/3dmodel.model')) { throw '3MF has no model entry.' }
++            } finally { $archive.Dispose() }
++        }
++        Remove-Item $out
++    }
++
++    $installerApp = New-Item -ItemType Directory -Force -Path 'installer/app'
++    Copy-Item $exe (Join-Path $installerApp.FullName 'png2svg.exe') -Force
++    cargo build --manifest-path installer/Cargo.toml --release --locked --target x86_64-pc-windows-msvc
++    $setup = Join-Path $setupMetadata.target_directory 'x86_64-pc-windows-msvc/release/png2svg-setup.exe'
++    Copy-Item $setup (Join-Path $build.FullName 'png2svg-setup.exe') -Force
++    Copy-Item $exe (Join-Path $build.FullName 'png2svg.exe') -Force
++    Copy-Item $exe (Join-Path $portable.FullName 'png2svg.exe') -Force
++    Copy-Item LICENSE (Join-Path $portable.FullName 'LICENSE') -Force
++    Copy-Item docs/PORTABLE-README.txt (Join-Path $portable.FullName 'README.txt') -Force
++    $mcp = New-Item -ItemType Directory -Force -Path (Join-Path $portable.FullName 'mcp')
++    Copy-Item integrations/mcp/server.js (Join-Path $mcp.FullName 'server.js') -Force
++    Copy-Item docs/MCP.md (Join-Path $mcp.FullName 'README.md') -Force
++    $zip = Join-Path $build.FullName 'png2svg-portable.zip'
++    $portableFiles = @('png2svg.exe', 'LICENSE', 'README.txt', 'mcp') | ForEach-Object { Join-Path $portable.FullName $_ }
++    Compress-Archive -LiteralPath $portableFiles -DestinationPath $zip -Force
++
++    foreach ($file in @('png2svg.exe','png2svg-setup.exe')) {
++        $path = Join-Path $build.FullName $file
++        $stream = [IO.File]::OpenRead($path)
++        try {
++            if ($stream.Length -lt 64KB -or $stream.ReadByte() -ne 0x4d -or $stream.ReadByte() -ne 0x5a) {
++                throw "$file is not a plausible Windows executable."
++            }
++        } finally { $stream.Dispose() }
++    }
++
++    $zipCheck = [IO.Compression.ZipFile]::OpenRead($zip)
++    try {
++        $entry = $zipCheck.GetEntry('png2svg.exe')
++        $archivePaths = $zipCheck.Entries | ForEach-Object { $_.FullName.Replace('\', '/') }
++        if (!$entry -or 'README.txt' -notin $archivePaths -or 'LICENSE' -notin $archivePaths -or
++            'mcp/server.js' -notin $archivePaths -or 'mcp/README.md' -notin $archivePaths) {
++            throw 'Portable ZIP is incomplete.'
++        }
++        $entryStream = $entry.Open()
++        try {
++            if ((Get-FileHash -InputStream $entryStream).Hash -ne (Get-FileHash $exe).Hash) {
++                throw 'Portable EXE differs from the updater EXE.'
++            }
++        } finally { $entryStream.Dispose() }
++    } finally { $zipCheck.Dispose() }
++
++    @('png2svg.exe', 'png2svg-setup.exe', 'png2svg-portable.zip') | ForEach-Object {
++        $hash = (Get-FileHash (Join-Path $build.FullName $_)).Hash.ToLowerInvariant()
++        "$hash  $_"
++    } | Set-Content -Encoding ascii (Join-Path $build.FullName 'SHA256SUMS.txt')
++} finally { Pop-Location }
+diff --git a/tools/package.bat b/tools/package.bat
+index c2fb6ff..f9d0a8d 100644
+--- a/tools/package.bat
++++ b/tools/package.bat
+@@ -1,47 +1,4 @@
+ @echo off
+-rem Build the release artifacts: the portable zip and the setup program.
+-rem
+-rem Needs the MSVC build tools. Run from anywhere; paths are resolved from
+-rem this file. No PowerShell, no padding tricks, no signing step.
+-
+-setlocal
+-call "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul 2>nul
+-if errorlevel 1 (
+-    echo Visual Studio build tools not found.
+-    exit /b 1
+-)
+-
+-set "ROOT=%~dp0.."
+-cd /d "%ROOT%"
+-set "PATH=C:\Users\Tarik\.rustup\toolchains\stable-x86_64-pc-windows-msvc\bin;%PATH%"
+-
+-echo [1/4] building png2svg
+-cargo build --release || exit /b 1
+-
+-echo [2/4] staging the portable copy
+-if not exist "dist" mkdir "dist"
+-if not exist "dist\portable" mkdir "dist\portable"
+-copy /Y "target\release\png2svg.exe" "dist\portable\png2svg.exe" >nul || exit /b 1
+-rem The bare exe is what the in-app updater downloads, so it ships as its own
+-rem asset next to the zip and the setup program.
+-copy /Y "target\release\png2svg.exe" "dist\png2svg.exe" >nul || exit /b 1
+-copy /Y "LICENSE" "dist\portable\LICENSE" >nul
+-copy /Y "docs\PORTABLE-README.txt" "dist\portable\README.txt" >nul
+-
+-echo [3/4] building the setup program
+-if not exist "installer\app" mkdir "installer\app"
+-copy /Y "target\release\png2svg.exe" "installer\app\png2svg.exe" >nul || exit /b 1
+-pushd installer
+-cargo build --release || (popd & exit /b 1)
+-popd
+-copy /Y "installer\target\release\png2svg-setup.exe" "dist\png2svg-setup.exe" >nul || exit /b 1
+-
+-echo [4/4] zipping the portable build
+-rem Use the Windows tar by full path: a GNU tar on PATH accepts -a but then
+-rem writes a plain archive, which Explorer cannot open as a .zip.
+-"%SystemRoot%\System32\tar.exe" -a -c -f "dist\png2svg-portable.zip" -C "dist\portable" . || exit /b 1
+-
+-echo.
+-echo artifacts:
+-dir /b dist
+-endlocal
++rem Compatibility entry point for the shared Windows packaging script.
++pwsh -NoProfile -File "%~dp0package-windows.ps1"
++exit /b %errorlevel%
+diff --git a/tools/verify_all.sh b/tools/verify_all.sh
+index 8f1d9e5..5ded45e 100644
+--- a/tools/verify_all.sh
++++ b/tools/verify_all.sh
+@@ -1,42 +1,32 @@
+ #!/usr/bin/env bash
+-# Rebuilds the test images, converts them with png2svg and verifies every
+-# output pixel by pixel.  Run from the project root.
+-set -u
++# Build from the lockfile and verify against checked-in image fixtures.
++set -eu
++cd "$(dirname "$0")/.."
+ 
+ PY="${PY:-python}"
+-BIN="${BIN:-./target/release/png2svg.exe}"
+-[ -x "$BIN" ] || BIN="./target/release/png2svg"
+-
+-echo "=== building ==="
+-# Always rebuild: a stale binary silently verifies the *previous* code, which
+-# is the most expensive kind of false PASS.
+-cargo build --release || exit 1
+-
+-echo
+-echo "=== generating test images ==="
+-"$PY" tools/gen_test_images.py || exit 1
+-"$PY" tools/gen_extra_images.py || exit 1
+-"$PY" tools/gen_smooth_images.py || exit 1
+-
+-echo
++cargo build --release --locked
++BIN="${BIN:-./target/release/png2svg}"
++if [ ! -x "$BIN" ] && [ -x "$BIN.exe" ]; then BIN="$BIN.exe"; fi
++[ -x "$BIN" ] || { echo "no runnable binary at $BIN"; exit 1; }
++mkdir -p out
+ echo "=== converting ==="
+-"$BIN" testdata/logo.png            --colors 8                  -o out/logo.svg
+-"$BIN" testdata/logo-interlaced.png --colors 8                  -o out/logo-interlaced.svg
+-"$BIN" testdata/icon-gray.png       --mode bw --threshold 128   -o out/icon.svg
+-"$BIN" testdata/palette4.png        --colors 8                  -o out/palette.svg
+-"$BIN" testdata/gradient.png        --colors 12                 -o out/gradient.svg
+-"$BIN" testdata/extra/rgb16.png        --colors 4   -o out/rgb16.svg
+-"$BIN" testdata/extra/gray-alpha.png   --colors 4   -o out/gray-alpha.svg
+-"$BIN" testdata/extra/rgb-trns.png     --colors 4   -o out/rgb-trns.svg
+-"$BIN" testdata/extra/big-1600.png     --colors 8   -o out/big.svg
++"$BIN" convert testdata/logo.png            --colors 8                  -o out/logo.svg
++"$BIN" convert testdata/logo-interlaced.png --colors 8                  -o out/logo-interlaced.svg
++"$BIN" convert testdata/icon-gray.png       --mode bw --threshold 128   -o out/icon.svg
++"$BIN" convert testdata/palette4.png        --colors 8                  -o out/palette.svg
++"$BIN" convert testdata/gradient.png        --colors 12                 -o out/gradient.svg
++"$BIN" convert testdata/extra/rgb16.png        --colors 4   -o out/rgb16.svg
++"$BIN" convert testdata/extra/gray-alpha.png   --colors 4   -o out/gray-alpha.svg
++"$BIN" convert testdata/extra/rgb-trns.png     --colors 4   -o out/rgb-trns.svg
++"$BIN" convert testdata/extra/big-1600.png     --colors 8   -o out/big.svg
+ # Hard-edged smoothness shapes, both backends, so a spline regression cannot
+ # hide behind the polygon baseline.
+-"$BIN" testdata/smooth/disc.png    --colors 8 --fit spline  -o out/disc-spline.svg
+-"$BIN" testdata/smooth/rings.png   --colors 8 --fit spline  -o out/rings-spline.svg
+-"$BIN" testdata/smooth/rounded.png --colors 8 --fit spline  -o out/rounded-spline.svg
+-"$BIN" testdata/smooth/disc.png    --colors 8 --fit polygon -o out/disc-polygon.svg
+-"$BIN" testdata/smooth/rings.png   --colors 8 --fit polygon -o out/rings-polygon.svg
+-"$BIN" testdata/smooth/rounded.png --colors 8 --fit polygon -o out/rounded-polygon.svg
++"$BIN" convert testdata/smooth/disc.png    --colors 8 --fit spline  -o out/disc-spline.svg
++"$BIN" convert testdata/smooth/rings.png   --colors 8 --fit spline  -o out/rings-spline.svg
++"$BIN" convert testdata/smooth/rounded.png --colors 8 --fit spline  -o out/rounded-spline.svg
++"$BIN" convert testdata/smooth/disc.png    --colors 8 --fit polygon -o out/disc-polygon.svg
++"$BIN" convert testdata/smooth/rings.png   --colors 8 --fit polygon -o out/rings-polygon.svg
++"$BIN" convert testdata/smooth/rounded.png --colors 8 --fit polygon -o out/rounded-polygon.svg
+ 
+ fail=0
+ run() {
+diff --git a/tools/verify_editor.sh b/tools/verify_editor.sh
+index a6b1485..9f0c54d 100644
+--- a/tools/verify_editor.sh
++++ b/tools/verify_editor.sh
+@@ -2,7 +2,7 @@
+ #
+ # Verify the interactive editor end to end.
+ #
+-# Builds the release binary, generates the purpose-built test image, runs the
++# Builds the release binary, uses the checked-in editor fixture, runs the
+ # Rust unit tests, then starts the server and drives it twice: once through the
+ # HTTP API (tools/editor_smoke.py) and once through a real browser
+ # (tools/editor_ui_test.js). The server is stopped again on exit.
+@@ -24,40 +24,19 @@ NODE=${NODE:-node}
+ 
+ FAIL=0
+ 
+-# The toolchain lives outside the default PATH on this machine, and the browser
+-# test needs puppeteer from the managed node workspace. Both are exported here
+-# rather than documented as manual setup, so a fresh clone works with one
+-# command.
+-if ! command -v cargo >/dev/null 2>&1; then
+-  for d in "$HOME"/.workbuddy-ai/binaries/rustup/toolchains/*/bin; do
+-    [ -x "$d/cargo" ] && PATH="$d:$PATH" && break
+-  done
+-fi
+-export PATH
+-if [ -z "${NODE_PATH:-}" ] && [ -d "$HOME/.workbuddy-ai/binaries/node/workspace/node_modules" ]; then
+-  export NODE_PATH="$HOME/.workbuddy-ai/binaries/node/workspace/node_modules"
+-fi
++command -v cargo >/dev/null 2>&1 || { echo "Rust and Cargo are required"; exit 1; }
+ 
+ echo "== build =="
+-cargo build --release || exit 1
++cargo build --release --locked || exit 1
+ 
+-echo
+-echo "== test image =="
+-"$PY" tools/gen_editor_image.py || exit 1
+-
+-echo
+ echo "== rust unit tests =="
+-cargo test --release || FAIL=1
++cargo test --release --locked || FAIL=1
+ 
+ echo
+ echo "== start the editor on 127.0.0.1:$PORT =="
+-# Test the binary that will actually ship. Smart App Control on this machine can
+-# refuse a freshly built target/release/png2svg (see README §9), in which case
+-# the server never binds and every browser check fails for a reason that has
+-# nothing to do with the code. `BIN` lets a caller point at the installed copy,
+-# which tools/build-and-install.bat has already proved runnable.
++# Use the freshly built release binary unless BIN is explicitly set.
+ BIN=${BIN:-./target/release/png2svg}
+-[ -x "$BIN" ] || BIN=./target/release/png2svg.exe
++if [ ! -x "$BIN" ] && [ -x "$BIN.exe" ]; then BIN="$BIN.exe"; fi
+ [ -x "$BIN" ] || { echo "no runnable binary at $BIN"; exit 1; }
+ "$BIN" serve testdata/editor/fragments.png --port "$PORT" --no-open &
+ SERVER=$!
