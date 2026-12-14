@@ -1,8 +1,8 @@
 [package]
 name = "png2svg"
-version = "1.11.0"
+version = "1.11.1"
 edition = "2021"
-rust-version = "1.70"
+rust-version = "1.88"
 description = "Fully local PNG/JPEG -> SVG vectorizer with a native editor window. No server, no account, no cloud."
 license = "MIT"
 authors = ["Tarik"]
@@ -16,7 +16,9 @@ path = "src/main.rs"
 # that pulls crates in (egui/eframe for the UI, windows-sys for the system file
 # dialog). Everything stays offline once built.
 [dependencies]
-eframe = { version = "0.27", default-features = false, features = ["glow", "default_fonts"] }
+eframe = { version = "0.28.1", default-features = false, features = ["glow", "default_fonts"] }
+
+[target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.52", features = [
     "Win32_Foundation",
     "Win32_Networking_WinHttp",

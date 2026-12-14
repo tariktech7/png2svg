@@ -1,12 +1,36 @@
 # png2svg
 
-**Turn a PNG or JPEG into clean, editable SVG — in a normal Windows window, on your own machine.**
+**Turn PNG and JPG into editable SVG or colourful 3D prints.**
 
-No server, no browser, no account, no upload, no credits. The program decodes the
-image itself, reduces it to a palette you control, traces every area into cubic
-Bézier curves, and lets you clean up the result before you export.
+A Windows desktop editor and CLI for logos, badges and line art. Convert
+locally, adjust the result by hand, or let your AI assistant do the conversion
+through the local MCP server.
 
-![The png2svg editor](docs/screenshot.png)
+**[Download for Windows](https://github.com/tariktech7/png2svg/releases/latest)** ·
+**[Set up AI via MCP](docs/MCP.md)** ·
+[CLI examples](#command-line) · [Contributing](CONTRIBUTING.md) · [MIT](LICENSE)
+
+![png2svg desktop editor showing the source image, vector preview and conversion settings](docs/screenshot.png)
+
+| Vector graphics | 3D printing | AI-assisted conversion |
+| --- | --- | --- |
+| Editable SVG curves, palettes and cleanup tools | Printable STL and multicolour 3MF with one part per colour | Ask a compatible AI assistant to do the conversion and return the file |
+
+## AI via MCP
+
+Connect the local png2svg MCP server to a compatible AI client and ask it to
+handle the conversion for you. For example:
+
+- “Convert `logo.jpg` to editable SVG and remove the background.”
+- “Turn `badge.png` into an 80 mm wide multicolour 3MF for Bambu Studio.”
+- “Make a printable STL from `logo.png` with a 3 mm base.”
+
+The assistant can inspect the image, choose conversion settings and return
+the path to the finished file. See [MCP setup](docs/MCP.md) for the local server
+and Node.js requirements.
+
+<details>
+<summary>Desktop editor reference</summary>
 
 ## The window
 
@@ -63,7 +87,7 @@ produce a thousand tiny polygons. png2svg is a single Windows program that:
 | **Fewer curves** | *Simplify* merges two neighbouring curves into one when a single curve stays within the set distance — a small setting drops the short curves a tight fit error produces. The outline stays where it was; the file gets shorter (`--simplify`). |
 | **Tool rail** | The tools are drawn shapes, not letters: a marquee for select, a ring for circle colour, a handled curve for edge fix, an eraser for remove, a checkerboard frame for the background. Hover a button and the tooltip names it with its key (`Select (V)`). |
 | **Start window** | The window opens where you left it: size and place are kept in `%LOCALAPPDATA%\png2svg\window.txt` and restored on the next start (1280 × 840 the first time instead of a full screen). The start screen names what to do and the two keys worth knowing; a session a close left behind is offered as a small panel inside the window, not as a second box in front of it. |
-| **Window tests** | The window has tests that need no window: they build the real app from a bare `egui::Context`, draw frames headless and read back the texts, so the start screen, the restore offer, both panes and the keys are checked on every build (287 tests). |
+| **Window tests** | The window has tests that need no window: they build the real app from a bare `egui::Context`, draw frames headless and read back the texts, so the start screen, the restore offer, both panes and the keys are checked in the Rust test suite. |
 | **Compare** | Original and result over one picture with a seam: drag the seam to wipe between them. *Split* shows two panes instead, with one zoom and one pan for both, and a white line between them so the two sides are clear. Toggle with *Compare* or in the *View* menu. |
 | **Quality report** | *Quality* in the side panel measures how far the SVG strays from the picture: mean difference (`0` to `255`), the share of pixels that are clearly off, and the six worst 24 px cells. Click one of them and the view jumps to that place, at 3× or closer. |
 | **Clean up slivers** | `--despeckle N` absorbs colour islands of up to N pixels into the neighbouring colour before tracing, so no microscopic areas survive. |
@@ -81,6 +105,8 @@ tools, and the menu names the step (*Undo Merge*, *Undo Remove background*).
 over — when edits are on the stack they ask first, with the count of what would
 be lost.
 
+</details>
+
 ## Install
 
 **Installer (recommended)** — [`png2svg-setup.exe`](https://github.com/tariktech7/png2svg/releases/latest/download/png2svg-setup.exe).
@@ -93,7 +119,7 @@ entry for `.png`, `.jpg` and `.jpeg`, and uninstalls from *Settings → Apps*.
 `/uninstall` removes it again.
 
 **Portable** — [`png2svg-portable.zip`](https://github.com/tariktech7/png2svg/releases/latest/download/png2svg-portable.zip). Unzip anywhere and run `png2svg.exe`.
-Nothing is written outside the folder you export to.
+No installation is required. The app can still save local settings and recovery data.
 
 **Updates** — the program checks GitHub once at start. When a newer release
 exists, a small box appears in the top-left corner of the window with *Install
@@ -222,13 +248,19 @@ Set `PNG2SVG_TIMING=1` to print how long each stage took to stderr. A 4000 x 600
 photo with 16 colours takes about eight seconds: decode 2 s, quantise 1.5 s,
 trace 2.2 s, SVG 2.4 s.
 
-## Build the release artifacts
+## Build Windows release files
 
-```bat
-tools\package.bat
+On Windows x64, install the current stable Rust MSVC toolchain and the Visual
+Studio C++ Build Tools, then run from the repository root:
+
+```powershell
+pwsh -NoProfile -File tools/package-windows.ps1
 ```
 
-Builds `dist\png2svg-portable.zip` and `dist\png2svg-setup.exe`.
+The script verifies the executable version, checks SVG and 3MF exports, and
+writes the installer, portable ZIP, updater EXE and SHA-256 checksums to
+`dist/`. The GitHub Actions workflow runs the same script and checks the
+installer on a fresh Windows runner.
 
 ## Tests
 

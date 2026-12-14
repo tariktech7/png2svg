@@ -9,7 +9,6 @@
 /installer/app/
 /_legacy/
 /mcp/
-/out/
 /docs/HANDOVER.md
 /docs/AGENT-PLAN.md
 /tools/build-and-install.bat
@@ -18,3 +17,5 @@
 /launcher.bat
 /test_new_features.sh
 /png2svg.exe
+
+__pycache__/
