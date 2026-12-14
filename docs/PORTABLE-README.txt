@@ -9,6 +9,9 @@ tracer and the editor. The portable copy writes nothing outside the folder you
 export your SVGs to, apart from a small settings-free window layout in memory
 and the update download described below.
 
+AI assistant: the local Node.js MCP server is in mcp/server.js.
+See mcp/README.md for setup and SVG, STL and 3MF examples.
+
 What it does
 ------------
 - Opens PNG and JPEG at any size.
