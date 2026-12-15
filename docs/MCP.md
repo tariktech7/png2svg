@@ -99,18 +99,56 @@ from the source — a one-pixel band along the edges and nothing else. Tracing a
 2x left 0.36 %, and a tighter fit at 4x put 4 self-crossings in, which is why
 the error stays at 6.
 
+Measured on 20 Premier League and 18 Bundesliga crests: 1.7 % to 9.6 % of the
+pixels differ (a 500 px source scores worse than a 1200 px one, because its
+edge band is a larger share of the picture), 31 to 647 closed outlines, and 0 to
+6 self-crossings. The 500 px crests are the hard case: their letters are only a
+few pixels wide, and the recipe still keeps them closed.
+
+## Recipe for a normal photo or a busy illustration
+
+```
+vectorize { path }
+```
+
+Leave `badge` off. A photo gets 16 colours, denoise 1.4, a trace at up to 2x,
+shapes under 30 px² dropped, colour islands up to 48 px merged into their
+neighbours, and curves fitted with corner 55 / splice 45 / fit error 4 /
+length 3. The result is a clean, poster-like drawing of the picture, not a
+photo copy: a photo has thousands of shades, and a palette big enough to follow
+them turns every bit of sensor noise into its own island.
+
+Measured on 16 real photos (cosplay, a convention hall, a cat on a meadow,
+street food, Lego, model figures). A 1280x1700 street photo:
+
+| settings | rings | self-crossings | file |
+|---|---|---|---|
+| 48 colours, denoise 0, same cleanup | 9 153 | 196 | 5.3 MB |
+| **16 colours, denoise 1.4** | **4 981** | **60** | **3.9 MB** |
+
+A 1280x1281 cat photo: 3 542 rings / 493 crossings / 5.3 MB became 1 200 rings /
+25 crossings / 2.5 MB. A museum figure on a plain background kept 1.4 % of the
+pixels off, a busy street scene 30 % — a 16-colour poster cannot match a photo
+pixel for pixel, and it is not meant to.
+
+Ask for `detail: "high"` or a bigger `colours` when the user wants more of the
+picture, and `detail: "low"` or fewer `colours` for a flatter look. Flat art
+(anime line art, a screenshot, a sticker) is recognised as `flat` or `graphic`
+and keeps its own handful of colours without the blur.
+
 ## Reading the summary
 
 - `crossings` should be 0. If not, `refine` with a little more `denoise`.
 - `meanKink` under about 10° means smooth curves.
-- `paths` in the tens or low hundreds is normal. Thousands means the palette is
-  too big or the picture too detailed.
+- `paths` in the tens or low hundreds is normal for a badge. A photo has a few
+  thousand; tens of thousands means the palette is too big or the picture too
+  detailed.
 - `denoise` above 4 softens corners. Do not go past it.
 - Do not set `minArea` or `despeckle` to 0 for a file you hand over.
 
 ## Tests
 
 ```
-node mcp/test.js            # 46 checks, spawns the real server
+node mcp/test.js            # 51 checks, spawns the real server
 node mcp/test.js image.png  # same, on your own picture
 ```

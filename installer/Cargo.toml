@@ -1,6 +1,6 @@
 [package]
 name = "png2svg-setup"
-version = "1.3.1"
+version = "1.12.0"
 edition = "2021"
 description = "Installer for png2svg"
 license = "MIT"

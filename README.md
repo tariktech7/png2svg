@@ -134,13 +134,27 @@ staircase:
 ```bash
 png2svg convert shield.png -o shield.svg \
   --palette '#1b181c,#ffffff,#e3001b' --kmeans 0 --remove-background \
-  --upscale 2 --denoise 1.0 --min-area 30 --despeckle 20 \
-  --fit spline --corner 45 --splice 45 --fit-error 8 --length 6
+  --upscale 4 --denoise 1.0 --min-area 30 --despeckle 20 \
+  --fit spline --corner 45 --splice 45 --fit-error 6 --length 4
 ```
 
 Measured on a 1200x1200 shield logo with 19 letters: 57 rings, 3 colours,
-122 kB, 1.0 % of the pixels differ from the source (a 1-px band along the
-edges), about 1.3 s.
+192 kB, 0.18 % of the pixels differ from the source (a 1-px band along the
+edges), about 3.8 s. The same recipe is the `badge: true` default of the MCP
+server.
+
+A normal photo wants the opposite: fewer colours and more cleanup, so the
+result reads as a clean drawing instead of a pile of specks.
+
+```bash
+png2svg convert photo.jpg -o photo.svg \
+  --colors 16 --denoise 1.4 --upscale 2 --min-area 30 --despeckle 48 \
+  --fit spline --corner 55 --splice 45 --fit-error 4 --length 3
+```
+
+Measured on a 1280x1700 street photo: 4 981 rings, 60 self-crossings, 3.9 MB,
+about 1 s. The same picture with 48 colours and no denoise gave 9 153 rings and
+5.3 MB.
 
 `png2svg file.png` opens the editor with that file. No arguments opens the
 editor empty.

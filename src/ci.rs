@@ -538,19 +538,24 @@ pub fn image_stats(input: &Path) -> Result<String, String> {
         "unknown"
     };
 
-    // One palette entry per ~20 observed colours: a logo with 4 colours gets a
-    // tiny palette, a cartoon with 340 gets about 17 (enough for the face and
-    // the shading), a photo with 900+ saturates at 48. Fixed defaults are wrong
-    // for at least one of those three, and the caller can always override.
-    let suggested_colours = ((colours as f64 / 20.0).round() as usize).clamp(6, 48);
-    // Denoise only helps an image that is *smooth*: it is there to stop a
-    // quantised gradient from becoming a jagged band edge. Line art and
-    // cartoons have dense hard edges, and blurring those just softens the
-    // drawing, so the edge density decides.
-    let smooth = edge_density < 0.10 && style == "photo";
-    let suggested_denoise = match (smooth, format) {
-        (true, "jpeg") => 1.5,
-        (true, _) => 0.8,
+    // Flat art keeps its handful of real colours; a photo is different: it has
+    // thousands of shades, and a palette big enough to follow them turns every
+    // bit of sensor noise into its own island. Measured on real photos (cosplay,
+    // a convention hall, a cat on a meadow, street food, Lego): 48 colours gave
+    // 30 000+ tiny rings and a 6 MB file, 16 colours with denoise and a larger
+    // speckle limit gave a clean illustration of a few thousand rings. The
+    // caller can always override.
+    let suggested_colours = if style == "photo" {
+        16
+    } else {
+        ((colours as f64 / 20.0).round() as usize).clamp(6, 48)
+    };
+    // A photo always needs a little blur before quantising: a busy background
+    // is full of 1-2 px texture (stone, leaves, fabric) that a flat palette
+    // turns into hundreds of specks. Flat art has real hard edges and stays 0.
+    let suggested_denoise = match (style == "photo", format) {
+        (true, "jpeg") => 1.4,
+        (true, _) => 1.0,
         _ => 0.0,
     };
     // Upscaling is the anti-staircase lever, but its cost is quadratic in the
