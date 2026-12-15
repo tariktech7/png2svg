@@ -108,12 +108,16 @@ be lost.
 
 **Installer (recommended)** — [`png2svg-setup.exe`](https://github.com/tariktech7/png2svg/releases/latest/download/png2svg-setup.exe).
 Per-user, no administrator rights, no console window. The setup opens a small
-window: *Next* shows the install folder (*Browse…* picks another one), *Install*
-copies the files, *Finish* closes it and can start png2svg. It installs to
-`%LOCALAPPDATA%\Programs\png2svg`, adds a Start menu shortcut and an *Open with*
-entry for `.png`, `.jpg` and `.jpeg`, and uninstalls from *Settings → Apps*.
-`png2svg-setup.exe /quiet` installs the same way without a window, and
-`/uninstall` removes it again.
+window: *Next* shows the install folder (*Browse…* picks another one) and two
+ticked boxes, *Create a Start menu shortcut* and *Create a desktop shortcut* —
+clear either one you do not want. *Install* copies the files, *Finish* closes it
+and can start png2svg. It installs to `%LOCALAPPDATA%\Programs\png2svg`, adds an
+*Open with* entry for `.png`, `.jpg` and `.jpeg`, and uninstalls from
+*Settings → Apps*. Nothing flashes on the screen while it works: the registry is
+written directly, not through `reg.exe`.
+`png2svg-setup.exe /quiet` installs without a window and creates the Start menu
+entry only; add `/desktop` for both shortcuts. `/uninstall` removes the program,
+both shortcuts and the registry entries.
 
 **Portable** — [`png2svg-portable.zip`](https://github.com/tariktech7/png2svg/releases/latest/download/png2svg-portable.zip). Unzip anywhere and run `png2svg.exe`.
 Nothing is written outside the folder you export to.

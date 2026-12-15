@@ -16,6 +16,7 @@
 
 use std::ffi::c_void;
 use std::fs;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -24,7 +25,17 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const APP_NAME: &str = "png2svg";
 const PROG_ID: &str = "png2svg.Image";
 const SHORTCUT_NAME: &str = "png2svg.lnk";
-const UNINSTALL_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\png2svg";
+const UNINSTALL_KEY: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Uninstall\png2svg";
+
+/// Shell folders: the Start menu and the desktop, wherever Windows keeps them
+/// (OneDrive moves the desktop, and a hard-coded path would miss it).
+const CSIDL_PROGRAMS: i32 = 0x0002;
+const CSIDL_DESKTOPDIRECTORY: i32 = 0x0010;
+
+/// `Command::creation_flags`: start the helper without a console window, so no
+/// black box flashes on the screen.
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// The colour of the header band, the same indigo the program icon uses.
 const ACCENT: u32 = 0x00D6_5C58; // 0x00BBGGRR
@@ -191,6 +202,13 @@ extern "system" {
 extern "system" {
     fn SHBrowseForFolderW(info: *const BrowseInfoW) -> *mut c_void;
     fn SHGetPathFromIDListW(pidl: *const c_void, path: *mut u16) -> i32;
+    fn SHGetFolderPathW(
+        hwnd: Hwnd,
+        csidl: i32,
+        token: *mut c_void,
+        flags: u32,
+        path: *mut u16,
+    ) -> i32;
 }
 
 #[link(name = "ole32")]
@@ -233,6 +251,8 @@ const ID_CANCEL: i32 = 1005;
 const ID_START: i32 = 1006;
 const ID_LABEL: i32 = 1007;
 const ID_HINT: i32 = 1008;
+const ID_DESKTOP: i32 = 1009;
+const ID_MENU: i32 = 1010;
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
@@ -346,25 +366,58 @@ unsafe fn release(iface: *mut c_void) {
     call(iface);
 }
 
+/// A shell folder, wherever Windows keeps it. OneDrive moves the desktop, and
+/// a hard-coded `%USERPROFILE%\Desktop` would then put the icon in a folder
+/// nobody sees.
+fn shell_folder(csidl: i32) -> Option<PathBuf> {
+    let mut buf = vec![0u16; 260];
+    let ok = unsafe {
+        SHGetFolderPathW(
+            core::ptr::null_mut(),
+            csidl,
+            core::ptr::null_mut(),
+            0,
+            buf.as_mut_ptr(),
+        )
+    };
+    if ok != 0 {
+        return None;
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(0);
+    if len == 0 {
+        return None;
+    }
+    Some(PathBuf::from(String::from_utf16_lossy(&buf[..len])))
+}
+
 /// The per-user Start menu folder. Per-user install, per-user entry: nothing
 /// here needs administrator rights.
 fn start_menu_dir() -> Option<PathBuf> {
-    let base = std::env::var_os("APPDATA").map(PathBuf::from)?;
-    Some(
-        base.join("Microsoft")
-            .join("Windows")
-            .join("Start Menu")
-            .join("Programs"),
-    )
+    shell_folder(CSIDL_PROGRAMS).or_else(|| {
+        let base = std::env::var_os("APPDATA").map(PathBuf::from)?;
+        Some(
+            base.join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs"),
+        )
+    })
+}
+
+fn desktop_dir() -> Option<PathBuf> {
+    shell_folder(CSIDL_DESKTOPDIRECTORY)
 }
 
 fn shortcut_path() -> Option<PathBuf> {
     Some(start_menu_dir()?.join(SHORTCUT_NAME))
 }
 
-/// Writes `png2svg.lnk` into the Start menu, pointing at the installed exe.
-fn create_shortcut(exe: &Path) -> Result<PathBuf, String> {
-    let link = shortcut_path().ok_or("no APPDATA folder for the Start menu")?;
+fn desktop_shortcut_path() -> Option<PathBuf> {
+    Some(desktop_dir()?.join(SHORTCUT_NAME))
+}
+
+/// Writes `png2svg.lnk` at `link`, pointing at the installed exe.
+fn write_shortcut(link: &Path, exe: &Path) -> Result<(), String> {
     if let Some(dir) = link.parent() {
         fs::create_dir_all(dir).map_err(|e| format!("Cannot create {}: {}", dir.display(), e))?;
     }
@@ -425,41 +478,195 @@ fn create_shortcut(exe: &Path) -> Result<PathBuf, String> {
         result?;
     }
 
-    Ok(link)
+    Ok(())
 }
 
-fn remove_shortcut() {
-    if let Some(link) = shortcut_path() {
+/// The shortcuts the user asked for. A failure is logged, not fatal: the
+/// program is installed either way.
+fn create_shortcuts(exe: &Path, desktop: bool, menu: bool, logs: &mut Vec<String>) {
+    if menu {
+        match shortcut_path() {
+            Some(link) => match write_shortcut(&link, exe) {
+                Ok(()) => log(logs, format!("start menu shortcut: {}", link.display())),
+                Err(e) => log(logs, format!("start menu shortcut failed: {}", e)),
+            },
+            None => log(logs, "start menu shortcut skipped: no Start menu folder"),
+        }
+    }
+    if desktop {
+        match desktop_shortcut_path() {
+            Some(link) => match write_shortcut(&link, exe) {
+                Ok(()) => log(logs, format!("desktop shortcut: {}", link.display())),
+                Err(e) => log(logs, format!("desktop shortcut failed: {}", e)),
+            },
+            None => log(logs, "desktop shortcut skipped: no desktop folder"),
+        }
+    }
+}
+
+fn remove_shortcuts() {
+    for link in [shortcut_path(), desktop_shortcut_path()].into_iter().flatten() {
         let _ = fs::remove_file(link);
     }
 }
 
-fn reg(args: &[&str]) -> bool {
-    Command::new("reg.exe")
-        .args(args)
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+// ------------------------------------------------------------- registry ----
+//
+// The registry is written through advapi32, not through `reg.exe`. A console
+// program started from a windowed installer flashes a black window for every
+// call, and ten of them in a row look like a virus. These calls show nothing.
+
+const HKEY_CURRENT_USER: usize = 0x8000_0001;
+const KEY_WRITE: u32 = 0x0002_0006;
+const KEY_READ: u32 = 0x0002_0019;
+const REG_SZ: u32 = 1;
+const REG_DWORD: u32 = 4;
+const REG_NONE: u32 = 0;
+
+#[link(name = "advapi32")]
+extern "system" {
+    fn RegCreateKeyExW(
+        hkey: usize,
+        sub: *const u16,
+        reserved: u32,
+        class: *const u16,
+        options: u32,
+        sam: u32,
+        security: *mut c_void,
+        out: *mut usize,
+        disposition: *mut u32,
+    ) -> i32;
+    fn RegOpenKeyExW(hkey: usize, sub: *const u16, options: u32, sam: u32, out: *mut usize) -> i32;
+    fn RegSetValueExW(
+        hkey: usize,
+        name: *const u16,
+        reserved: u32,
+        kind: u32,
+        data: *const u8,
+        bytes: u32,
+    ) -> i32;
+    fn RegQueryValueExW(
+        hkey: usize,
+        name: *const u16,
+        reserved: *mut u32,
+        kind: *mut u32,
+        data: *mut u8,
+        bytes: *mut u32,
+    ) -> i32;
+    fn RegDeleteTreeW(hkey: usize, sub: *const u16) -> i32;
+    fn RegDeleteKeyValueW(hkey: usize, sub: *const u16, name: *const u16) -> i32;
+    fn RegCloseKey(hkey: usize) -> i32;
+}
+
+/// One value under `HKEY_CURRENT_USER\<key>`; the key is created when missing.
+fn reg_set(key: &str, name: &str, kind: u32, data: &[u8]) -> bool {
+    unsafe {
+        let mut handle: usize = 0;
+        let key_w = wide(key);
+        let hr = RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            key_w.as_ptr(),
+            0,
+            core::ptr::null(),
+            0,
+            KEY_WRITE,
+            core::ptr::null_mut(),
+            &mut handle,
+            core::ptr::null_mut(),
+        );
+        if hr != 0 {
+            return false;
+        }
+        let name_w = wide(name);
+        let ok = RegSetValueExW(handle, name_w.as_ptr(), 0, kind, data.as_ptr(), data.len() as u32) == 0;
+        RegCloseKey(handle);
+        ok
+    }
+}
+
+fn reg_sz(key: &str, name: &str, value: &str) -> bool {
+    let w = wide(value);
+    let bytes = unsafe { core::slice::from_raw_parts(w.as_ptr() as *const u8, w.len() * 2) };
+    reg_set(key, name, REG_SZ, bytes)
+}
+
+fn reg_dword(key: &str, name: &str, value: u32) -> bool {
+    reg_set(key, name, REG_DWORD, &value.to_ne_bytes())
+}
+
+/// A value of type REG_NONE with no data: how "Open with" lists a program.
+fn reg_none(key: &str, name: &str) -> bool {
+    reg_set(key, name, REG_NONE, &[])
+}
+
+fn reg_delete_tree(key: &str) {
+    unsafe {
+        RegDeleteTreeW(HKEY_CURRENT_USER, wide(key).as_ptr());
+    }
+}
+
+fn reg_delete_value(key: &str, name: &str) {
+    unsafe {
+        RegDeleteKeyValueW(HKEY_CURRENT_USER, wide(key).as_ptr(), wide(name).as_ptr());
+    }
 }
 
 /// A string value from the uninstall key, or `None` when it is not there.
 fn reg_read(name: &str) -> Option<String> {
-    let output = Command::new("reg.exe")
-        .args(["query", UNINSTALL_KEY, "/v", name])
-        .output()
-        .ok()?;
-    let text = String::from_utf8_lossy(&output.stdout);
-    let line = text.lines().find(|l| l.contains(name))?;
-    let (_, value) = line.split_once("REG_SZ")?;
-    let value = value.trim();
-    if value.is_empty() {
-        None
-    } else {
-        Some(value.to_string())
+    unsafe {
+        let mut handle: usize = 0;
+        let key_w = wide(UNINSTALL_KEY);
+        if RegOpenKeyExW(HKEY_CURRENT_USER, key_w.as_ptr(), 0, KEY_READ, &mut handle) != 0 {
+            return None;
+        }
+        let name_w = wide(name);
+        let mut kind = 0u32;
+        let mut bytes = 0u32;
+        let mut ok = RegQueryValueExW(
+            handle,
+            name_w.as_ptr(),
+            core::ptr::null_mut(),
+            &mut kind,
+            core::ptr::null_mut(),
+            &mut bytes,
+        ) == 0;
+        if !ok || bytes == 0 {
+            RegCloseKey(handle);
+            return None;
+        }
+        let mut buf = vec![0u8; bytes as usize];
+        ok = RegQueryValueExW(
+            handle,
+            name_w.as_ptr(),
+            core::ptr::null_mut(),
+            &mut kind,
+            buf.as_mut_ptr(),
+            &mut bytes,
+        ) == 0;
+        RegCloseKey(handle);
+        if !ok {
+            return None;
+        }
+        let units: Vec<u16> = buf
+            .chunks_exact(2)
+            .map(|c| u16::from_ne_bytes([c[0], c[1]]))
+            .collect();
+        let text = String::from_utf16_lossy(&units);
+        let text = text.trim_end_matches('\0').to_string();
+        if text.is_empty() {
+            None
+        } else {
+            Some(text)
+        }
     }
 }
 
-fn install(dir: &Path, logs: &mut Vec<String>) -> Result<PathBuf, String> {
+fn install(
+    dir: &Path,
+    logs: &mut Vec<String>,
+    desktop: bool,
+    menu: bool,
+) -> Result<PathBuf, String> {
     fs::create_dir_all(dir).map_err(|e| format!("Cannot create {}: {}", dir.display(), e))?;
     let exe = dir.join(format!("{}.exe", APP_NAME));
     fs::write(&exe, APP).map_err(|e| format!("Cannot write {}: {}", exe.display(), e))?;
@@ -467,8 +674,8 @@ fn install(dir: &Path, logs: &mut Vec<String>) -> Result<PathBuf, String> {
         dir.join("README.txt"),
         "png2svg - PNG and JPEG to SVG, entirely on this machine.\n\
          No upload, no account, no telemetry.\n\n\
-         Start it from the Start menu shortcut the installer created, or\n\
-         double-click png2svg.exe. Uninstall from Settings > Apps.\n",
+         Start it from the shortcut you chose, or double-click png2svg.exe.\n\
+         Uninstall from Settings > Apps.\n",
     );
     let _ = fs::write(dir.join("LICENSE"), include_str!("../../LICENSE"));
 
@@ -480,134 +687,36 @@ fn install(dir: &Path, logs: &mut Vec<String>) -> Result<PathBuf, String> {
     let setup = std::env::current_exe()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|_| "png2svg-setup.exe".to_string());
-    reg(&[
-        "add",
+    reg_sz(UNINSTALL_KEY, "DisplayName", "png2svg");
+    reg_sz(UNINSTALL_KEY, "DisplayVersion", VERSION);
+    reg_sz(UNINSTALL_KEY, "DisplayIcon", &display_icon);
+    reg_sz(UNINSTALL_KEY, "Publisher", "png2svg contributors");
+    reg_sz(UNINSTALL_KEY, "InstallLocation", &dir.display().to_string());
+    reg_dword(UNINSTALL_KEY, "NoModify", 1);
+    reg_sz(
         UNINSTALL_KEY,
-        "/v",
-        "DisplayName",
-        "/t",
-        "REG_SZ",
-        "/d",
-        "png2svg",
-        "/f",
-    ]);
-    reg(&[
-        "add",
-        UNINSTALL_KEY,
-        "/v",
-        "DisplayVersion",
-        "/t",
-        "REG_SZ",
-        "/d",
-        VERSION,
-        "/f",
-    ]);
-    reg(&[
-        "add",
-        UNINSTALL_KEY,
-        "/v",
-        "DisplayIcon",
-        "/t",
-        "REG_SZ",
-        "/d",
-        &display_icon,
-        "/f",
-    ]);
-    reg(&[
-        "add",
-        UNINSTALL_KEY,
-        "/v",
-        "Publisher",
-        "/t",
-        "REG_SZ",
-        "/d",
-        "png2svg contributors",
-        "/f",
-    ]);
-    reg(&[
-        "add",
-        UNINSTALL_KEY,
-        "/v",
-        "InstallLocation",
-        "/t",
-        "REG_SZ",
-        "/d",
-        &dir.display().to_string(),
-        "/f",
-    ]);
-    reg(&[
-        "add",
-        UNINSTALL_KEY,
-        "/v",
-        "NoModify",
-        "/t",
-        "REG_DWORD",
-        "/d",
-        "1",
-        "/f",
-    ]);
-    reg(&[
-        "add",
-        UNINSTALL_KEY,
-        "/v",
         "UninstallString",
-        "/t",
-        "REG_SZ",
-        "/d",
         &format!("\"{}\" /uninstall", setup),
-        "/f",
-    ]);
-    reg(&[
-        "add",
+    );
+    reg_sz(
         UNINSTALL_KEY,
-        "/v",
         "QuietUninstallString",
-        "/t",
-        "REG_SZ",
-        "/d",
         &format!("\"{}\" /uninstall /quiet", setup),
-        "/f",
-    ]);
+    );
 
     // "Open with" entry: png2svg shows up in the list without stealing the
     // default handler from the user's photo viewer.
-    reg(&[
-        "add",
-        &format!(r"HKCU\Software\Classes\{}\shell\open\command", PROG_ID),
-        "/ve",
-        "/t",
-        "REG_SZ",
-        "/d",
-        &format!("\"{}\" \"%1\"", path),
-        "/f",
-    ]);
-    reg(&[
-        "add",
-        &format!(r"HKCU\Software\Classes{}\DefaultIcon", PROG_ID),
-        "/ve",
-        "/t",
-        "REG_SZ",
-        "/d",
-        &display_icon,
-        "/f",
-    ]);
+    let open_key = format!(r"Software\Classes\{}\shell\open\command", PROG_ID);
+    reg_sz(&open_key, "", &format!("\"{}\" \"%1\"", path));
+    let icon_key = format!(r"Software\Classes{}\DefaultIcon", PROG_ID);
+    reg_sz(&icon_key, "", &display_icon);
     for ext in [".png", ".jpg", ".jpeg"] {
-        reg(&[
-            "add",
-            &format!(r"HKCU\Software\Classes{}\OpenWithProgids", ext),
-            "/v",
-            PROG_ID,
-            "/t",
-            "REG_NONE",
-            "/f",
-        ]);
+        let key = format!(r"Software\Classes{}\OpenWithProgids", ext);
+        reg_none(&key, PROG_ID);
     }
 
-    // Start menu entry, so "you can start it from the Start menu" is true.
-    match create_shortcut(&exe) {
-        Ok(link) => log(logs, format!("start menu shortcut: {}", link.display())),
-        Err(e) => log(logs, format!("start menu shortcut failed: {}", e)),
-    }
+    // The shortcuts the user ticked in the wizard.
+    create_shortcuts(&exe, desktop, menu, logs);
 
     Ok(exe)
 }
@@ -617,23 +726,13 @@ fn uninstall(logs: &mut Vec<String>) -> Result<(), String> {
     let dir = reg_read("InstallLocation")
         .map(PathBuf::from)
         .unwrap_or_else(install_dir);
-    remove_shortcut();
-    log(logs, "removed the start menu shortcut");
-    reg(&["delete", UNINSTALL_KEY, "/f"]);
+    remove_shortcuts();
+    log(logs, "removed the shortcuts");
+    reg_delete_tree(UNINSTALL_KEY);
     for ext in [".png", ".jpg", ".jpeg"] {
-        reg(&[
-            "delete",
-            &format!(r"HKCU\Software\Classes{}\OpenWithProgids", ext),
-            "/v",
-            PROG_ID,
-            "/f",
-        ]);
+        reg_delete_value(&format!(r"Software\Classes{}\OpenWithProgids", ext), PROG_ID);
     }
-    reg(&[
-        "delete",
-        &format!(r"HKCU\Software\Classes\{}", PROG_ID),
-        "/f",
-    ]);
+    reg_delete_tree(&format!(r"Software\Classes\{}", PROG_ID));
 
     let exe = dir.join(format!("{}.exe", APP_NAME));
     // A running copy locks the file. Deleting it after a short delay from a
@@ -650,6 +749,7 @@ fn uninstall(logs: &mut Vec<String>) -> Result<(), String> {
         Err(e) => {
             log(logs, format!("delete failed ({}), scheduling", e));
             let _ = Command::new("cmd.exe")
+                .creation_flags(CREATE_NO_WINDOW)
                 .args([
                     "/c",
                     "ping",
@@ -715,6 +815,8 @@ struct Wizard {
     back: Hwnd,
     cancel: Hwnd,
     start: Hwnd,
+    desk: Hwnd,
+    menu: Hwnd,
     installed: PathBuf,
     logs: Vec<String>,
 }
@@ -964,6 +1066,8 @@ impl Wizard {
                 show(self.path, false);
                 show(self.browse, false);
                 show(self.start, false);
+                show(self.desk, false);
+                show(self.menu, false);
                 set_text(self.primary, "Next");
                 show(self.primary, true);
                 show(self.back, false);
@@ -983,6 +1087,8 @@ impl Wizard {
                 show(self.path, true);
                 show(self.browse, true);
                 show(self.start, false);
+                show(self.desk, true);
+                show(self.menu, true);
                 set_text(self.primary, "Install");
                 show(self.primary, true);
                 show(self.back, true);
@@ -1000,6 +1106,8 @@ impl Wizard {
                 show(self.path, false);
                 show(self.browse, false);
                 show(self.start, false);
+                show(self.desk, false);
+                show(self.menu, false);
                 show(self.primary, false);
                 show(self.back, false);
                 set_text(self.cancel, "Cancel");
@@ -1020,7 +1128,7 @@ impl Wizard {
                 );
                 set_label(
                     self.hint,
-                    "Start it from the Start menu, or open a PNG or JPEG with it.\r\n\
+                    "Start it from the shortcut you chose, or open a PNG or JPEG with it.\r\n\
                      Uninstall it any time in Settings > Apps.",
                 );
                 show(self.label, true);
@@ -1028,6 +1136,8 @@ impl Wizard {
                 show(self.path, false);
                 show(self.browse, false);
                 show(self.start, true);
+                show(self.desk, false);
+                show(self.menu, false);
                 show(self.primary, true);
                 set_text(self.primary, "Finish");
                 show(self.back, false);
@@ -1045,13 +1155,19 @@ impl Wizard {
             message("Choose a folder for png2svg.", true);
             return;
         }
+        // Read the two shortcut boxes before the page changes: the boxes are
+        // hidden on the working page, not cleared.
+        let desktop = unsafe { IsDlgButtonChecked(self.hwnd, ID_DESKTOP) } != 0;
+        let menu = unsafe { IsDlgButtonChecked(self.hwnd, ID_MENU) } != 0;
         self.show_page(Page::Working);
         let mut logs = vec![format!(
-            "png2svg-setup {} - install to {}",
+            "png2svg-setup {} - install to {} (start menu: {}, desktop: {})",
             VERSION,
-            target.display()
+            target.display(),
+            menu,
+            desktop
         )];
-        match install(&target, &mut logs) {
+        match install(&target, &mut logs, desktop, menu) {
             Ok(exe) => {
                 log(&mut logs, "result: ok");
                 flush_log(&logs);
@@ -1280,6 +1396,33 @@ fn run_wizard() -> i32 {
             return 1;
         }
         SendMessageW(start, 0x00F1, 1, 0); // BM_SETCHECK
+        // The two shortcut choices. Both start ticked; the user can clear one.
+        let menu = create_child(
+            hwnd,
+            "button",
+            "Create a Start menu shortcut",
+            BS_AUTOCHECKBOX | WS_TABSTOP,
+            px(24),
+            px(196),
+            px(320),
+            px(24),
+            ID_MENU,
+            font,
+        );
+        let desk = create_child(
+            hwnd,
+            "button",
+            "Create a desktop shortcut",
+            BS_AUTOCHECKBOX | WS_TABSTOP,
+            px(24),
+            px(224),
+            px(320),
+            px(24),
+            ID_DESKTOP,
+            font,
+        );
+        SendMessageW(menu, 0x00F1, 1, 0); // BM_SETCHECK
+        SendMessageW(desk, 0x00F1, 1, 0);
         SendMessageW(label, WM_SETFONT, font_bold as usize, 1);
 
         let app = Box::new(Wizard {
@@ -1300,6 +1443,8 @@ fn run_wizard() -> i32 {
             back,
             cancel,
             start,
+            desk,
+            menu,
             installed: PathBuf::new(),
             logs: Vec::new(),
         });
@@ -1340,6 +1485,11 @@ fn main() {
     let remove = args
         .iter()
         .any(|a| a.eq_ignore_ascii_case("/uninstall") || a.eq_ignore_ascii_case("--uninstall"));
+    // A silent install makes the Start menu entry; `/desktop` adds the desktop
+    // one too, for a script that wants both.
+    let desktop = args
+        .iter()
+        .any(|a| a.eq_ignore_ascii_case("/desktop") || a.eq_ignore_ascii_case("--desktop"));
 
     if remove {
         let mut lines = vec![format!("png2svg-setup {} - uninstall", VERSION)];
@@ -1374,7 +1524,9 @@ fn main() {
     if quiet {
         // Silent install, for a script or a machine setup.
         let mut lines = vec![format!("png2svg-setup {} - quiet install", VERSION)];
-        let result = install(&install_dir(), &mut lines);
+        // A silent install has no wizard to ask: it creates the Start menu
+        // entry and leaves the desktop alone unless `/desktop` is given.
+        let result = install(&install_dir(), &mut lines, desktop, true);
         log(
             &mut lines,
             match &result {
