@@ -179,15 +179,11 @@ impl Plan {
 
     /// One line for the status bar and the terminal.
     pub fn describe(&self) -> String {
-        format!(
-            "{}: {} colours, traced at {}x",
-            match self.kind {
-                Kind::Flat => "flat artwork",
-                Kind::Photo => "photo",
-            },
-            self.colors,
-            self.upscale
-        )
+        let kind = match self.kind {
+            Kind::Flat => "flat artwork",
+            Kind::Photo => "photo",
+        };
+        format!("{kind}, {} colours", self.colors)
     }
 }
 

@@ -299,6 +299,60 @@ pub fn rasterize_layers(layers: &[Layer], w: usize, h: usize, scale: usize) -> V
     draw(layers, &View { width: w * s, height: h * s, scale: s as f64, x: 0.0, y: 0.0 })
 }
 
+/// A part of a picture at any size: straight RGBA. `view` counts in pixels of
+/// the picture. Every output pixel is the average of what lies under it, so a
+/// large photo stays clean when it is shrunk and a small one shows its pixels.
+pub fn sample(img: &Image, view: &View) -> Vec<u8> {
+    let (w, h) = (view.width, view.height);
+    let mut out = vec![0u8; w * h * 4];
+    if w == 0 || h == 0 || img.width == 0 || img.height == 0 {
+        return out;
+    }
+    // Which pixels lie under an output pixel, and how much of each.
+    let spans = |n: usize, from: f64, limit: usize| -> Vec<(usize, Vec<f32>)> {
+        (0..n)
+            .map(|i| {
+                let a = (from + i as f64 / view.scale).clamp(0.0, limit as f64);
+                let b = (from + (i + 1) as f64 / view.scale).clamp(0.0, limit as f64);
+                let first = (a as usize).min(limit - 1);
+                let share = |p: usize| ((b.min((p + 1) as f64) - a.max(p as f64)) * view.scale) as f32;
+                (first, (first..(b.ceil() as usize).max(first)).map(share).collect())
+            })
+            .collect()
+    };
+    let (across, down) = (spans(w, view.x, img.width), spans(h, view.y, img.height));
+    let band = h.div_ceil(crate::parallel::threads().min(h.div_ceil(32)).max(1));
+    std::thread::scope(|scope| {
+        for (rows, down) in out.chunks_mut(band * w * 4).zip(down.chunks(band)) {
+            let across = &across;
+            scope.spawn(move || {
+                for (row, (top, parts)) in rows.chunks_mut(w * 4).zip(down) {
+                    for (to, (left, shares)) in row.chunks_exact_mut(4).zip(across) {
+                        let mut sum = [0f32; 4];
+                        for (dy, fy) in parts.iter().enumerate() {
+                            let at = (top + dy) * img.width + left;
+                            for (p, fx) in img.pixels[at..].iter().zip(shares) {
+                                let k = fx * fy * p.a as f32;
+                                sum[0] += k * p.r as f32;
+                                sum[1] += k * p.g as f32;
+                                sum[2] += k * p.b as f32;
+                                sum[3] += k;
+                            }
+                        }
+                        if sum[3] > 0.5 {
+                            for k in 0..3 {
+                                to[k] = (sum[k] / sum[3] + 0.5) as u8;
+                            }
+                            to[3] = (sum[3] + 0.5) as u8;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    out
+}
+
 /// Shrink to at most `max` pixels on the longer side; never enlarges.
 pub fn fit(img: Image, max: usize) -> Image {
     let side = img.width.max(img.height);
@@ -428,5 +482,25 @@ mod tests {
         assert_eq!(fit(Image::blank(40, 10), 200).width, 40);
         let big = enlarge(Image::blank(40, 10), 130);
         assert_eq!((big.width, big.height), (120, 30));
+    }
+
+    #[test]
+    fn a_sampled_picture_is_exact_at_every_size() {
+        let mut img = Image::blank(4, 2);
+        for (i, p) in img.pixels.iter_mut().enumerate() {
+            *p = if i % 4 < 2 { Rgba::new(200, 0, 0, 255) } else { Rgba::new(0, 100, 0, 255) };
+        }
+        let view = |width, height, scale, x| View { width, height, scale, x, y: 0.0 };
+        let same = sample(&img, &view(4, 2, 1.0, 0.0));
+        assert_eq!(&same[..4], [200, 0, 0, 255]);
+        assert_eq!(&same[8..12], [0, 100, 0, 255]);
+        // Half the size, half a pixel moved: the middle one sees both colours.
+        assert_eq!(sample(&img, &view(1, 1, 0.5, 1.0)), [100, 50, 0, 255]);
+        // Three times the size: hard pixels, no blur.
+        let large = sample(&img, &view(12, 6, 3.0, 0.0));
+        assert_eq!(&large[5 * 4..6 * 4], [200, 0, 0, 255]);
+        assert_eq!(&large[6 * 4..7 * 4], [0, 100, 0, 255]);
+        // Outside the picture there is nothing.
+        assert_eq!(sample(&img, &view(1, 1, 1.0, 9.0)), [0, 0, 0, 0]);
     }
 }

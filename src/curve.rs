@@ -61,29 +61,6 @@ pub fn dist(a: Pt, b: Pt) -> f64 {
     a.sub(b).norm()
 }
 
-/// Direction of a normalised vector as an angle in `[-π, π]`.
-fn angle(p: Pt) -> f64 {
-    if p.y.is_sign_negative() {
-        -p.x.acos()
-    } else {
-        p.x.acos()
-    }
-}
-
-/// Signed difference `to - from` wrapped into `[-π, π]`.
-fn signed_angle_difference(from: f64, to: f64) -> f64 {
-    let mut to = to;
-    if from > to {
-        to += 2.0 * std::f64::consts::PI;
-    }
-    let diff = to - from;
-    if diff > std::f64::consts::PI {
-        diff - 2.0 * std::f64::consts::PI
-    } else {
-        diff
-    }
-}
-
 /// The weights of the four points of a cubic.
 fn bernstein(u: f64) -> [f64; 4] {
     let v = 1.0 - u;

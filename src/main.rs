@@ -281,11 +281,11 @@ fn convert(input: &Path, out_path: &Path, cfg: &Config) -> Result<Report, String
     if cfg.preview.is_some() || cfg.compare.is_some() {
         let picture = preview::picture(&layers, q.width, q.height, 2048);
         if let Some(path) = &cfg.preview {
-            write_out(path, &png::encode_small(picture.width, picture.height, &picture.pixels))?;
+            write_out(path, &png::encode(picture.width, picture.height, &picture.pixels))?;
         }
         if let Some(path) = &cfg.compare {
             let both = preview::side_by_side(&original, &picture, 640);
-            write_out(path, &png::encode_small(both.width, both.height, &both.pixels))?;
+            write_out(path, &png::encode(both.width, both.height, &both.pixels))?;
         }
     }
 

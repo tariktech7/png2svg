@@ -3,6 +3,7 @@
 //! The command line, the batch window and the editor all go through here, so
 //! what the editor shows can never drift from what the command line writes.
 
+use crate::editor::Origin;
 use crate::cli::{Config, FitMode};
 use crate::curve;
 use crate::image::{Image, Rgba};
@@ -171,6 +172,9 @@ pub struct Geometry {
 /// the fit.
 #[derive(Default)]
 pub struct Outlines {
+    /// What the labels and colours were before the first edit, when there were
+    /// edits: the pixels of the picture still show that.
+    pub origin: Option<std::sync::Arc<Origin>>,
     key: Option<(u64, bool, u64, usize)>,
     graph: Option<Graph>,
     gradients: Vec<crate::gradient::Gradient>,
@@ -213,13 +217,22 @@ impl Outlines {
         let started = std::time::Instant::now();
         // A picture of another size cannot say anything about this map.
         let source = source.filter(|s| (s.width, s.height) == (w, h));
+        let origin = self.origin.clone().filter(|o| o.labels.len() == labels.len() && o.palette.len() == palette.len());
+        let painted = palette;
+        let palette = origin.as_ref().map_or(palette, |o| &o.palette);
+        let changed: Vec<bool> = painted.iter().zip(palette).map(|(a, b)| a != b).collect();
+        let edited = origin.as_ref().zip(source).and_then(|(o, s)| edited_picture(s, labels, &o.labels, palette));
         let clean = outline::absorb_small(labels, palette, source, w, h, cfg.min_area);
         let labels = clean.as_deref().unwrap_or(labels);
-        let shading = source.filter(|_| cfg.gradients).and_then(|s| crate::gradient::shade(labels, palette, s));
+        let shading = edited
+            .as_ref()
+            .or(source)
+            .filter(|_| cfg.gradients)
+            .and_then(|s| crate::gradient::shade(labels, palette, s, &changed));
         let labels = shading.as_ref().map_or(labels, |s| &s.labels);
         let graph = Graph::new(labels, palette, w, h, source);
         let rings = graph.rings(palette.len());
-        let solid = |l: i32| l >= 0 && palette.get(l as usize).map_or(false, |c| c.a == 255);
+        let solid = |l: i32| l >= 0 && painted.get(l as usize).map_or(false, |c| c.a == 255);
         self.buried = rings
             .iter()
             .enumerate()
@@ -308,7 +321,11 @@ impl Outlines {
                 if patch > 0 {
                     let shades = &mut layer.shades;
                     let at = *shade_of.entry(patch).or_insert_with(|| {
-                        let gradient = self.gradients[patch as usize - 1].clone();
+                        let gradient = &self.gradients[patch as usize - 1];
+                        let gradient = match self.origin.as_ref().and_then(|o| o.palette.get(colour)) {
+                            Some(&from) if from != palette[colour] => gradient.moved(from, palette[colour]),
+                            _ => gradient.clone(),
+                        };
                         shades.push(svg::Shade { gradient, rings: Vec::new(), seams: Vec::new() });
                         shades.len() - 1
                     });
@@ -323,6 +340,29 @@ impl Outlines {
         }
         layers
     }
+}
+
+/// The picture as it would be had it been drawn the way it was edited: what was
+/// merged into another colour has that colour. The soft pixels around it go with
+/// it. `None` when nothing was merged.
+fn edited_picture(source: &Image, labels: &[i32], before: &[i32], palette: &[Rgba]) -> Option<Image> {
+    let (w, h) = (source.width, source.height);
+    let mut out: Option<Image> = None;
+    for (i, (&l, &was)) in labels.iter().zip(before).enumerate() {
+        if l < 0 || l == was {
+            continue;
+        }
+        let out = out.get_or_insert_with(|| source.clone());
+        let (x, y) = (i % w, i / w);
+        for ny in y.saturating_sub(2)..(y + 3).min(h) {
+            for nx in x.saturating_sub(2)..(x + 3).min(w) {
+                if labels[ny * w + nx] == l {
+                    out.pixels[ny * w + nx] = palette[l as usize];
+                }
+            }
+        }
+    }
+    out
 }
 
 /// A stretch of border that is not closed.

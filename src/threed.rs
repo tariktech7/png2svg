@@ -17,32 +17,12 @@
 //! * **Flattening.** `flatness > 0` converts Bezier chains to polygons within
 //!   a pixel tolerance, for consumers that dislike curve segments.
 
-// Parts of this module's surface (unit helpers, defect descriptions, the
-// document seam) are consumed by the CLI integration and the tests below
-// rather than by other modules of the crate, so the binary-only dead-code
-// lint is relaxed here instead of at every item.
-#![allow(dead_code)]
-
 use crate::cli::Target3dOptions;
 use crate::curve::{self, Cubic};
 use crate::svg::{self, FillRule, Layer, Options as SvgOptions, RenderStyle, Ring};
 
 /// 1 mm in CSS pixels: 96/25.4 = 3.7795275590551185.
 pub const PX_PER_MM: f64 = 96.0 / 25.4;
-/// 1 px in millimetres: 25.4/96 = 0.2645833333333333.
-pub const MM_PER_PX: f64 = 25.4 / 96.0;
-/// Default nozzle diameter for the thin-wall warning (mm).
-pub const DEFAULT_NOZZLE_MM: f64 = 0.4;
-
-/// Pixels to millimetres.
-pub fn px_to_mm(px: f64) -> f64 {
-    px * MM_PER_PX
-}
-
-/// Millimetres to pixels.
-pub fn mm_to_px(mm: f64) -> f64 {
-    mm * PX_PER_MM
-}
 
 /// Why a 3D conversion was refused. 3D defaults to fail-loud: a defect that
 /// survives into the mesh (open loop, self-intersection) is worse than no file.
@@ -212,7 +192,6 @@ pub struct ThreedReport {
     pub rings_flattened: usize,
     pub duplicate_nodes_removed: usize,
     pub thin_walls: Vec<WallWarn>,
-    pub forced_include_size: bool,
 }
 
 impl ThreedReport {
@@ -889,7 +868,6 @@ pub fn prepare(
     };
     // A 3D document without width/height has no physical size at all, which is
     // the very defect this mode exists to fix, so the size attributes stay.
-    let forced_include_size = !opts.include_size;
     opts.include_size = true;
 
     let style = RenderStyle {
@@ -908,7 +886,6 @@ pub fn prepare(
         rings_flattened,
         duplicate_nodes_removed,
         thin_walls: thin,
-        forced_include_size,
     };
     Ok((opts, style, report))
 }
@@ -973,7 +950,7 @@ mod tests {
             width_mm,
             height_mm,
             scale: 1.0,
-            nozzle_mm: DEFAULT_NOZZLE_MM,
+            nozzle_mm: crate::cli::DEFAULT_NOZZLE_MM,
             flatness: 0.0,
             fill_rule: FillRule::Nonzero,
             precision: 2,
@@ -983,19 +960,6 @@ mod tests {
     }
 
     // ------------------------------------------------------------- units ----
-
-    #[test]
-    fn mm_px_constants_are_exact() {
-        // 1 mm = 96/25.4 px = 3.7795 px (CSS reference pixel).
-        assert!((PX_PER_MM - 96.0 / 25.4).abs() < 1e-15);
-        assert!((mm_to_px(1.0) - 3.7795).abs() < 5e-5, "1 mm must be ~3.7795 px");
-        assert!((mm_to_px(1.0) - 3.7795275590551185).abs() < 1e-12);
-        assert!((MM_PER_PX - 25.4 / 96.0).abs() < 1e-15);
-        assert!((px_to_mm(1.0) - 0.264583).abs() < 1e-6, "1 px must be ~0.264583 mm");
-        assert!((px_to_mm(96.0) - 25.4).abs() < 1e-12, "96 px must be 25.4 mm");
-        let mm = px_to_mm(37.0);
-        assert!((mm_to_px(mm) - 37.0).abs() < 1e-12, "round trip must be exact");
-    }
 
     #[test]
     fn width_mm_derives_viewbox_scaled_size() {
@@ -1287,9 +1251,8 @@ mod tests {
             include_size: false, // as if --no-size was passed
             ..opts_3d(Some(10.0), None)
         };
-        let (opts, style, report) = prepare(&mut layers, 10, 10, &o).unwrap();
+        let (opts, style, _) = prepare(&mut layers, 10, 10, &o).unwrap();
         assert!(opts.include_size, "a 3D document without width/height has no size");
-        assert!(report.forced_include_size);
         let doc = svg::render_styled(&layers, &opts, Some(&style), None);
         assert!(doc.contains("width=\"10mm\" height=\"10mm\""));
     }
@@ -1317,7 +1280,7 @@ mod tests {
         let mut cfg = Config::default();
         assert!(!cfg.is_3d());
         assert_eq!(cfg.effective_fill_rule(), FillRule::EvenOdd, "screen default stays evenodd");
-        assert_eq!(cfg.nozzle_mm, DEFAULT_NOZZLE_MM);
+        assert_eq!(cfg.nozzle_mm, crate::cli::DEFAULT_NOZZLE_MM);
         assert_eq!(cfg.flatness, 0.0);
 
         cfg.target = Target::ThreeD;

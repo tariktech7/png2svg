@@ -25,8 +25,6 @@ pub enum FitMode {
     Spline,
 }
 
-// ===== BEGIN 3D target block (owner: A6 svg3d-engineer; append further
-// settings flags *after* this block, do not interleave) =====
 /// Output medium. `Screen` is the unchanged legacy path; `ThreeD` adds
 /// millimetre units, nonzero winding and geometry checks.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -40,9 +38,7 @@ pub const DEFAULT_NOZZLE_MM: f64 = 0.4;
 
 /// Everything `crate::threed` needs to prepare the 3D target. Built from the
 /// parsed flags by [`Config::threed_options`] so flag validation and flag
-/// consumption cannot drift apart. The fields are read by `crate::threed`,
-/// which the pipeline integration wires in.
-#[allow(dead_code)]
+/// consumption cannot drift apart.
 #[derive(Clone, Debug)]
 pub struct Target3dOptions {
     pub width_mm: Option<f64>,
@@ -55,7 +51,6 @@ pub struct Target3dOptions {
     pub include_size: bool,
     pub background: Option<Rgba>,
 }
-// ===== END 3D target block =====
 
 /// Which layer of the precedence chain last set a field. The chain is
 /// `Default -> --preset -> png2svg.toml -> CLI` (docs/SETTINGS.md §3.1), and
@@ -173,8 +168,7 @@ pub struct Config {
     /// A logo on a plain field loses the field and keeps the white inside it,
     /// which is what "remove the background" means for a picture like that.
     pub remove_background: bool,
-    // ===== BEGIN 3D target block (owner: A6 svg3d-engineer) =====
-    pub target: Target,
+        pub target: Target,
     /// Physical width in mm; the height follows the image aspect ratio.
     pub width_mm: Option<f64>,
     /// Physical height in mm; the width follows the image aspect ratio.
@@ -195,8 +189,7 @@ pub struct Config {
     pub back: crate::stl::BackSide,
     /// Height difference between two neighbouring colour areas, in millimetres.
     pub step_mm: f64,
-    // ===== END 3D target block =====
-    pub kmeans: u32,
+        pub kmeans: u32,
     /// Significant bits per RGB channel when forming regions (1..=8). Lower
     /// merges near-identical colours, which is what decides how many gradient
     /// layers survive. The output colour itself keeps full precision.
@@ -272,8 +265,7 @@ impl Default for Config {
             upscale: 1,
             denoise: 0.0,
             remove_background: false,
-            // ===== BEGIN 3D target block (owner: A6 svg3d-engineer) =====
-            target: Target::Screen,
+                        target: Target::Screen,
             width_mm: None,
             height_mm: None,
             nozzle_mm: DEFAULT_NOZZLE_MM,
@@ -284,8 +276,7 @@ impl Default for Config {
             thickness_mm: crate::stl::DEFAULT_THICKNESS_MM,
             back: crate::stl::BackSide::Flat,
             step_mm: crate::stl::DEFAULT_STEP_MM,
-            // ===== END 3D target block =====
-            kmeans: 4,
+                        kmeans: 4,
             color_precision: 8,
             palette: Vec::new(),
             bw_adaptive: false,
@@ -469,11 +460,6 @@ impl Config {
     }
 }
 
-// ===== BEGIN 3D target block (owner: A6 svg3d-engineer) =====
-// `is_3d` / `threed_options` are consumed by the pipeline integration (the
-// Lead wires `render_document` behind `cfg.is_3d()`); they are exercised by
-// the threed tests already.
-#[allow(dead_code)]
 impl Config {
     /// Whether the 3D target is active.
     pub fn is_3d(&self) -> bool {
@@ -505,7 +491,6 @@ impl Config {
         }
     }
 }
-// ===== END 3D target block =====
 
 pub fn help_text() -> String {
     format!(
@@ -1348,8 +1333,7 @@ pub fn parse(args: Vec<String>) -> Result<Config, CliError> {
                 }
                 cfg.upscale = v as u32;
             }
-            // ===== BEGIN 3D target block (owner: A6 svg3d-engineer) =====
-            "--target" => {
+                        "--target" => {
                 let v = value!().to_ascii_lowercase();
                 cfg.target = match v.as_str() {
                     "screen" | "2d" | "screen-mode" => Target::Screen,
@@ -1443,8 +1427,7 @@ pub fn parse(args: Vec<String>) -> Result<Config, CliError> {
                     }
                 };
             }
-            // ===== END 3D target block =====
-            // Settings layer (A4, Phase B): resolved in the pre-scan above,
+                        // Settings layer (A4, Phase B): resolved in the pre-scan above,
             // before the file layer, because every flag set here must win.
             "--preset" => {
                 value!(); // consumed; the bundle is already layered in

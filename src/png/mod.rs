@@ -10,4 +10,4 @@ mod encode;
 mod inflate;
 
 pub use decoder::decode_png;
-pub use encode::encode_small;
+pub use encode::encode;

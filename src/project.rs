@@ -28,6 +28,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::cli::{Config, FitMode};
+use crate::editor::Origin;
 use crate::image::Rgba;
 use crate::preset::PresetKind;
 use crate::quantize::Mode;
@@ -35,9 +36,9 @@ use crate::quantize::Mode;
 const MAGIC: &[u8; 4] = b"PSPJ";
 /// 2 added the seam cover and the simplify tolerance to the settings block,
 /// 3 added the gradient switch, 4 measures the curve error against the real
-/// border. Older files still load, with the values they do not have at their
-/// defaults.
-const VERSION: u16 = 4;
+/// border, 5 keeps what the picture was before the edits. Older files still
+/// load, with the values they do not have at their defaults.
+const VERSION: u16 = 5;
 
 /// One saved session.
 #[derive(Clone)]
@@ -54,6 +55,8 @@ pub struct Project {
     pub cfg: Config,
     pub upscale: u32,
     pub denoise: f64,
+    /// The labels and colours before the first edit, when there were edits.
+    pub origin: Option<Origin>,
 }
 
 impl Project {
@@ -118,21 +121,13 @@ impl Project {
             out.extend_from_slice(&[c.r, c.g, c.b, c.a]);
         }
 
-        // Run-length encoded label map.
-        let mut runs: Vec<(i32, u32)> = Vec::new();
-        for &l in &self.labels {
-            match runs.last_mut() {
-                Some((value, len)) if *value == l && *len < u32::MAX => *len += 1,
-                _ => runs.push((l, 1)),
-            }
-        }
-        out.extend_from_slice(&(runs.len() as u32).to_le_bytes());
-        for (value, len) in runs {
-            out.extend_from_slice(&value.to_le_bytes());
-            out.extend_from_slice(&len.to_le_bytes());
-        }
-
+        write_labels(&mut out, &self.labels);
         write_settings(&mut out, &self.cfg, self.upscale, self.denoise);
+        out.push(self.origin.is_some() as u8);
+        if let Some(o) = &self.origin {
+            out.extend(o.palette.iter().flat_map(|c| [c.r, c.g, c.b, c.a]));
+            write_labels(&mut out, &o.labels);
+        }
         Ok(out)
     }
 
@@ -168,26 +163,17 @@ impl Project {
         }
         let fixed = r.colours()?;
 
-        let pair_count = r.u32()? as usize;
-        let total = width * height;
-        let mut labels: Vec<i32> = Vec::with_capacity(total);
-        for _ in 0..pair_count {
-            let value = r.i32()?;
-            let len = r.u32()? as usize;
-            if labels.len() + len > total {
-                return Err("the label map is longer than the picture".to_string());
-            }
-            labels.resize(labels.len() + len, value);
-        }
-        if labels.len() != total {
-            return Err("the label map is shorter than the picture".to_string());
-        }
-        if labels.iter().any(|&l| l >= palette.len() as i32) {
-            return Err("a label points at a colour the palette does not have".to_string());
-        }
+        let labels = r.labels(width * height, palette.len())?;
 
         let (mut cfg, upscale, denoise) = read_settings(&mut r, version)?;
         cfg.palette = fixed;
+        let origin = if version >= 5 && r.u8()? != 0 {
+            let colour = |b: &[u8]| Rgba::new(b[0], b[1], b[2], b[3]);
+            let before = r.take(palette.len() * 4)?.chunks_exact(4).map(colour).collect();
+            Some(Origin { palette: before, labels: r.labels(width * height, palette.len())? })
+        } else {
+            None
+        };
         Ok(Project {
             input,
             width,
@@ -197,6 +183,7 @@ impl Project {
             cfg,
             upscale,
             denoise,
+            origin,
         })
     }
 }
@@ -229,6 +216,16 @@ pub fn drop_autosave() {
 }
 
 // ------------------------------------------------------------------ settings --
+
+/// A label map, run-length encoded.
+fn write_labels(out: &mut Vec<u8>, labels: &[i32]) {
+    let runs: Vec<&[i32]> = labels.chunk_by(|a, b| a == b).collect();
+    out.extend_from_slice(&(runs.len() as u32).to_le_bytes());
+    for run in runs {
+        out.extend_from_slice(&run[0].to_le_bytes());
+        out.extend_from_slice(&(run.len() as u32).to_le_bytes());
+    }
+}
 
 fn write_settings(out: &mut Vec<u8>, cfg: &Config, upscale: u32, denoise: f64) {
     for v in [
@@ -362,6 +359,26 @@ impl<'a> Reader<'a> {
         self.at += n;
         Ok(slice)
     }
+    /// What `write_labels` wrote.
+    fn labels(&mut self, total: usize, colours: usize) -> Result<Vec<i32>, String> {
+        let runs = self.u32()? as usize;
+        let mut labels: Vec<i32> = Vec::with_capacity(total);
+        for _ in 0..runs {
+            let value = self.i32()?;
+            let len = self.u32()? as usize;
+            if labels.len() + len > total {
+                return Err("the label map is longer than the picture".to_string());
+            }
+            if value >= colours as i32 {
+                return Err("a label points at a colour the palette does not have".to_string());
+            }
+            labels.resize(labels.len() + len, value);
+        }
+        if labels.len() != total {
+            return Err("the label map is shorter than the picture".to_string());
+        }
+        Ok(labels)
+    }
     fn u8(&mut self) -> Result<u8, String> {
         Ok(self.take(1)?[0])
     }
@@ -430,6 +447,7 @@ mod tests {
             cfg,
             upscale: 2,
             denoise: 0.75,
+            origin: None,
         }
     }
 
@@ -454,13 +472,27 @@ mod tests {
         assert!(back.cfg.gradients, "the gradient switch survives");
     }
 
+    /// What was there before the edits comes back as well: the borders are
+    /// measured with it.
+    #[test]
+    fn the_state_before_the_edits_survives() {
+        let mut p = sample();
+        let before = Origin { labels: p.labels.clone(), palette: p.palette.clone() };
+        p.labels.fill(0);
+        p.palette[0] = Rgba::new(1, 2, 3, 255);
+        p.origin = Some(before.clone());
+        let back = Project::decode(&p.encode().unwrap()).unwrap().origin.expect("the origin");
+        assert_eq!((back.labels, back.palette), (before.labels, before.palette));
+    }
+
     /// A file from the build before the seam cover existed must still open: it
-    /// is the same bytes, sixteen shorter, with an older version number.
+    /// is the same bytes, a little shorter, with an older version number.
     #[test]
     fn a_version_1_file_still_opens() {
         let bytes = sample().encode().unwrap();
-        // Version 1 knows neither the two numbers nor the switch: 16 + 1 bytes.
-        let mut old = bytes[..bytes.len() - 17].to_vec();
+        // Version 1 knows neither the two numbers nor the switch nor the state
+        // before the edits: 16 + 1 + 1 bytes.
+        let mut old = bytes[..bytes.len() - 18].to_vec();
         old[4] = 1;
         old[5] = 0;
         let back = Project::decode(&old).expect("version 1 must load");
@@ -474,7 +506,7 @@ mod tests {
     #[test]
     fn a_version_2_file_keeps_its_numbers() {
         let bytes = sample().encode().unwrap();
-        let mut old = bytes[..bytes.len() - 1].to_vec();
+        let mut old = bytes[..bytes.len() - 2].to_vec();
         old[4] = 2;
         old[5] = 0;
         let back = Project::decode(&old).expect("version 2 must load");
@@ -513,6 +545,7 @@ mod tests {
             cfg: Config::default(),
             upscale: 1,
             denoise: 0.0,
+            origin: None,
         };
         let bytes = p.encode().unwrap();
         assert!(
