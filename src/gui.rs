@@ -15,12 +15,12 @@ use std::path::{Path, PathBuf};
 use eframe::egui;
 
 use crate::cli::{Config, Source};
-use crate::curve::Cubic;
 use crate::preset::PresetKind;
 use crate::editor::{Editor, Expand};
 use crate::image::Image;
 use crate::pipeline::Geometry;
-use crate::svg::{Layer, Ring};
+use crate::preview::{rasterize_layers, vector_scale};
+use crate::svg::Layer;
 
 // ------------------------------------------------------------------ palette ----
 
@@ -132,6 +132,8 @@ struct BatchUi {
     skipped: usize,
     overwrite: bool,
     started: std::time::Instant,
+    /// The picture being converted right now, on its worker thread.
+    rx: Option<std::sync::mpsc::Receiver<crate::batch::Done>>,
     /// The summary was written to the status line already.
     finished: bool,
 }
@@ -157,12 +159,18 @@ struct Built {
     /// The vector layers themselves, in the pixel size of `editor`.
     layers: Vec<Layer>,
     ms: u128,
+    /// What Auto picked, when it was asked.
+    plan: Option<crate::auto::Plan>,
 }
 
-/// One file on its way in: the worker that reads and traces it.
+/// One picture on its way in: the worker that reads and traces it.
 struct Loading {
     name: String,
-    path: PathBuf,
+    /// `None` for a pasted picture.
+    path: Option<PathBuf>,
+    /// The picture is open already and only traced again. Holds what the status
+    /// line says when that is done; zoom and place stay.
+    again: Option<String>,
     rx: std::sync::mpsc::Receiver<Result<Built, String>>,
 }
 
@@ -215,6 +223,7 @@ pub struct EditorApp {
     vector_size: (usize, usize),
     overlay_buf: Vec<u8>,
 
+    original_tex: Option<egui::TextureHandle>,
     raster_tex: Option<egui::TextureHandle>,
     vector_tex: Option<egui::TextureHandle>,
     overlay_tex: Option<egui::TextureHandle>,
@@ -281,6 +290,26 @@ pub struct EditorApp {
     stl_back: crate::stl::BackSide,
     /// The print preview, while its window is open.
     preview: Option<Preview>,
+    /// New pictures get their settings picked for them. On from the start, off
+    /// as soon as a preset or a slider says otherwise.
+    auto: bool,
+    /// What was picked for the open picture.
+    plan: Option<crate::auto::Plan>,
+    /// Size of the pane the picture is drawn in, for zooming around its middle.
+    stage: egui::Vec2,
+    /// The files opened last, newest first.
+    recent: Vec<PathBuf>,
+    /// The file just written, shown with a button that leads to it.
+    toast: Option<(PathBuf, std::time::Instant)>,
+    /// The SVG this session wrote: writing it again needs no question.
+    written: Option<PathBuf>,
+    /// The label-map version the user kept on purpose, in a project file.
+    kept_version: u64,
+    /// V is held down. egui swallows the press of Ctrl+V, so a release without
+    /// a press is how a paste shows.
+    v_down: bool,
+    /// The palette size while its slider is being dragged.
+    color_drag: Option<f32>,
 }
 
 /// The print preview window: the mesh it shows, where the camera stands and the
@@ -314,9 +343,10 @@ impl EditorApp {
         // width of the column.
         let remembered = crate::window::load();
         app.closed_sections = remembered.closed_sections;
+        app.recent = remembered.recent;
         app.seed_sections(&cc.egui_ctx);
         if let Some(path) = input {
-            app.load(&path);
+            app.open_path(&path);
         }
         app.check_for_update(&cc.egui_ctx);
         app
@@ -338,7 +368,7 @@ impl EditorApp {
             ring_cache: crate::pipeline::RingCache::default(),
             svg: String::new(),
             geometry: Geometry::default(),
-            view: ViewMode::Raster,
+            view: ViewMode::Vector,
             compare: true,
             tool: Tool::Select,
             wheel_mode: WheelMode::Touching,
@@ -354,6 +384,7 @@ impl EditorApp {
             vector_buf: Vec::new(),
             vector_size: (0, 0),
             overlay_buf: Vec::new(),
+            original_tex: None,
             raster_tex: None,
             vector_tex: None,
             overlay_tex: None,
@@ -362,7 +393,7 @@ impl EditorApp {
             shot_frames: 0,
             shot_done: false,
             marked: None,
-            status: "Open a PNG or JPEG to begin.".to_string(),
+            status: "Open a PNG, JPEG or BMP to begin.".to_string(),
             warn: None,
             upscale: 1,
             denoise: 0.0,
@@ -397,10 +428,55 @@ impl EditorApp {
             stl_keep: true,
             stl_back: crate::stl::BackSide::Flat,
             preview: None,
+            auto: true,
+            plan: None,
+            stage: egui::Vec2::ZERO,
+            recent: Vec::new(),
+            toast: None,
+            written: None,
+            kept_version: 0,
+            v_down: false,
+            color_drag: None,
         }
     }
 
     // ------------------------------------------------------------- document ----
+
+    /// Open whatever was dropped, pasted or picked: one picture or project goes
+    /// into the window, a folder or several files into the Batch window.
+    fn open_paths(&mut self, paths: &[PathBuf]) {
+        match paths {
+            [] => {}
+            [one] if !one.is_dir() => self.open_path(one),
+            _ => match crate::files::expand(paths, false) {
+                Ok((files, _)) => self.open_batch(&files),
+                Err(e) => self.fail(e),
+            },
+        }
+    }
+
+    fn open_path(&mut self, path: &Path) {
+        if !path.is_file() {
+            self.recent.retain(|p| p != path);
+            self.fail(format!("{} is not there any more.", path.display()));
+            return;
+        }
+        if !self.confirm_replace() {
+            self.note("Nothing changed.");
+            return;
+        }
+        if path.extension().map_or(false, |e| e.eq_ignore_ascii_case("pspj")) {
+            self.open_project_file(path);
+        } else {
+            self.load(path);
+        }
+    }
+
+    fn remember(&mut self, path: &Path) {
+        self.recent.retain(|p| p != path);
+        self.recent.insert(0, path.to_path_buf());
+        self.recent.truncate(crate::window::MAX_RECENT);
+    }
 
     /// Open a file. Reading and tracing run on a worker thread: a big photo
     /// takes seconds, and the window must not stop answering while it does.
@@ -410,7 +486,33 @@ impl EditorApp {
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
-        let path = path.to_path_buf();
+        let auto = self.auto_active();
+        self.start_build(name, Some(path.to_path_buf()), None, auto, None);
+    }
+
+    /// Take the picture or the files on the clipboard.
+    fn paste(&mut self) {
+        match crate::clipboard::read() {
+            Some(crate::clipboard::Pasted::Files(paths)) => self.open_paths(&paths),
+            Some(crate::clipboard::Pasted::Picture(image)) => {
+                if self.confirm_replace() {
+                    let auto = self.auto_active();
+                    self.start_build("pasted picture".into(), None, Some(image), auto, None);
+                }
+            }
+            None => self.note("There is no picture on the clipboard."),
+        }
+    }
+
+    /// Read (unless the pixels are here already) and trace on a worker thread.
+    fn start_build(
+        &mut self,
+        name: String,
+        path: Option<PathBuf>,
+        picture: Option<Image>,
+        auto: bool,
+        again: Option<String>,
+    ) {
         let worker_path = path.clone();
         let worker_name = name.clone();
         let cfg = self.cfg.clone();
@@ -418,20 +520,72 @@ impl EditorApp {
         let colors = self.cfg.colors.clamp(2, 254);
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let result = std::fs::read(&worker_path)
-                .map_err(|e| format!("Cannot read {}: {}", worker_path.display(), e))
-                .and_then(|bytes| {
-                    crate::decode::decode_image(&bytes)
-                        .map_err(|e| format!("Not a PNG or JPEG: {}", e))
-                })
-                .map(|image| {
-                    build_document(&image, cfg, upscale, denoise, colors, Some(&worker_name))
-                });
-            let _ = tx.send(result);
+            let picture = match (picture, worker_path) {
+                (Some(picture), _) => Ok(picture),
+                (None, Some(path)) => std::fs::read(&path)
+                    .map_err(|e| format!("Cannot read {}: {}", path.display(), e))
+                    .and_then(|bytes| {
+                        crate::decode::decode_image(&bytes)
+                            .map_err(|e| format!("Not a PNG, JPEG or BMP: {}", e))
+                    }),
+                (None, None) => Err("There is nothing to open.".to_string()),
+            };
+            let _ = tx.send(picture.map(|image| {
+                build_document(&image, cfg, upscale, denoise, colors, Some(&worker_name), auto)
+            }));
         });
         self.status = format!("Tracing {}\u{2026}", name);
         self.warn = None;
-        self.loading = Some(Loading { name, path, rx });
+        self.loading = Some(Loading { name, path, again, rx });
+    }
+
+    /// Trace the open picture again with the settings of the window. A small
+    /// one at once, so the sliders stay live; a big one on the worker thread.
+    fn rebuild(&mut self, note: String) {
+        let Some(image) = self.original.clone() else {
+            return;
+        };
+        let factor = self.upscale.max(1) as usize;
+        if image.width * image.height * factor * factor <= 1_600_000 {
+            self.rebuild_from(&image);
+            self.note(note);
+        } else {
+            self.start_build(self.document_name(), self.input.clone(), Some(image), false, Some(note));
+        }
+    }
+
+    /// The Auto button: look at the picture and pick the settings for it.
+    fn apply_auto(&mut self) {
+        self.auto = true;
+        self.plan = None;
+        let Some(image) = self.original.clone() else {
+            self.note("Auto is on: the next picture gets its own settings.");
+            return;
+        };
+        if !self.confirm_rebuild("Auto") {
+            self.note("Nothing changed.");
+            return;
+        }
+        let name = self.document_name();
+        self.start_build(name, self.input.clone(), Some(image), true, Some(String::new()));
+    }
+
+    /// Does the next picture get its settings picked? Yes, until somebody moved
+    /// a slider or chose a preset.
+    fn auto_active(&self) -> bool {
+        let mut cfg = self.cfg.clone();
+        cfg.upscale = self.upscale;
+        cfg.denoise = self.denoise;
+        self.auto && self.plan.map_or(true, |plan| plan.fits(&cfg))
+    }
+
+    /// What is open, for the title and the panel.
+    fn document_name(&self) -> String {
+        match self.input.as_ref().and_then(|p| p.file_name()) {
+            Some(name) => name.to_string_lossy().into_owned(),
+            None if self.editor.is_some() => "pasted picture".to_string(),
+            None => String::new(),
+        }
     }
 
     /// Pick up what the worker thread sent, once it is there.
@@ -440,30 +594,41 @@ impl EditorApp {
             return;
         };
         let polled = loading.rx.try_recv();
+        if matches!(polled, Err(std::sync::mpsc::TryRecvError::Empty)) {
+            // Come back for the answer without waiting for the mouse.
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            return;
+        }
+        let Some(Loading { name, path, again, .. }) = self.loading.take() else {
+            return;
+        };
         match polled {
             Ok(Ok(built)) => {
-                let (name, path) = (loading.name.clone(), loading.path.clone());
-                self.loading = None;
-                let (w, h) = (built.original.width, built.original.height);
-                self.input = Some(path);
+                let picked = built.plan.map(|plan| plan.describe());
+                let facts = format!("{} \u{00b7} {} x {}", name, built.original.width, built.original.height);
                 self.apply_built(built);
+                if let Some(note) = again.filter(|note| !note.is_empty()) {
+                    self.note(note);
+                    return;
+                }
+                if let Some(path) = &path {
+                    self.remember(path);
+                }
+                if self.input != path {
+                    self.written = None;
+                    self.project_path = None;
+                }
+                self.input = path;
                 self.fit_pending = true;
                 self.spot = None;
                 self.spot_pending = false;
-                self.status = format!("{} \u{00b7} {} x {}", name, w, h);
+                self.note(match picked {
+                    Some(picked) => format!("{} \u{00b7} Auto: {}", facts, picked),
+                    None => facts,
+                });
             }
-            Ok(Err(message)) => {
-                self.loading = None;
-                self.fail(message);
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => {
-                // Come back for the answer without waiting for the mouse.
-                ctx.request_repaint_after(std::time::Duration::from_millis(100));
-            }
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                self.loading = None;
-                self.fail("The trace stopped unexpectedly.".to_string());
-            }
+            Ok(Err(message)) => self.fail(message),
+            Err(_) => self.fail("The trace stopped unexpectedly.".to_string()),
         }
     }
 
@@ -473,6 +638,9 @@ impl EditorApp {
         self.source = Some(built.source);
         self.cfg = built.cfg;
         self.denoise = self.cfg.denoise;
+        self.upscale = self.cfg.upscale;
+        self.auto = built.plan.is_some();
+        self.plan = built.plan;
         self.trace_cfg = built.trace_cfg;
         self.editor = Some(built.editor);
         self.ring_cache = built.ring_cache;
@@ -490,6 +658,7 @@ impl EditorApp {
             self.stl_width = w;
             self.stl_height = h;
         }
+        self.original_tex = None;
         self.raster_tex = None;
         self.vector_tex = None;
         self.overlay_tex = None;
@@ -500,6 +669,7 @@ impl EditorApp {
         // A fresh label map has no edits to lose yet, so nothing is unsaved and
         // the autosave stays quiet until the user changes something.
         self.saved_version = self.editor.as_ref().map(|e| e.version()).unwrap_or(0);
+        self.kept_version = self.saved_version;
         self.last_ms = built.ms;
     }
 
@@ -522,6 +692,7 @@ impl EditorApp {
             self.denoise,
             colors,
             title.as_deref(),
+            false,
         );
         self.apply_built(built);
     }
@@ -540,6 +711,7 @@ impl EditorApp {
         // A fresh label map has no edits to lose yet, so nothing is unsaved and
         // the autosave stays quiet until the user changes something.
         self.saved_version = self.editor.as_ref().map(|e| e.version()).unwrap_or(0);
+        self.kept_version = self.saved_version;
         self.last_ms = started.elapsed().as_millis();
     }
 
@@ -924,6 +1096,8 @@ impl EditorApp {
             self.fail("Open an image first.".to_string());
             return;
         }
+        self.cfg.upscale = self.upscale;
+        self.cfg.denoise = self.denoise;
         let saved = self.cfg.clone();
         let before = quantise_key(&self.cfg);
         self.cfg.apply_overlay(&kind.bundle(), Source::Preset);
@@ -942,10 +1116,10 @@ impl EditorApp {
             self.note("Nothing changed.");
             return;
         }
-        if let Some(img) = self.original.clone() {
-            self.rebuild_from(&img);
-        }
-        self.note(format!("Preset {} applied.", kind.name()));
+        // The bundle may set the trace factor and the blur too.
+        self.upscale = self.cfg.upscale;
+        self.denoise = self.cfg.denoise;
+        self.rebuild(format!("Preset {} applied.", kind.name()));
     }
 
     /// Fix the palette to the colours in a file, so nothing else can appear.
@@ -967,9 +1141,8 @@ impl EditorApp {
                     .unwrap_or_default()
                     .to_string_lossy()
                     .into_owned();
-                if let Some(img) = self.original.clone() {
-                    self.rebuild_from(&img);
-                    self.note(format!(
+                if self.original.is_some() {
+                    self.rebuild(format!(
                         "Palette fixed to {} colours from {}. Only those can appear now.",
                         n, name
                     ));
@@ -992,10 +1165,7 @@ impl EditorApp {
         }
         self.cfg.palette.clear();
         self.palette_path = None;
-        if let Some(img) = self.original.clone() {
-            self.rebuild_from(&img);
-            self.note("Palette freed: the colours come from the image again.");
-        }
+        self.rebuild("Palette freed: the colours come from the image again.".to_string());
     }
 
     fn undo(&mut self) {
@@ -1051,6 +1221,24 @@ impl EditorApp {
         crate::dialog::confirm("png2svg", &text)
     }
 
+    /// Ask before another picture takes the place of one with edits. A session
+    /// kept in a project file has nothing to lose.
+    fn confirm_replace(&mut self) -> bool {
+        let steps = self.edits_at_risk();
+        let version = self.editor.as_ref().map(|e| e.version()).unwrap_or(0);
+        steps == 0
+            || version == self.kept_version
+            || crate::dialog::confirm(
+                "png2svg",
+                &format!(
+                    "{} has {} edit{} that are in no project file.\n\nOpen another one and drop them?",
+                    self.document_name(),
+                    steps,
+                    if steps == 1 { "" } else { "s" },
+                ),
+            )
+    }
+
     // -------------------------------------------------------------- projects ----
 
     /// The current session as a file. `None` when there is nothing to save.
@@ -1087,6 +1275,8 @@ impl EditorApp {
             Ok(()) => {
                 self.project_path = Some(path.clone());
                 self.saved_version = self.editor.as_ref().map(|e| e.version()).unwrap_or(0);
+                self.kept_version = self.saved_version;
+                self.remember(&path);
                 // The copy on disk is no longer needed: the real one exists.
                 crate::project::drop_autosave();
                 self.note(format!("Saved {}.", path.display()));
@@ -1097,13 +1287,17 @@ impl EditorApp {
 
     /// Pick a saved session and continue with it.
     fn open_project(&mut self) {
-        let Some(path) = crate::dialog::open_project() else {
-            return;
-        };
-        match crate::project::Project::load(&path) {
+        if let Some(path) = crate::dialog::open_project() {
+            self.open_path(&path);
+        }
+    }
+
+    fn open_project_file(&mut self, path: &Path) {
+        match crate::project::Project::load(path) {
             Ok(project) => {
                 self.apply_project(project);
-                self.project_path = Some(path.clone());
+                self.project_path = Some(path.to_path_buf());
+                self.remember(path);
                 self.note(format!("Opened {}.", path.display()));
             }
             Err(e) => self.fail(e),
@@ -1148,8 +1342,14 @@ impl EditorApp {
         self.marked = None;
         self.fit_pending = true;
         self.ring_cache.clear();
+        self.original_tex = None;
+        // The settings belong to this session; nothing is picked over them.
+        self.auto = false;
+        self.plan = None;
+        self.written = None;
         self.render();
         self.saved_version = self.editor.as_ref().map(|e| e.version()).unwrap_or(0);
+        self.kept_version = self.saved_version;
         self.status = match &self.input {
             Some(path) => format!(
                 "{} \u{00b7} session restored",
@@ -1189,6 +1389,8 @@ impl EditorApp {
         match crate::project::Project::load(path) {
             Ok(project) => {
                 self.apply_project(project);
+                // Only the autosave knows these edits, so they are still at risk.
+                self.kept_version = u64::MAX;
                 self.note("Restored the last session.");
             }
             Err(e) => self.fail(e),
@@ -1236,6 +1438,7 @@ impl EditorApp {
         let mut state = window_state(inner, outer, maximized, crate::window::load());
         state.panel_width = self.panel_width;
         state.closed_sections = self.folded_now(ctx);
+        state.recent = self.recent.clone();
         crate::window::save(&state);
     }
 
@@ -1319,25 +1522,146 @@ impl EditorApp {
         let Some(path) = crate::dialog::save_svg(&name) else {
             return;
         };
+        self.write_svg(path);
+    }
+
+    fn write_svg(&mut self, path: PathBuf) {
         match std::fs::write(&path, self.svg.as_bytes()) {
-            Ok(()) => self.note(format!("Wrote {}", path.display())),
+            Ok(()) => {
+                self.note(format!("Wrote {}", path.display()));
+                self.written = Some(path.clone());
+                self.toast = Some((path, std::time::Instant::now()));
+            }
             Err(e) => self.fail(format!("Cannot write {}: {}", path.display(), e)),
         }
     }
 
+    /// One press: the SVG next to its picture. A pasted picture has no place of
+    /// its own, so that one asks.
     fn quick_export(&mut self) {
         if self.editor.is_none() {
+            self.fail("Open an image first.".to_string());
             return;
         }
-        let path = self
-            .input
-            .clone()
-            .map(|p| p.with_extension("svg"))
-            .unwrap_or_else(|| PathBuf::from("vector.svg"));
-        match std::fs::write(&path, self.svg.as_bytes()) {
-            Ok(()) => self.note(format!("Wrote {}", path.display())),
-            Err(e) => self.fail(format!("Cannot write {}: {}", path.display(), e)),
+        let Some(path) = self.input.as_ref().map(|p| p.with_extension("svg")) else {
+            self.export();
+            return;
+        };
+        // An SVG this session did not write may be somebody's work.
+        if path.exists()
+            && self.written.as_ref() != Some(&path)
+            && !crate::dialog::confirm(
+                "png2svg",
+                &format!(
+                    "{} exists already.\n\nReplace it?",
+                    path.file_name().unwrap_or_default().to_string_lossy()
+                ),
+            )
+        {
+            self.note("Nothing written. Ctrl+E picks another place.");
+            return;
         }
+        self.write_svg(path);
+    }
+
+    fn copy_svg(&mut self, ctx: &egui::Context) {
+        if self.editor.is_none() {
+            self.fail("Open an image first.".to_string());
+            return;
+        }
+        ctx.copy_text(self.svg.clone());
+        self.note(format!(
+            "The SVG is on the clipboard ({} KB of text).",
+            self.svg.len().div_ceil(1024)
+        ));
+    }
+
+    /// The file just written, with the way to it.
+    fn toast_window(&mut self, ctx: &egui::Context) {
+        const SHOWN: std::time::Duration = std::time::Duration::from_secs(8);
+        let Some((path, since)) = self.toast.clone() else {
+            return;
+        };
+        let Some(left) = SHOWN.checked_sub(since.elapsed()) else {
+            self.toast = None;
+            return;
+        };
+        ctx.request_repaint_after(left);
+        let mut done = false;
+        let style = ctx.style();
+        egui::Area::new(egui::Id::new("written"))
+            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -44.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::popup(&style).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let name = path.file_name().unwrap_or_default().to_string_lossy();
+                        ui.label(egui::RichText::new(format!("{name} is written")).color(TEXT))
+                            .on_hover_text(path.display().to_string());
+                        if ui.button("Show in folder").clicked() {
+                            crate::dialog::reveal(&path);
+                            done = true;
+                        }
+                        done |= ui.button("Close").clicked();
+                    });
+                });
+            });
+        if done {
+            self.toast = None;
+        }
+    }
+
+    /// Covers the stage while a picture is traced.
+    fn loading_window(&mut self, ctx: &egui::Context) {
+        let Some(loading) = &self.loading else {
+            return;
+        };
+        let style = ctx.style();
+        egui::Area::new(egui::Id::new("loading"))
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::popup(&style)
+                    .inner_margin(egui::Margin::same(16.0))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.add(egui::Spinner::new().size(20.0).color(ACCENT));
+                            ui.label(
+                                egui::RichText::new(format!("Tracing {}\u{2026}", loading.name))
+                                    .color(TEXT),
+                            );
+                            if loading.again.is_none() {
+                                ui.label(egui::RichText::new("Esc cancels").size(11.0).color(FAINT));
+                            }
+                        });
+                    });
+            });
+    }
+
+    /// While files hang over the window: say that this is the place, and what
+    /// will happen with them.
+    fn drop_hint(&self, ctx: &egui::Context) {
+        let hovering = ctx.input(|i| i.raw.hovered_files.len());
+        if hovering == 0 {
+            return;
+        }
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("drop-hint"),
+        ));
+        let screen = ctx.screen_rect();
+        painter.rect_filled(screen, 0.0, egui::Color32::from_black_alpha(150));
+        painter.rect_stroke(screen.shrink(14.0), 14.0, egui::Stroke::new(2.0f32, ACCENT));
+        painter.text(
+            screen.center(),
+            egui::Align2::CENTER_CENTER,
+            match hovering {
+                1 => "Drop to open".to_string(),
+                n => format!("Drop to convert {n} pictures"),
+            },
+            egui::FontId::proportional(22.0),
+            TEXT,
+        );
     }
 
     // ---------------------------------------------------------------- batch ----
@@ -1354,6 +1678,8 @@ impl EditorApp {
                 cfg.denoise = floor;
             }
         }
+        // With Auto on, every picture of the run gets its own settings.
+        cfg.auto = self.auto_active();
         cfg
     }
 
@@ -1361,12 +1687,15 @@ impl EditorApp {
     /// until the user presses Start.
     fn pick_batch_files(&mut self) {
         let picked = crate::dialog::open_images();
-        if picked.is_empty() {
-            return;
+        if !picked.is_empty() {
+            self.open_batch(&picked);
         }
-        let jobs = crate::batch::jobs_for(&picked);
+    }
+
+    fn open_batch(&mut self, picked: &[PathBuf]) {
+        let jobs = crate::batch::jobs_for(picked);
         if jobs.is_empty() {
-            self.fail("That was not a PNG or JPEG.".to_string());
+            self.fail("That was not a PNG, JPEG or BMP.".to_string());
             return;
         }
         // One folder name when every picture comes from the same place, so the
@@ -1383,12 +1712,14 @@ impl EditorApp {
         self.batch = Some(BatchUi {
             folder,
             jobs,
-            next: 0,
+            // Past the end: nothing runs before Start is pressed.
+            next: n,
             results: Vec::new(),
             skipped: 0,
             overwrite: false,
             started: std::time::Instant::now(),
-            finished: false,
+            rx: None,
+            finished: true,
         });
         self.note(format!(
             "{} picture(s) picked. Press Start in the Batch window.",
@@ -1396,8 +1727,8 @@ impl EditorApp {
         ));
     }
 
-    /// Run one file of the open batch. One per frame keeps the window alive
-    /// while a big folder is going.
+    /// Keep the open batch going: one picture at a time, on a worker thread, so
+    /// the window answers while a big photo is traced.
     fn batch_tick(&mut self, ctx: &egui::Context) {
         if self.batch.is_none() {
             return;
@@ -1405,15 +1736,38 @@ impl EditorApp {
         let cfg = self.current_cfg();
         let mut just_finished = false;
         if let Some(b) = self.batch.as_mut() {
+            if let Some(rx) = &b.rx {
+                match rx.try_recv() {
+                    Ok(done) => b.results.push(done),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        ctx.request_repaint_after(std::time::Duration::from_millis(40));
+                        return;
+                    }
+                    Err(_) => {
+                        let job = &b.jobs[b.next - 1];
+                        b.results.push(crate::batch::Done {
+                            input: job.input.clone(),
+                            output: job.output.clone(),
+                            error: Some("The trace stopped unexpectedly.".to_string()),
+                            ms: 0,
+                            bytes: 0,
+                        });
+                    }
+                }
+                b.rx = None;
+            }
             if b.next < b.jobs.len() {
-                let job = &b.jobs[b.next];
+                let job = b.jobs[b.next].clone();
                 b.next += 1;
                 if !b.overwrite && job.output.exists() {
                     // Never overwrite a file the user did not agree to lose.
                     b.skipped += 1;
                 } else {
-                    let done = crate::batch::run_one(job, &cfg);
-                    b.results.push(done);
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    std::thread::spawn(move || {
+                        let _ = tx.send(crate::batch::run_one(&job, &cfg));
+                    });
+                    b.rx = Some(rx);
                 }
                 ctx.request_repaint();
             } else if !b.finished {
@@ -1448,7 +1802,9 @@ impl EditorApp {
         let mut overwrite = b.overwrite;
         let total = b.jobs.len();
         let done = b.results.len() + b.skipped;
-        let running = b.next < total;
+        let running = b.next < total || b.rx.is_some();
+        let auto = self.auto_active();
+        let mut show = None;
         let folder = b.folder.clone();
         let screen = ctx.screen_rect();
         egui::Window::new("Batch")
@@ -1466,8 +1822,13 @@ impl EditorApp {
                 );
                 ui.label(
                     egui::RichText::new(format!(
-                        "{} picture(s) \u{00b7} each SVG is written next to its image",
-                        total
+                        "{} picture(s) \u{00b7} each SVG is written next to its image \u{00b7} {}",
+                        total,
+                        if auto {
+                            "Auto picks the settings per picture"
+                        } else {
+                            "with the settings of the window"
+                        }
                     ))
                     .size(11.0)
                     .color(DIM),
@@ -1493,7 +1854,7 @@ impl EditorApp {
                 ui.horizontal(|ui| {
                     if ui
                         .add_enabled(!running && total > 0, egui::Button::new("Start"))
-                        .on_hover_text("Convert the whole folder with the current settings")
+                        .on_hover_text("Convert every picture of the list")
                         .clicked()
                     {
                         start = true;
@@ -1506,6 +1867,10 @@ impl EditorApp {
                             .map(|n| n.to_string_lossy().into_owned())
                             .unwrap_or_default();
                         ui.label(egui::RichText::new(name).size(11.0).color(DIM));
+                    } else if let Some(r) = b.results.iter().find(|r| r.ok()) {
+                        if ui.button("Show in folder").clicked() {
+                            show = Some(r.output.clone());
+                        }
                     }
                 });
                 if !b.results.is_empty() {
@@ -1548,6 +1913,9 @@ impl EditorApp {
                         });
                 }
             });
+        if let Some(path) = show {
+            crate::dialog::reveal(&path);
+        }
         if let Some(b) = self.batch.as_mut() {
             b.overwrite = overwrite;
         }
@@ -1825,11 +2193,7 @@ impl EditorApp {
                     ui.add_space(12.0);
 
                     // What is open, in one line: the name first, the facts small.
-                    let name = self
-                        .input
-                        .as_ref()
-                        .and_then(|p| p.file_name())
-                        .map(|n| n.to_string_lossy().into_owned());
+                    let name = Some(self.document_name()).filter(|n| !n.is_empty());
                     match name {
                         Some(name) => {
                             let mut job = egui::text::LayoutJob::default();
@@ -1842,6 +2206,13 @@ impl EditorApp {
                                     ..Default::default()
                                 },
                             );
+                            // A long name gets a capped share of the bar, so the
+                            // view modes and the export group keep their room.
+                            let reserve = if compact { 430.0 } else { 800.0 };
+                            let room = (ui.available_width() - reserve).max(90.0);
+                            // The facts are shown whole or not at all: half a
+                            // number is worse than none, and the panel has them.
+                            let bare = job.clone();
                             if let Some(img) = &self.original {
                                 job.append(
                                     &format!(
@@ -1858,11 +2229,13 @@ impl EditorApp {
                                     },
                                 );
                             }
-                            // A long name gets a capped share of the bar, so the
-                            // view modes and the export group keep their room.
-                            let reserve = if compact { 430.0 } else { 800.0 };
-                            let room = (ui.available_width() - reserve).max(90.0);
-                            let natural = ui.fonts(|f| f.layout_job(job.clone())).size().x;
+                            let width = |job: &egui::text::LayoutJob| {
+                                ui.fonts(|f| f.layout_job(job.clone())).size().x
+                            };
+                            if width(&job) > room {
+                                job = bare;
+                            }
+                            let natural = width(&job);
                             ui.allocate_ui_with_layout(
                                 egui::vec2(natural.min(room), 22.0),
                                 egui::Layout::left_to_right(egui::Align::Center),
@@ -1917,7 +2290,7 @@ impl EditorApp {
                                 .min_size(egui::vec2(0.0, 24.0)),
                             )
                             .on_hover_text(
-                                "Original and result over one picture, with a seam you can drag",
+                                "Original and result over one picture, with a seam you can drag (C)",
                             );
                         if compare.clicked() {
                             self.compare = !self.compare;
@@ -1990,7 +2363,7 @@ impl EditorApp {
                                     )
                                     .fill(egui::Color32::TRANSPARENT),
                                 )
-                                .on_hover_text("Choose where the SVG goes")
+                                .on_hover_text("Choose where the SVG goes (Ctrl+E)")
                                 .clicked()
                         {
                             self.export();
@@ -2029,14 +2402,14 @@ impl EditorApp {
                                         .on_hover_text("Zoom in (+)")
                                         .clicked()
                                     {
-                                        self.zoom = (self.zoom * 1.25).clamp(0.02, 32.0);
+                                        self.zoom_to(self.zoom * 1.25);
                                     }
                                     if ui
                                         .add(
                                             egui::Button::new(
                                                 egui::RichText::new(format!(
                                                     "{:.0}%",
-                                                    self.zoom * 100.0
+                                                    self.percent()
                                                 ))
                                                 .size(12.0)
                                                 .color(TEXT),
@@ -2047,7 +2420,7 @@ impl EditorApp {
                                         .on_hover_text("Click for 100%")
                                         .clicked()
                                     {
-                                        self.zoom = 1.0;
+                                        self.actual_size();
                                     }
                                     if ui
                                         .add(
@@ -2060,7 +2433,7 @@ impl EditorApp {
                                         .on_hover_text("Zoom out (\u{2212})")
                                         .clicked()
                                     {
-                                        self.zoom = (self.zoom / 1.25).clamp(0.02, 32.0);
+                                        self.zoom_to(self.zoom / 1.25);
                                     }
                                 });
                             });
@@ -2088,9 +2461,35 @@ impl EditorApp {
     fn menu_bar(&mut self, ui: &mut egui::Ui) {
         ui.menu_button("File", |ui| {
             ui.set_min_width(250.0);
-            if menu_item(ui, "Open\u{2026}", "Ctrl+O", "Open a PNG or JPEG", true) {
+            if menu_item(ui, "Open\u{2026}", "Ctrl+O", "Open a PNG, JPEG or BMP", true) {
                 self.open_dialog();
                 ui.close_menu();
+            }
+            if !self.recent.is_empty() {
+                let mut pick = None;
+                ui.menu_button(egui::RichText::new("Open recent").size(13.0), |ui| {
+                    ui.set_min_width(250.0);
+                    for path in &self.recent {
+                        let name = path.file_name().unwrap_or_default().to_string_lossy();
+                        if menu_item(ui, &name, "", &path.display().to_string(), true) {
+                            pick = Some(path.clone());
+                        }
+                    }
+                });
+                if let Some(path) = pick {
+                    ui.close_menu();
+                    self.open_path(&path);
+                }
+            }
+            if menu_item(
+                ui,
+                "Paste picture",
+                "Ctrl+V",
+                "A screenshot, a picture copied in a browser, or files copied in Explorer",
+                true,
+            ) {
+                ui.close_menu();
+                self.paste();
             }
             ui.separator();
             if menu_item(
@@ -2132,11 +2531,22 @@ impl EditorApp {
             if menu_item(
                 ui,
                 "Save as\u{2026}",
-                "",
+                "Ctrl+E",
                 "Choose where the SVG goes",
                 self.editor.is_some(),
             ) {
                 self.export();
+                ui.close_menu();
+            }
+            if menu_item(
+                ui,
+                "Copy SVG",
+                "Ctrl+Shift+C",
+                "The SVG as text, for an editor or a web page",
+                self.editor.is_some(),
+            ) {
+                let ctx = ui.ctx().clone();
+                self.copy_svg(&ctx);
                 ui.close_menu();
             }
             ui.separator();
@@ -2208,7 +2618,7 @@ impl EditorApp {
             if menu_item(
                 ui,
                 "Remove background",
-                "BG",
+                "G",
                 "Everything that touches the image edge",
                 self.editor.is_some(),
             ) {
@@ -2224,7 +2634,7 @@ impl EditorApp {
             } else {
                 "Compare: off"
             };
-            if menu_item(ui, compare_label, "", "Original and result over one picture", true) {
+            if menu_item(ui, compare_label, "C", "Original and result over one picture", true) {
                 self.compare = !self.compare;
                 self.fit_pending = true;
                 ui.close_menu();
@@ -2258,7 +2668,7 @@ impl EditorApp {
             ui.separator();
             // A submenu, the way a picture editor nests the view controls.
             ui.menu_button(
-                egui::RichText::new(format!("Zoom  ({:.0}%)", self.zoom * 100.0)).size(13.0),
+                egui::RichText::new(format!("Zoom  ({:.0}%)", self.percent())).size(13.0),
                 |ui| {
                     ui.set_min_width(210.0);
                     if menu_item(ui, "Fit to window", "0", "", true) {
@@ -2266,17 +2676,16 @@ impl EditorApp {
                         ui.close_menu();
                     }
                     if menu_item(ui, "Actual size", "", "100%", true) {
-                        self.zoom = 1.0;
-                        self.fit_pending = true;
+                        self.actual_size();
                         ui.close_menu();
                     }
                     ui.separator();
                     if menu_item(ui, "Zoom in", "+", "", true) {
-                        self.zoom = (self.zoom * 1.25).clamp(0.02, 32.0);
+                        self.zoom_to(self.zoom * 1.25);
                         ui.close_menu();
                     }
                     if menu_item(ui, "Zoom out", "\u{2212}", "", true) {
-                        self.zoom = (self.zoom / 1.25).clamp(0.02, 32.0);
+                        self.zoom_to(self.zoom / 1.25);
                         ui.close_menu();
                     }
                 },
@@ -2288,7 +2697,7 @@ impl EditorApp {
             if menu_item(
                 ui,
                 "Keyboard & mouse",
-                "?",
+                "F1",
                 "Every key and gesture in one window",
                 true,
             ) {
@@ -2317,8 +2726,35 @@ impl EditorApp {
 
     fn open_dialog(&mut self) {
         if let Some(path) = crate::dialog::open_image() {
-            self.load(&path);
+            self.open_path(&path);
         }
+    }
+
+    /// Zoom around the middle of the stage. The wheel zooms around the pointer;
+    /// a button or a key has no place of its own.
+    fn zoom_to(&mut self, zoom: f32) {
+        let zoom = zoom.clamp(0.02, 32.0);
+        let middle = self.stage / 2.0;
+        self.pan = middle - (middle - self.pan) * (zoom / self.zoom);
+        self.zoom = zoom;
+    }
+
+    /// How many traced pixels one pixel of the picture has: 2 at detail 2x.
+    fn detail(&self) -> f32 {
+        match (&self.editor, &self.original) {
+            (Some(ed), Some(img)) if img.width > 0 => ed.width as f32 / img.width as f32,
+            _ => 1.0,
+        }
+    }
+
+    /// The zoom as the user reads it, in pixels of the picture.
+    fn percent(&self) -> f32 {
+        self.zoom * self.detail() * 100.0
+    }
+
+    /// One pixel of the picture is one pixel of the screen.
+    fn actual_size(&mut self) {
+        self.zoom_to(1.0 / self.detail());
     }
 
     fn tool_rail(&mut self, ctx: &egui::Context) {
@@ -2359,7 +2795,7 @@ impl EditorApp {
                 ui.horizontal(|ui| {
                     ui.add_space(side);
                     clicked = rail_button(ui, BUTTON, Icon::Background, false)
-                        .on_hover_text("Remove background (BG)")
+                        .on_hover_text("Remove background (G)")
                         .clicked();
                 });
                 if clicked {
@@ -2414,7 +2850,7 @@ impl EditorApp {
                                 ui.add_space(2.0);
                                 ui.label(
                                     egui::RichText::new(
-                                        "Open a PNG or JPEG. This panel then holds the palette, the curve settings and the quality report.",
+                                        "Open a PNG, JPEG or BMP. This panel then holds the palette, the curve settings and the quality report.",
                                     )
                                     .size(11.0)
                                     .color(FAINT),
@@ -2422,7 +2858,7 @@ impl EditorApp {
                                 ui.add_space(10.0);
                                 ui.label(
                                     egui::RichText::new(
-                                        "Tip: drag a file onto the window, or press Ctrl+O.\nWhen it is open: clean up the colours, then press Ctrl+S.",
+                                        "Tip: drag a file onto the window, paste a screenshot with Ctrl+V, or press Ctrl+O.\nWhen it is open: clean up the colours, then press Ctrl+S.",
                                     )
                                     .size(11.0)
                                     .color(FAINT),
@@ -2482,14 +2918,9 @@ impl EditorApp {
     /// The picture itself: what is open, and how hard the tracer works on it.
     fn document_section(&mut self, ui: &mut egui::Ui) {
         section(ui, "Document", true, |ui| {
-            match (&self.original, &self.input) {
-                (Some(img), path) => {
-                    let name = path
-                        .as_ref()
-                        .and_then(|p| p.file_name())
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| "untitled".to_string());
-                    stat_row(ui, "file", &name, false);
+            match &self.original {
+                Some(img) => {
+                    stat_row(ui, "file", &self.document_name(), false);
                     stat_row(ui, "size", &format!("{} x {}", img.width, img.height), false);
                     stat_row(ui, "colours", &format!("{}", self.used_colours()), false);
                 }
@@ -2508,7 +2939,7 @@ impl EditorApp {
                         .rounding(RADIUS)
                         .min_size(egui::vec2(ui.available_width(), ROW)),
                     )
-                    .on_hover_text("Open a PNG or JPEG (Ctrl+O)")
+                    .on_hover_text("Open a PNG, JPEG or BMP (Ctrl+O)")
                     .clicked()
             {
                 self.open_dialog();
@@ -2558,10 +2989,7 @@ impl EditorApp {
                 .clicked()
                 && self.confirm_rebuild("Re-trace")
             {
-                if let Some(img) = self.original.clone() {
-                    self.rebuild_from(&img);
-                    self.note("Re-traced from the original image.");
-                }
+                self.rebuild("Re-traced from the original image.".to_string());
             }
         });
     }
@@ -2569,6 +2997,28 @@ impl EditorApp {
     /// One-click starting points, so nobody has to tune seven sliders first.
     fn presets_section(&mut self, ui: &mut egui::Ui) {
         section(ui, "Presets", false, |ui| {
+            let auto = self.auto_active();
+            let button = egui::Button::new(
+                egui::RichText::new("Auto")
+                    .size(12.5)
+                    .strong()
+                    .color(if auto { egui::Color32::WHITE } else { TEXT }),
+            )
+            .fill(if auto { ACCENT } else { CARD })
+            .rounding(RADIUS)
+            .min_size(egui::vec2(ui.available_width(), ROW));
+            if ui
+                .add(button)
+                .on_hover_text(
+                    "Look at the picture and pick palette, curves and cleanup for it. While this is on, every new picture gets its own settings.",
+                )
+                .clicked()
+            {
+                self.apply_auto();
+            }
+            if let Some(plan) = self.plan.filter(|_| auto) {
+                ui.label(egui::RichText::new(plan.describe()).size(10.5).color(FAINT));
+            }
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
                 for kind in [
@@ -2600,7 +3050,7 @@ impl EditorApp {
                 }
             });
             ui.label(
-                egui::RichText::new("A preset sets palette, curves and cleanup for one kind of picture.")
+                egui::RichText::new("Or choose the kind of picture yourself.")
                     .size(10.5)
                     .color(FAINT),
             );
@@ -2694,7 +3144,7 @@ impl EditorApp {
                         .rounding(RADIUS)
                         .min_size(egui::vec2(full, ROW)),
                 )
-                .on_hover_text("Everything that touches the image edge (BG)")
+                .on_hover_text("Everything that touches the image edge (G)")
                 .clicked()
             {
                 self.remove_background();
@@ -2837,12 +3287,12 @@ impl EditorApp {
 
     fn output_section(&mut self, ui: &mut egui::Ui) {
         section(ui, "Output", true, |ui| {
-            let mut colors = self.cfg.colors as f32;
+            let mut colors = self.color_drag.unwrap_or(self.cfg.colors as f32);
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("palette size").size(12.5).color(TEXT));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
-                        egui::RichText::new(format!("{}", self.cfg.colors))
+                        egui::RichText::new(format!("{:.0}", colors))
                             .size(12.0)
                             .monospace()
                             .color(TEXT),
@@ -2855,7 +3305,11 @@ impl EditorApp {
                     .step_by(1.0)
                     .show_value(false),
             );
-            if resp.drag_stopped() || resp.lost_focus() {
+            if resp.dragged() {
+                self.color_drag = Some(colors);
+            }
+            if resp.drag_stopped() || resp.lost_focus() || (resp.changed() && !resp.dragged()) {
+                self.color_drag = None;
                 let colors = colors.round() as usize;
                 if colors != self.cfg.colors
                     && self.confirm_rebuild(&format!(
@@ -2885,6 +3339,9 @@ impl EditorApp {
                 self.cfg.optimize as usize,
             ) {
                 self.cfg.optimize = pick as u8;
+                // `render` reads the scaled copy; without this the switch said
+                // it had changed something and had not.
+                self.trace_cfg.optimize = self.cfg.optimize;
                 self.render();
                 self.note(format!(
                     "File size mode changed; the SVG is {} KB now.",
@@ -3092,6 +3549,7 @@ impl EditorApp {
                     report.total_mm(),
                     parts
                 ));
+                self.toast = Some((path.clone(), std::time::Instant::now()));
             }
             Err(message) => self.fail(message),
         }
@@ -3281,6 +3739,7 @@ impl EditorApp {
                     report.total_mm(),
                     report.triangles
                 ));
+                self.toast = Some((path.clone(), std::time::Instant::now()));
             }
             Err(message) => self.fail(message),
         }
@@ -3640,9 +4099,11 @@ impl EditorApp {
                     });
                     // A start screen, not a blank stage: one card in the middle
                     // that says what to do, and a first step that is a button.
+                    let recent: Vec<PathBuf> = self.recent.iter().take(4).cloned().collect();
+                    let more = if recent.is_empty() { 0.0 } else { 26.0 + 26.0 * recent.len() as f32 };
                     let card = egui::Rect::from_center_size(
                         full.center(),
-                        egui::vec2(470.0, 300.0),
+                        egui::vec2(470.0, 300.0 + more),
                     );
                     let painter = ui.painter();
                     painter.rect_filled(
@@ -3675,7 +4136,7 @@ impl EditorApp {
                     );
                     child.add_space(2.0);
                     child.label(
-                        egui::RichText::new("PNG or JPEG. The SVG is written next to it.")
+                        egui::RichText::new("PNG, JPEG or BMP. The SVG is written next to it.")
                             .size(12.0)
                             .color(DIM),
                     );
@@ -3698,7 +4159,7 @@ impl EditorApp {
                     }
                     child.add_space(12.0);
                     child.label(
-                        egui::RichText::new("or drag a file onto this window  \u{00b7}  Ctrl+O")
+                        egui::RichText::new("or drag a file here  \u{00b7}  Ctrl+O  \u{00b7}  paste with Ctrl+V")
                             .size(11.0)
                             .color(FAINT),
                     );
@@ -3708,7 +4169,27 @@ impl EditorApp {
                             .size(11.0)
                             .color(FAINT),
                     );
-                    if response.clicked() {
+                    let mut pick = None;
+                    if !recent.is_empty() {
+                        child.add_space(12.0);
+                        child.label(egui::RichText::new("RECENT").size(10.0).color(FAINT));
+                        child.spacing_mut().item_spacing.y = 2.0;
+                        for path in &recent {
+                            let name = path.file_name().unwrap_or_default().to_string_lossy();
+                            let button = egui::Button::new(
+                                egui::RichText::new(name).size(12.0).color(DIM),
+                            )
+                            .fill(egui::Color32::TRANSPARENT)
+                            .min_size(egui::vec2(0.0, 24.0))
+                            .wrap(false);
+                            if child.add(button).on_hover_text(path.display().to_string()).clicked() {
+                                pick = Some(path.clone());
+                            }
+                        }
+                    }
+                    if let Some(path) = pick {
+                        self.open_path(&path);
+                    } else if response.clicked() {
                         self.open_dialog();
                     }
                     return;
@@ -3738,6 +4219,7 @@ impl EditorApp {
                     left
                 };
 
+                self.stage = egui::vec2(pane_w, full.height());
                 if self.fit_pending && pane_w > 40.0 && full.height() > 40.0 {
                     self.zoom = ((pane_w - 40.0) / w)
                         .min((full.height() - 40.0) / h)
@@ -3766,6 +4248,27 @@ impl EditorApp {
                 let right_img = egui::Rect::from_min_size(right.min + self.pan, size);
 
                 // Textures first, so the painting below only reads them.
+                if self.original_tex.is_none() {
+                    if let Some(img) = &self.original {
+                        // The untouched source. Graphics cards stop at 8192 or
+                        // 16384 pixels a side, so a bigger scan is shown smaller.
+                        let img = crate::preview::fit(img.clone(), 8192);
+                        let pixels = img
+                            .pixels
+                            .iter()
+                            .map(|p| egui::Color32::from_rgba_unmultiplied(p.r, p.g, p.b, p.a))
+                            .collect();
+                        self.original_tex = Some(ui.ctx().load_texture(
+                            "original",
+                            egui::ColorImage { size: [img.width, img.height], pixels },
+                            egui::TextureOptions {
+                                magnification: egui::TextureFilter::Nearest,
+                                minification: egui::TextureFilter::Linear,
+                                ..Default::default()
+                            },
+                        ));
+                    }
+                }
                 if self.raster_tex.is_none() && !self.raster_buf.is_empty() {
                     let img = egui::ColorImage::from_rgba_unmultiplied([iw, ih], &self.raster_buf);
                     self.raster_tex =
@@ -3779,7 +4282,10 @@ impl EditorApp {
                     self.vector_tex =
                         Some(ui.ctx().load_texture("vector", img, egui::TextureOptions::LINEAR));
                 }
-                if self.overlay_tex.is_none() && !self.overlay_buf.is_empty() {
+                if self.overlay_tex.is_none() && !self.selection.is_empty() {
+                    // Drawn from the selection of this moment. Growing it with
+                    // the wheel used to show the overlay of the last click.
+                    self.rebuild_overlay();
                     let img = egui::ColorImage::from_rgba_unmultiplied([iw, ih], &self.overlay_buf);
                     self.overlay_tex = Some(ui.ctx().load_texture(
                         "selection",
@@ -3802,13 +4308,13 @@ impl EditorApp {
                         egui::Rect::from_min_max(full.min, egui::pos2(seam, full.max.y));
                     let right_half =
                         egui::Rect::from_min_max(egui::pos2(seam, full.min.y), full.max);
-                    self.paint_pane(ui, left_half, left_img, ViewMode::Raster, "Original");
-                    self.paint_pane(ui, right_half, left_img, self.view, caption);
+                    self.paint_pane(ui, left_half, left_img, None, "Original");
+                    self.paint_pane(ui, right_half, left_img, Some(self.view), caption);
                 } else if side {
-                    self.paint_pane(ui, left, left_img, ViewMode::Raster, "Original");
-                    self.paint_pane(ui, right, right_img, self.view, caption);
+                    self.paint_pane(ui, left, left_img, None, "Original");
+                    self.paint_pane(ui, right, right_img, Some(self.view), caption);
                 } else {
-                    self.paint_pane(ui, left, left_img, self.view, caption);
+                    self.paint_pane(ui, left, left_img, Some(self.view), caption);
                 }
 
                 if side {
@@ -4000,7 +4506,6 @@ impl EditorApp {
                                     }
                                 } else {
                                     self.select_at(x, y, shift, alt);
-                                    self.rebuild_overlay();
                                 }
                             }
                         }
@@ -4032,13 +4537,14 @@ impl EditorApp {
     }
 
     /// Paint one pane: the sheet behind the picture, the picture itself, the
-    /// selection and a small caption that says what this pane shows.
+    /// selection and a small caption that says what this pane shows. No view
+    /// means the untouched source picture.
     fn paint_pane(
         &self,
         ui: &egui::Ui,
         rect: egui::Rect,
         image_rect: egui::Rect,
-        view: ViewMode,
+        view: Option<ViewMode>,
         caption: &str,
     ) {
         let painter = ui.painter_at(rect);
@@ -4046,12 +4552,16 @@ impl EditorApp {
 
         // Checkerboard, so transparency is visible.
         let step = 12.0f32;
-        let mut y = image_rect.top();
-        let mut row = 0;
-        while y < image_rect.bottom() {
-            let mut x = image_rect.left();
-            let mut col = 0;
-            while x < image_rect.right() {
+        // Only the tiles inside the pane: at 3200 % the picture is as large as a
+        // house, and every tile of it would be painted on every frame.
+        let seen = image_rect.intersect(rect);
+        let skip = |from: f32, to: f32| ((to - from) / step).floor().max(0.0);
+        let mut row = skip(image_rect.top(), seen.top()) as i32;
+        let mut y = image_rect.top() + row as f32 * step;
+        while y < seen.bottom() {
+            let mut col = skip(image_rect.left(), seen.left()) as i32;
+            let mut x = image_rect.left() + col as f32 * step;
+            while x < seen.right() {
                 let c = if (row + col) % 2 == 0 {
                     egui::Color32::from_rgb(34, 37, 43)
                 } else {
@@ -4077,17 +4587,23 @@ impl EditorApp {
 
         let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
         match view {
-            ViewMode::Raster => {
+            None => {
+                // A project whose picture is gone still has its label map.
+                if let Some(t) = self.original_tex.as_ref().or(self.raster_tex.as_ref()) {
+                    painter.image(t.id(), image_rect, uv, egui::Color32::WHITE);
+                }
+            }
+            Some(ViewMode::Raster) => {
                 if let Some(t) = &self.raster_tex {
                     painter.image(t.id(), image_rect, uv, egui::Color32::WHITE);
                 }
             }
-            ViewMode::Vector => {
+            Some(ViewMode::Vector) => {
                 if let Some(t) = &self.vector_tex {
                     painter.image(t.id(), image_rect, uv, egui::Color32::WHITE);
                 }
             }
-            ViewMode::Overlay => {
+            Some(ViewMode::Overlay) => {
                 if let Some(t) = &self.raster_tex {
                     painter.image(t.id(), image_rect, uv, egui::Color32::WHITE);
                 }
@@ -4227,7 +4743,7 @@ impl EditorApp {
                             );
                             ui.add_space(8.0);
                             ui.label(
-                                egui::RichText::new(format!("{:.0}%", self.zoom * 100.0))
+                                egui::RichText::new(format!("{:.0}%", self.percent()))
                                     .size(11.0)
                                     .monospace()
                                     .color(FAINT),
@@ -4262,6 +4778,7 @@ impl EditorApp {
                             ("B", "circle colour"),
                             ("E", "edge fix"),
                             ("X", "remove"),
+                            ("G", "remove the background"),
                         ],
                     ),
                     (
@@ -4289,9 +4806,16 @@ impl EditorApp {
                             ("ctrl + Z", "undo"),
                             ("ctrl + shift + Z", "redo"),
                             ("ctrl + O", "open an image"),
-                            ("ctrl + S", "export the SVG"),
+                            ("ctrl + V", "paste a picture or files"),
+                            ("ctrl + S", "export the SVG next to the picture"),
+                            ("ctrl + E", "export the SVG somewhere else"),
+                            ("ctrl + shift + C", "copy the SVG as text"),
+                            ("ctrl + shift + S", "save the session as a project"),
+                            ("1 / 2 / 3", "raster / overlay / vector"),
+                            ("C", "compare with the original"),
                             ("+ / \u{2212} / 0", "zoom in / out / fit"),
                             ("esc", "clear the selection"),
+                            ("F1 or ?", "this window"),
                         ],
                     ),
                 ];
@@ -4351,7 +4875,7 @@ impl EditorApp {
                         .color(DIM),
                 );
                 ui.add_space(12.0);
-                ui.label("PNG and JPEG to SVG, entirely on this machine.");
+                ui.label("PNG, JPEG and BMP to SVG, entirely on this machine.");
                 ui.label("No upload, no account, no telemetry.");
                 ui.add_space(12.0);
                 ui.label(
@@ -4364,24 +4888,88 @@ impl EditorApp {
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
         let (ctrl, shift) = ctx.input(|i| (i.modifiers.ctrl, i.modifiers.shift));
+        let pressed = |key| ctx.input(|i| i.key_pressed(key));
+        // A key typed into a value box belongs to the box.
+        let typing = ctx.wants_keyboard_input();
+        let (mut paste, mut copy, mut question) = (false, false, false);
+        ctx.input(|i| {
+            for event in &i.events {
+                match event {
+                    // egui keeps the press of Ctrl+V to itself and hands out
+                    // text only, so the release is what tells of a paste.
+                    egui::Event::Key { key: egui::Key::V, pressed, .. } => {
+                        paste |= !pressed && !self.v_down;
+                        self.v_down = *pressed;
+                    }
+                    egui::Event::Copy => copy = shift,
+                    egui::Event::Text(text) => question |= text == "?",
+                    _ => {}
+                }
+            }
+        });
+        if pressed(egui::Key::F1) || (question && !typing) {
+            self.show_help = !self.show_help;
+        }
+        if self.loading.is_some() {
+            // The picture is about to be replaced: an edit now would be lost.
+            let opening = self.loading.as_ref().map_or(false, |l| l.again.is_none());
+            if opening && pressed(egui::Key::Escape) {
+                self.loading = None;
+                self.note("Cancelled.");
+            }
+            return;
+        }
+        if paste && !typing {
+            self.paste();
+            return;
+        }
+        if copy && !typing {
+            self.copy_svg(ctx);
+            return;
+        }
         if ctrl {
-            if ctx.input(|i| i.key_pressed(egui::Key::Z)) {
+            if pressed(egui::Key::Z) && !typing {
                 if shift {
                     self.redo();
                 } else {
                     self.undo();
                 }
             }
-            if ctx.input(|i| i.key_pressed(egui::Key::Y)) {
+            if pressed(egui::Key::Y) && !typing {
                 self.redo();
             }
-            if ctx.input(|i| i.key_pressed(egui::Key::O)) {
+            if pressed(egui::Key::O) {
                 self.open_dialog();
             }
-            if ctx.input(|i| i.key_pressed(egui::Key::S)) {
-                self.quick_export();
+            if pressed(egui::Key::E) {
+                self.export();
+            }
+            if pressed(egui::Key::S) {
+                if shift {
+                    self.save_project_as();
+                } else {
+                    self.quick_export();
+                }
             }
             return;
+        }
+        if typing {
+            return;
+        }
+        for (key, view) in [
+            (egui::Key::Num1, ViewMode::Raster),
+            (egui::Key::Num2, ViewMode::Overlay),
+            (egui::Key::Num3, ViewMode::Vector),
+        ] {
+            if pressed(key) {
+                self.view = view;
+            }
+        }
+        if pressed(egui::Key::C) {
+            self.compare = !self.compare;
+        }
+        if pressed(egui::Key::G) {
+            self.remove_background();
         }
         if ctx.input(|i| i.key_pressed(egui::Key::V)) {
             self.tool = Tool::Select;
@@ -4416,7 +5004,7 @@ impl EditorApp {
         }
         // The compare seam takes keys as well, so it can be placed without
         // aiming at a two-pixel line: one step per press, ten with Shift.
-        if self.compare && !ctx.wants_keyboard_input() {
+        if self.compare {
             let step = if shift { 0.1 } else { 0.02 };
             if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
                 self.wipe = (self.wipe - step).clamp(0.03, 0.97);
@@ -4426,10 +5014,10 @@ impl EditorApp {
             }
         }
         if ctx.input(|i| i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals)) {
-            self.zoom = (self.zoom * 1.25).clamp(0.02, 32.0);
+            self.zoom_to(self.zoom * 1.25);
         }
         if ctx.input(|i| i.key_pressed(egui::Key::Minus)) {
-            self.zoom = (self.zoom / 1.25).clamp(0.02, 32.0);
+            self.zoom_to(self.zoom / 1.25);
         }
         if ctx.input(|i| i.key_pressed(egui::Key::Num0)) {
             self.fit_pending = true;
@@ -4533,9 +5121,8 @@ impl EditorApp {
 
         // Drag and drop from Explorer.
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
-        if let Some(path) = dropped.iter().find_map(|f| f.path.clone()) {
-            self.load(&path);
-        }
+        let dropped: Vec<PathBuf> = dropped.into_iter().filter_map(|f| f.path).collect();
+        self.open_paths(&dropped);
 
         self.top_bar(ctx);
         self.status_bar(ctx);
@@ -4548,6 +5135,9 @@ impl EditorApp {
         self.help_window(ctx);
         self.about_window(ctx);
         self.restore_banner(ctx);
+        self.toast_window(ctx);
+        self.loading_window(ctx);
+        self.drop_hint(ctx);
     }
 }
 
@@ -4676,10 +5266,20 @@ fn build_document(
     denoise: f64,
     colors: usize,
     title: Option<&str>,
+    auto: bool,
 ) -> Built {
     let started = std::time::Instant::now();
     cfg.upscale = upscale;
     cfg.denoise = denoise;
+    let plan = auto.then(|| crate::auto::plan(image));
+    let colors = match &plan {
+        Some(plan) => {
+            plan.apply(&mut cfg);
+            cfg.preset = None;
+            plan.colors
+        }
+        None => colors,
+    };
     // A trace above 1:1 resamples the picture, and the interpolation invents
     // ramp pixels along every edge. Without a blur first, those ramps become
     // thin rings in their own colour: 94 paths on a four-shape logo at 2x,
@@ -4737,6 +5337,7 @@ fn build_document(
         ring_cache,
         layers,
         ms: started.elapsed().as_millis(),
+        plan,
     }
 }
 
@@ -4752,145 +5353,6 @@ fn raster_from(ed: &Editor) -> Vec<u8> {
             buf[o + 1] = c.g;
             buf[o + 2] = c.b;
             buf[o + 3] = c.a;
-        }
-    }
-    buf
-}
-
-/// How much finer than the label map the vector preview is rasterised.
-///
-/// The preview is a raster of the traced paths, so at 1:1 a zoomed view shows
-/// the grid of that raster and the curves look like stairs even when the SVG is
-/// smooth. Three times the pixels keep the preview honest up to about 300 %,
-/// and the cap stops a large picture from eating memory.
-fn vector_scale(w: usize, h: usize) -> usize {
-    let px = (w * h).max(1);
-    if px * 9 <= 9_000_000 {
-        3
-    } else if px * 4 <= 9_000_000 {
-        2
-    } else {
-        1
-    }
-}
-
-/// Rasterise the traced layers with the SVG's even-odd rule, `scale` times
-/// finer than the label map.
-fn rasterize_layers(layers: &[Layer], w: usize, h: usize, scale: usize) -> Vec<u8> {
-    let s = scale.max(1);
-    let (tw, th) = (w * s, h * s);
-    let mut buf = vec![0u8; tw * th * 4];
-    for layer in layers {
-        let mut edges: Vec<(f64, f64, f64, f64)> = Vec::new();
-        for ring in &layer.rings {
-            let points = flatten_ring(ring);
-            if points.len() < 2 {
-                continue;
-            }
-            for i in 0..points.len() {
-                let a = points[i];
-                let b = points[(i + 1) % points.len()];
-                if (a.1 - b.1).abs() > f64::EPSILON {
-                    edges.push((a.0, a.1, b.0, b.1));
-                }
-            }
-        }
-        if edges.is_empty() {
-            continue;
-        }
-        // An edge is bucketed by the first row it touches and dropped after its
-        // last one, so a row only looks at the edges that reach it. The old
-        // sweep tested every edge of the layer on every row; a photo with
-        // 150 000 shapes made that billions of tests and froze the window.
-        let mut entering: Vec<Vec<u32>> = vec![Vec::new(); th];
-        for (i, &(_, y0, _, y1)) in edges.iter().enumerate() {
-            let first = (y0.min(y1) * s as f64 - 0.5).ceil().max(0.0) as usize;
-            if first < th {
-                entering[first].push(i as u32);
-            }
-        }
-        let mut active: Vec<u32> = Vec::with_capacity(64);
-        let mut xs: Vec<f64> = Vec::with_capacity(64);
-        for (y, starts) in entering.iter().enumerate() {
-            active.extend_from_slice(starts);
-            let sy = (y as f64 + 0.5) / s as f64;
-            xs.clear();
-            active.retain(|&i| {
-                let (x0, y0, x1, y1) = edges[i as usize];
-                if (y0 <= sy && y1 > sy) || (y1 <= sy && y0 > sy) {
-                    let t = (sy - y0) / (y1 - y0);
-                    xs.push(x0 + t * (x1 - x0));
-                }
-                // Still needed on a later row?
-                y0.max(y1) > sy
-            });
-            if xs.len() < 2 {
-                continue;
-            }
-            xs.sort_by(|a, b| a.total_cmp(b));
-            for pair in xs.chunks(2) {
-                if pair.len() < 2 {
-                    break;
-                }
-                let x_from = (pair[0] * s as f64).ceil().max(0.0) as usize;
-                let x_to = ((pair[1] * s as f64).floor() as isize).min(tw as isize - 1);
-                if x_to < 0 {
-                    continue;
-                }
-                for x in x_from..=(x_to as usize).min(tw - 1) {
-                    let o = (y * tw + x) * 4;
-                    // A gradient layer is the one place a fill is not one flat
-                    // colour, so the colour is read per pixel here. The preview
-                    // must show the ramp the file contains, not the band colour
-                    // behind it.
-                    let colour = match &layer.gradient {
-                        Some(g) => {
-                            let px = (x as f64 + 0.5) / s as f64;
-                            let py = (y as f64 + 0.5) / s as f64;
-                            let t = match &g.shape {
-                                crate::gradient::Shape::Radial { cx, cy, r } => {
-                                    ((px - cx).powi(2) + (py - cy).powi(2)).sqrt() / r.max(1e-9)
-                                }
-                                crate::gradient::Shape::Linear { x1, y1, x2, y2 } => {
-                                    let (dx, dy) = (x2 - x1, y2 - y1);
-                                    let len2 = dx * dx + dy * dy;
-                                    if len2 <= 1e-12 {
-                                        0.0
-                                    } else {
-                                        ((px - x1) * dx + (py - y1) * dy) / len2
-                                    }
-                                }
-                            };
-                            g.at(t)
-                        }
-                        None => layer.color,
-                    };
-                    if colour.a >= 255 {
-                        buf[o] = colour.r;
-                        buf[o + 1] = colour.g;
-                        buf[o + 2] = colour.b;
-                        buf[o + 3] = 255;
-                    } else {
-                        // Source-over on straight alpha, so a translucent layer
-                        // keeps its alpha and the checkerboard behind the pane
-                        // shows through, exactly as in the file. Painting it
-                        // opaque would show a solid picture that is not what
-                        // the SVG says.
-                        let a = colour.a as f64 / 255.0;
-                        let da = buf[o + 3] as f64 / 255.0;
-                        let out = a + da * (1.0 - a);
-                        if out > 0.0 {
-                            let src = [colour.r, colour.g, colour.b];
-                            for (k, s) in src.iter().enumerate() {
-                                let dst = buf[o + k] as f64;
-                                let v = (*s as f64 * a + dst * da * (1.0 - a)) / out;
-                                buf[o + k] = v.round().clamp(0.0, 255.0) as u8;
-                            }
-                            buf[o + 3] = (out * 255.0).round().clamp(0.0, 255.0) as u8;
-                        }
-                    }
-                }
-            }
         }
     }
     buf
@@ -5338,37 +5800,6 @@ fn history_button(ui: &mut egui::Ui, back: bool, enabled: bool, hint: &str) -> b
     response.on_hover_text(hint).clicked() && enabled
 }
 
-fn flatten_ring(ring: &Ring) -> Vec<(f64, f64)> {
-    match ring {
-        Ring::Polygon(points) => points.iter().map(|p| (p.0, p.1)).collect(),
-        Ring::Cubic(chain) => {
-            let mut out: Vec<(f64, f64)> = Vec::with_capacity(chain.len() * 8);
-            for cubic in chain {
-                let pts = flatten_cubic(cubic);
-                for p in pts.iter().take(8) {
-                    out.push(*p);
-                }
-            }
-            out
-        }
-    }
-}
-
-fn flatten_cubic(c: &Cubic) -> [(f64, f64); 8] {
-    let [p0, p1, p2, p3] = *c;
-    let mut out = [(0.0, 0.0); 8];
-    // Seven steps plus both ends: the last sample must land on the end point,
-    // otherwise every curve stops one step short at each join.
-    for (i, slot) in out.iter_mut().enumerate() {
-        let t = i as f64 / 7.0;
-        let u = 1.0 - t;
-        let x = u * u * u * p0.x + 3.0 * u * u * t * p1.x + 3.0 * u * t * t * p2.x + t * t * t * p3.x;
-        let y = u * u * u * p0.y + 3.0 * u * u * t * p1.y + 3.0 * u * t * t * p2.y + t * t * t * p3.y;
-        *slot = (x, y);
-    }
-    out
-}
-
 fn apply_style(ctx: &egui::Context, dark: bool) {
     let mut style = (*ctx.style()).clone();
     let visuals = if dark {
@@ -5510,6 +5941,9 @@ pub fn run(input: Option<PathBuf>) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::curve::Cubic;
+    use crate::preview::flatten_ring;
+    use crate::svg::Ring;
     use crate::curve::Pt;
     use crate::image::Rgba;
 
@@ -5896,11 +6330,15 @@ mod tests {
             skipped: 0,
             overwrite: true,
             started: std::time::Instant::now(),
+            rx: None,
             finished: false,
         });
-        // One job per frame, plus the frame that writes the summary.
-        for _ in 0..4 {
+        // The work runs on a thread of its own; the frames only collect it.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while app.batch.as_ref().map_or(false, |b| !b.finished) {
+            assert!(std::time::Instant::now() < deadline, "the run hangs");
             frame_texts(&mut app, &ctx, Vec::new());
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert!(dir.join("a.svg").exists(), "the first SVG is written");
         assert!(dir.join("b.svg").exists(), "the second SVG is written");
@@ -5911,6 +6349,113 @@ mod tests {
         );
         assert!(!texts.iter().any(|t| t.contains("Batch") && t.contains("failed, 0 skipped") && !t.contains("0 failed")), "nothing fails");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn fixture_app(ctx: &egui::Context) -> EditorApp {
+        let mut app = EditorApp::blank(ctx);
+        app.restore_checked = true;
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/logo.png");
+        app.open_path(&path);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while app.loading.is_some() {
+            assert!(std::time::Instant::now() < deadline, "the load hangs");
+            frame_texts(&mut app, ctx, Vec::new());
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        app
+    }
+
+    fn key_event(key: egui::Key, pressed: bool) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::default(),
+        }
+    }
+
+    #[test]
+    fn a_new_picture_gets_its_own_settings_until_a_slider_moves() {
+        let ctx = egui::Context::default();
+        let mut app = fixture_app(&ctx);
+        assert_eq!(app.cfg.colors, 4, "a four-colour logo gets four colours");
+        assert!(app.auto_active());
+        assert!(app.recent[0].ends_with("logo.png"), "{:?}", app.recent);
+        app.cfg.corner_deg = 80.0;
+        assert!(!app.auto_active(), "the user's own value is not overruled");
+    }
+
+    /// The menus named these keys for a long time and nothing listened.
+    #[test]
+    fn the_keys_in_the_menus_work() {
+        let ctx = egui::Context::default();
+        let mut app = fixture_app(&ctx);
+        assert!(app.view == ViewMode::Vector, "the result is shown, not its raster");
+        frame_texts(&mut app, &ctx, vec![key_event(egui::Key::Num1, true)]);
+        assert!(app.view == ViewMode::Raster);
+        frame_texts(&mut app, &ctx, vec![key_event(egui::Key::Num2, true)]);
+        assert!(app.view == ViewMode::Overlay);
+        frame_texts(&mut app, &ctx, vec![key_event(egui::Key::F1, true)]);
+        assert!(app.show_help);
+        let compare = app.compare;
+        frame_texts(&mut app, &ctx, vec![key_event(egui::Key::C, true)]);
+        assert!(app.compare != compare);
+    }
+
+    #[test]
+    fn actual_size_is_one_picture_pixel_per_point_and_keeps_the_middle() {
+        let ctx = egui::Context::default();
+        let mut app = fixture_app(&ctx);
+        frame_texts(&mut app, &ctx, Vec::new());
+        app.upscale = 2;
+        let img = app.original.clone().unwrap();
+        app.rebuild_from(&img);
+        app.fit_pending = true;
+        frame_texts(&mut app, &ctx, Vec::new());
+        let middle = |app: &EditorApp| (app.stage / 2.0 - app.pan) / app.zoom;
+        let before = middle(&app);
+        app.actual_size();
+        assert!((app.percent() - 100.0).abs() < 0.01, "{}", app.percent());
+        assert!((app.zoom - 0.5).abs() < 1e-4, "traced at 2x: {}", app.zoom);
+        assert!((middle(&app) - before).length() < 0.1, "the middle stays");
+    }
+
+    #[test]
+    fn the_file_size_switch_reaches_the_document() {
+        let ctx = egui::Context::default();
+        let mut app = fixture_app(&ctx);
+        let plain = app.svg.len();
+        app.trace_cfg.optimize = 2;
+        app.render();
+        assert!(app.svg.len() < plain, "{} is not below {plain}", app.svg.len());
+    }
+
+    #[test]
+    fn growing_the_selection_is_drawn() {
+        let ctx = egui::Context::default();
+        let mut app = fixture_app(&ctx);
+        app.selection = vec![0];
+        app.overlay_tex = None;
+        frame_texts(&mut app, &ctx, Vec::new());
+        let one = app.overlay_buf.clone();
+        app.selection = vec![0, 1];
+        app.overlay_tex = None;
+        frame_texts(&mut app, &ctx, Vec::new());
+        assert!(one != app.overlay_buf, "the overlay follows the selection");
+    }
+
+    #[test]
+    fn a_batch_waits_for_start() {
+        let ctx = egui::Context::default();
+        let mut app = EditorApp::blank(&ctx);
+        app.restore_checked = true;
+        app.open_batch(&[Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/logo.png")]);
+        for _ in 0..3 {
+            frame_texts(&mut app, &ctx, Vec::new());
+        }
+        let batch = app.batch.as_ref().expect("the window is open");
+        assert!(batch.rx.is_none() && batch.results.is_empty() && batch.skipped == 0);
     }
 
     /// A key with no modifier does what the help says it does.
@@ -5954,7 +6499,7 @@ mod tests {
     fn a_drag_draws_the_model_small_until_the_hand_lets_go() {
         let bytes = std::fs::read("testdata/logo.png").expect("testdata/logo.png");
         let img = crate::decode::decode_image(&bytes).expect("decode");
-        let built = build_document(&img, tuned_cfg(), 1, 0.0, 4, Some("logo.png"));
+        let built = build_document(&img, tuned_cfg(), 1, 0.0, 4, Some("logo.png"), false);
         let ctx = egui::Context::default();
         let mut app = EditorApp::blank(&ctx);
         app.restore_checked = true;
@@ -6066,7 +6611,7 @@ mod tests {
     fn split_view_draws_a_white_line_between_the_panes() {
         let bytes = std::fs::read("testdata/logo.png").expect("testdata/logo.png");
         let img = crate::decode::decode_image(&bytes).expect("decode");
-        let built = build_document(&img, tuned_cfg(), 1, 0.0, 4, Some("logo.png"));
+        let built = build_document(&img, tuned_cfg(), 1, 0.0, 4, Some("logo.png"), false);
         let ctx = egui::Context::default();
         let mut app = EditorApp::blank(&ctx);
         app.restore_checked = true;
@@ -6104,7 +6649,7 @@ mod tests {
         let bytes = std::fs::read("testdata/logo.png").expect("testdata/logo.png");
         let img = crate::decode::decode_image(&bytes).expect("decode");
         let mut app = EditorApp::blank(&egui::Context::default());
-        app.apply_built(build_document(&img, tuned_cfg(), 1, 0.0, 4, Some("logo.png")));
+        app.apply_built(build_document(&img, tuned_cfg(), 1, 0.0, 4, Some("logo.png"), false));
         let before = app.preview_mesh_key();
         let areas: usize = app.layers.iter().map(|l| l.rings.len()).sum();
 
@@ -6150,7 +6695,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = EditorApp::blank(&ctx);
         app.restore_checked = true;
-        app.apply_built(build_document(&img, tuned_cfg(), 1, 0.0, 4, Some("logo.png")));
+        app.apply_built(build_document(&img, tuned_cfg(), 1, 0.0, 4, Some("logo.png"), false));
         app.open_preview();
         frame_full(&mut app, &ctx, Vec::new(), 0.0);
 
@@ -6206,7 +6751,7 @@ mod tests {
     fn the_check_finds_a_closed_solid() {
         let bytes = std::fs::read("testdata/logo.png").expect("testdata/logo.png");
         let img = crate::decode::decode_image(&bytes).expect("decode");
-        let built = build_document(&img, tuned_cfg(), 1, 0.0, 4, Some("logo.png"));
+        let built = build_document(&img, tuned_cfg(), 1, 0.0, 4, Some("logo.png"), false);
         let mut app = EditorApp::blank(&egui::Context::default());
         app.apply_built(built);
         let (width_mm, height_mm) = app.print_size();
@@ -6237,7 +6782,7 @@ mod tests {
     fn the_window_writes_one_part_per_colour() {
         let bytes = std::fs::read("testdata/logo.png").expect("testdata/logo.png");
         let img = crate::decode::decode_image(&bytes).expect("decode");
-        let built = build_document(&img, tuned_cfg(), 1, 0.0, 4, Some("logo.png"));
+        let built = build_document(&img, tuned_cfg(), 1, 0.0, 4, Some("logo.png"), false);
         let mut app = EditorApp::blank(&egui::Context::default());
         app.apply_built(built);
         let (width_mm, height_mm) = app.print_size();
@@ -6277,7 +6822,7 @@ mod tests {
     fn the_preview_window_draws_the_print() {
         let bytes = std::fs::read("testdata/logo.png").expect("testdata/logo.png");
         let img = crate::decode::decode_image(&bytes).expect("decode");
-        let built = build_document(&img, tuned_cfg(), 1, 0.0, 4, Some("logo.png"));
+        let built = build_document(&img, tuned_cfg(), 1, 0.0, 4, Some("logo.png"), false);
         let ctx = egui::Context::default();
         let mut app = EditorApp::blank(&ctx);
         app.restore_checked = true;
@@ -6308,7 +6853,7 @@ mod tests {
     fn a_loaded_picture_becomes_one_stl_object() {
         let bytes = std::fs::read("testdata/logo.png").expect("testdata/logo.png");
         let img = crate::decode::decode_image(&bytes).expect("decode");
-        let built = build_document(&img, tuned_cfg(), 1, 0.0, 4, Some("logo.png"));
+        let built = build_document(&img, tuned_cfg(), 1, 0.0, 4, Some("logo.png"), false);
         let mut app = EditorApp::blank(&egui::Context::default());
         app.apply_built(built);
         assert!(!app.layers.is_empty(), "the layers arrive with the document");
@@ -6378,6 +6923,7 @@ mod tests {
             maximized: false,
             panel_width: crate::window::START_PANEL_WIDTH,
             closed_sections: vec!["Quality".to_string()],
+            recent: Vec::new(),
         };
         let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1920.0, 1040.0));
         let state = window_state(Some(screen), Some(screen), Some(true), previous);

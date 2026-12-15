@@ -60,6 +60,36 @@ pub fn prepare(img: &crate::image::Image, cfg: &Config) -> (crate::image::Image,
     (out, c)
 }
 
+/// A picture on its way to being traced: what every converter needs first.
+pub struct Reduced {
+    /// The settings, scaled to the size the picture is traced at.
+    pub cfg: Config,
+    pub q: Quantized,
+    /// What `--auto` decided, when it was asked.
+    pub plan: Option<crate::auto::Plan>,
+    /// The settings in pixels of the picture that came in, for the report.
+    pub chosen: Config,
+}
+
+/// Pick the settings, prepare the pixels, reduce the colours and drop the
+/// background. The command line, `--check` and the batch window all come
+/// through here, so they cannot disagree about what a setting does.
+pub fn reduce(img: &crate::image::Image, cfg: &Config) -> Reduced {
+    let (chosen, plan) = crate::auto::configure(img, cfg);
+    let started = std::time::Instant::now();
+    let (source, cfg) = prepare(img, &chosen);
+    timing("prepare", started);
+    let started = std::time::Instant::now();
+    let mut q = crate::quantize::quantize(&source, &cfg.qopts(cfg.colors));
+    timing("quantise", started);
+    // "Remove the background" is a rule about the label map, not a colour:
+    // every area that reaches the edge goes, so the white inside a logo stays.
+    if cfg.remove_background {
+        crate::quantize::clear_border_components(&mut q.labels, q.width, q.height);
+    }
+    Reduced { cfg, q, plan, chosen }
+}
+
 /// How to get from a picture size to a trace size: the upscale factor that
 /// still fits the budget, and the shrink that has to come first when even the
 /// un-upscaled picture is too big.

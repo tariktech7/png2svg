@@ -1,16 +1,18 @@
 //! png2svg setup.
 //!
-//! A per-user installer: no administrator rights, nothing written outside
-//! `%LOCALAPPDATA%` and `HKCU`, no PowerShell, no helper scripts. It writes the
-//! app (embedded in this file), registers an uninstall entry and an "Open with"
-//! association, then starts png2svg.
+//! A per-user installer: no administrator rights, nothing written outside the
+//! chosen folder, the user's shortcuts and `HKCU`, no PowerShell. It writes the
+//! app (embedded in this file), keeps a copy of itself as `uninstall.exe` next
+//! to it, registers an uninstall entry and an "Open with" entry, then offers to
+//! start png2svg. Run over an existing install it updates that one in place.
 //!
 //!     png2svg-setup.exe              the wizard
-//!     png2svg-setup.exe /quiet       install without a window
+//!     png2svg-setup.exe /quiet       install or update without a window
 //!     png2svg-setup.exe /uninstall   remove everything it created
+//!     png2svg-setup.exe /?           every switch
 //!
 //! The window is plain Win32: the crate has no dependencies, and a wizard for
-//! one file and four registry values does not need a UI framework.
+//! a handful of files and registry values does not need a UI framework.
 
 #![windows_subsystem = "windows"]
 
@@ -25,6 +27,21 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const APP_NAME: &str = "png2svg";
 const PROG_ID: &str = "png2svg.Image";
 const SHORTCUT_NAME: &str = "png2svg.lnk";
+const APP_EXE: &str = "png2svg.exe";
+/// The name the app's own updater uses for the program it moved aside, so a
+/// leftover is cleaned up by either of the two.
+const OLD_EXE: &str = "png2svg-old.exe";
+const UNINSTALLER: &str = "uninstall.exe";
+const HOMEPAGE: &str = "https://github.com/tariktech7/png2svg";
+/// Every file the setup puts into the install folder. The uninstaller deletes
+/// exactly these and nothing else: the folder is the user's choice, and it may
+/// hold files that are not ours.
+const OWN_FILES: [&str; 5] = [APP_EXE, OLD_EXE, "README.txt", "LICENSE", UNINSTALLER];
+/// What png2svg opens, for the "Open with" list.
+const EXTENSIONS: [&str; 4] = [".png", ".jpg", ".jpeg", ".bmp"];
+const CLASSES: &str = r"Software\Classes";
+const APP_PATHS_KEY: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\App Paths\png2svg.exe";
 const UNINSTALL_KEY: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Uninstall\png2svg";
 
@@ -167,6 +184,29 @@ extern "system" {
     fn SetBkMode(hdc: *mut c_void, mode: i32) -> i32;
     fn SetTextColor(hdc: *mut c_void, colour: u32) -> u32;
     fn IsDlgButtonChecked(hwnd: Hwnd, id: i32) -> u32;
+    fn IsDialogMessageW(hwnd: Hwnd, msg: *const Msg) -> i32;
+    fn SendMessageTimeoutW(
+        hwnd: Hwnd,
+        message: u32,
+        w_param: usize,
+        l_param: isize,
+        flags: u32,
+        timeout: u32,
+        result: *mut usize,
+    ) -> isize;
+}
+
+#[repr(C)]
+struct InitCommonControls {
+    size: u32,
+    classes: u32,
+}
+
+// The manifest asks for the current control library; calling into it is what
+// makes Windows load it, so buttons and boxes look like the rest of the system.
+#[link(name = "comctl32")]
+extern "system" {
+    fn InitCommonControlsEx(init: *const InitCommonControls) -> i32;
 }
 
 #[link(name = "gdi32")]
@@ -200,6 +240,7 @@ extern "system" {
 
 #[link(name = "shell32")]
 extern "system" {
+    fn SHChangeNotify(event: i32, flags: u32, item1: *const c_void, item2: *const c_void);
     fn SHBrowseForFolderW(info: *const BrowseInfoW) -> *mut c_void;
     fn SHGetPathFromIDListW(pidl: *const c_void, path: *mut u16) -> i32;
     fn SHGetFolderPathW(
@@ -253,6 +294,12 @@ const ID_LABEL: i32 = 1007;
 const ID_HINT: i32 = 1008;
 const ID_DESKTOP: i32 = 1009;
 const ID_MENU: i32 = 1010;
+const ID_ENV_PATH: i32 = 1011;
+/// What `IsDialogMessageW` sends for Escape, and how it asks for the button
+/// that Enter presses.
+const ID_ESCAPE: i32 = 2;
+const DM_GETDEFID: u32 = 0x0400;
+const DC_HASDEFID: isize = 0x534B;
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
@@ -453,8 +500,7 @@ fn write_shortcut(link: &Path, exe: &Path) -> Result<(), String> {
         com_set_text(shell_link, 6, &workdir);
         com_set_text(shell_link, 4, "png2svg - PNG and JPEG to SVG");
         com_set_text(shell_link, 8, "");
-        let icon = format!("{},0", target);
-        let icon = wide(&icon);
+        let icon = wide(&target);
         let set_icon: unsafe extern "system" fn(*mut c_void, *const u16, i32) -> i32 =
             std::mem::transmute(method(shell_link, 14));
         set_icon(shell_link, icon.as_ptr(), 0);
@@ -481,25 +527,36 @@ fn write_shortcut(link: &Path, exe: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// The shortcuts the user asked for. A failure is logged, not fatal: the
-/// program is installed either way.
-fn create_shortcuts(exe: &Path, desktop: bool, menu: bool, logs: &mut Vec<String>) {
-    if menu {
-        match shortcut_path() {
-            Some(link) => match write_shortcut(&link, exe) {
-                Ok(()) => log(logs, format!("start menu shortcut: {}", link.display())),
-                Err(e) => log(logs, format!("start menu shortcut failed: {}", e)),
-            },
-            None => log(logs, "start menu shortcut skipped: no Start menu folder"),
-        }
-    }
-    if desktop {
-        match desktop_shortcut_path() {
-            Some(link) => match write_shortcut(&link, exe) {
-                Ok(()) => log(logs, format!("desktop shortcut: {}", link.display())),
-                Err(e) => log(logs, format!("desktop shortcut failed: {}", e)),
-            },
-            None => log(logs, "desktop shortcut skipped: no desktop folder"),
+/// What the user ticked, or what the switches of a silent install say.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Choices {
+    desktop: bool,
+    menu: bool,
+    /// Add the folder to the user's `PATH`, so `png2svg` works in a terminal.
+    path: bool,
+}
+
+/// Make the shortcuts match the choices. A box that was cleared on an update
+/// removes the shortcut the last setup made; on a first install a shortcut that
+/// is already there is somebody else's and stays. A failure is logged, not fatal:
+/// the program is installed either way.
+fn apply_shortcuts(exe: &Path, choices: Choices, update: bool, logs: &mut Vec<String>) {
+    for (name, wanted, link) in [
+        ("start menu", choices.menu, shortcut_path()),
+        ("desktop", choices.desktop, desktop_shortcut_path()),
+    ] {
+        let Some(link) = link else {
+            log(logs, format!("{name} shortcut skipped: no such folder"));
+            continue;
+        };
+        if wanted {
+            match write_shortcut(&link, exe) {
+                Ok(()) => log(logs, format!("{name} shortcut: {}", link.display())),
+                Err(e) => log(logs, format!("{name} shortcut failed: {e}")),
+            }
+        } else if update && link.exists() {
+            let _ = fs::remove_file(&link);
+            log(logs, format!("{name} shortcut removed"));
         }
     }
 }
@@ -522,6 +579,8 @@ const KEY_READ: u32 = 0x0002_0019;
 const REG_SZ: u32 = 1;
 const REG_DWORD: u32 = 4;
 const REG_NONE: u32 = 0;
+const REG_EXPAND_SZ: u32 = 2;
+const ERROR_FILE_NOT_FOUND: i32 = 2;
 
 #[link(name = "advapi32")]
 extern "system" {
@@ -611,166 +670,390 @@ fn reg_delete_value(key: &str, name: &str) {
     }
 }
 
-/// A string value from the uninstall key, or `None` when it is not there.
-fn reg_read(name: &str) -> Option<String> {
+/// A value with its type, or the error code of the read. The two failures are
+/// kept apart on purpose: "not there" may be created, "cannot read" must not be
+/// written over.
+fn reg_value(key: &str, name: &str) -> Result<(u32, Vec<u8>), i32> {
     unsafe {
         let mut handle: usize = 0;
-        let key_w = wide(UNINSTALL_KEY);
-        if RegOpenKeyExW(HKEY_CURRENT_USER, key_w.as_ptr(), 0, KEY_READ, &mut handle) != 0 {
-            return None;
+        let hr = RegOpenKeyExW(HKEY_CURRENT_USER, wide(key).as_ptr(), 0, KEY_READ, &mut handle);
+        if hr != 0 {
+            return Err(hr);
         }
         let name_w = wide(name);
         let mut kind = 0u32;
         let mut bytes = 0u32;
-        let mut ok = RegQueryValueExW(
+        let mut hr = RegQueryValueExW(
             handle,
             name_w.as_ptr(),
             core::ptr::null_mut(),
             &mut kind,
             core::ptr::null_mut(),
             &mut bytes,
-        ) == 0;
-        if !ok || bytes == 0 {
-            RegCloseKey(handle);
-            return None;
-        }
+        );
         let mut buf = vec![0u8; bytes as usize];
-        ok = RegQueryValueExW(
-            handle,
-            name_w.as_ptr(),
-            core::ptr::null_mut(),
-            &mut kind,
-            buf.as_mut_ptr(),
-            &mut bytes,
-        ) == 0;
-        RegCloseKey(handle);
-        if !ok {
-            return None;
+        if hr == 0 && bytes > 0 {
+            hr = RegQueryValueExW(
+                handle,
+                name_w.as_ptr(),
+                core::ptr::null_mut(),
+                &mut kind,
+                buf.as_mut_ptr(),
+                &mut bytes,
+            );
         }
-        let units: Vec<u16> = buf
-            .chunks_exact(2)
-            .map(|c| u16::from_ne_bytes([c[0], c[1]]))
-            .collect();
-        let text = String::from_utf16_lossy(&units);
-        let text = text.trim_end_matches('\0').to_string();
-        if text.is_empty() {
-            None
-        } else {
-            Some(text)
+        RegCloseKey(handle);
+        if hr != 0 {
+            return Err(hr);
+        }
+        buf.truncate(bytes as usize);
+        Ok((kind, buf))
+    }
+}
+
+fn text_from(bytes: &[u8]) -> String {
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|c| u16::from_ne_bytes([c[0], c[1]]))
+        .collect();
+    String::from_utf16_lossy(&units)
+        .trim_end_matches('\0')
+        .to_string()
+}
+
+/// A string value from the uninstall key, or `None` when it is not there.
+fn reg_read(name: &str) -> Option<String> {
+    let (_, bytes) = reg_value(UNINSTALL_KEY, name).ok()?;
+    Some(text_from(&bytes)).filter(|t| !t.is_empty())
+}
+
+// ----------------------------------------------------------------- PATH ----
+
+fn same_folder(a: &str, b: &str) -> bool {
+    let clean = |s: &str| s.trim().trim_matches('"').trim_end_matches('\\').to_lowercase();
+    clean(a) == clean(b)
+}
+
+/// `path` with `dir` at the end, or `None` when it is already in there.
+fn path_with(path: &str, dir: &str) -> Option<String> {
+    if path.split(';').any(|p| same_folder(p, dir)) {
+        return None;
+    }
+    let base = path.trim_end_matches(';');
+    Some(if base.is_empty() {
+        dir.to_string()
+    } else {
+        format!("{base};{dir}")
+    })
+}
+
+/// `path` without `dir`, or `None` when it was not in there. Every other entry
+/// keeps its exact text.
+fn path_without(path: &str, dir: &str) -> Option<String> {
+    let kept: Vec<&str> = path.split(';').filter(|p| !same_folder(p, dir)).collect();
+    if kept.len() == path.split(';').count() {
+        None
+    } else {
+        Some(kept.join(";"))
+    }
+}
+
+/// Add the folder to the user's `PATH`, or take it out. Returns whether the
+/// folder is in there afterwards.
+fn set_env_path(dir: &Path, wanted: bool, logs: &mut Vec<String>) -> bool {
+    let dir = dir.display().to_string();
+    let (kind, current) = match reg_value("Environment", "Path") {
+        // Anything but a plain string is not ours to rewrite.
+        Ok((kind, bytes)) if kind == REG_SZ || kind == REG_EXPAND_SZ => (kind, text_from(&bytes)),
+        Err(ERROR_FILE_NOT_FOUND) => (REG_EXPAND_SZ, String::new()),
+        _ => {
+            log(logs, "PATH left alone: it could not be read");
+            return false;
+        }
+    };
+    let next = if wanted {
+        path_with(&current, &dir)
+    } else {
+        path_without(&current, &dir)
+    };
+    let Some(next) = next else {
+        return wanted;
+    };
+    let w = wide(&next);
+    let bytes: Vec<u8> = w.iter().flat_map(|u| u.to_ne_bytes()).collect();
+    if !reg_set("Environment", "Path", kind, &bytes) {
+        log(logs, "PATH could not be written");
+        return !wanted;
+    }
+    log(logs, if wanted { "added the folder to PATH" } else { "removed the folder from PATH" });
+    // Tell running programs, so a terminal opened after this already knows.
+    let name = wide("Environment");
+    unsafe {
+        let mut result = 0usize;
+        // HWND_BROADCAST, WM_SETTINGCHANGE, SMTO_ABORTIFHUNG
+        SendMessageTimeoutW(0xFFFF as Hwnd, 0x001A, 0, name.as_ptr() as isize, 2, 2000, &mut result);
+    }
+    wanted
+}
+
+// -------------------------------------------------------------- install ----
+
+/// An install that is already on this account.
+#[derive(Clone, Debug, PartialEq)]
+struct Existing {
+    dir: PathBuf,
+    version: String,
+    choices: Choices,
+}
+
+fn existing_install() -> Option<Existing> {
+    let dir = PathBuf::from(reg_read("InstallLocation")?);
+    if !dir.join(APP_EXE).is_file() {
+        return None;
+    }
+    let there = |p: Option<PathBuf>| p.map_or(false, |p| p.exists());
+    let on_path = matches!(
+        reg_value(UNINSTALL_KEY, "AddedToPath"),
+        Ok((REG_DWORD, b)) if b == 1u32.to_ne_bytes()
+    );
+    Some(Existing {
+        dir,
+        version: reg_read("DisplayVersion").unwrap_or_default(),
+        choices: Choices {
+            desktop: there(desktop_shortcut_path()),
+            menu: there(shortcut_path()),
+            path: on_path,
+        },
+    })
+}
+
+/// Put `bytes` at `target`, even when the program there is running.
+///
+/// Windows does not let anyone overwrite a running program, but it does let it
+/// be renamed. So the new file is written complete under another name first,
+/// and only then takes the place of the old one: a full disk or a pulled plug
+/// leaves the old program, never half of a new one.
+fn replace_program(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    let fresh = target.with_extension("new");
+    let old = target.with_file_name(OLD_EXE);
+    fs::write(&fresh, bytes).map_err(|e| format!("Cannot write {}: {}", fresh.display(), e))?;
+    if fs::rename(&fresh, target).is_ok() {
+        return Ok(());
+    }
+    let _ = fs::remove_file(&old);
+    let moved = fs::rename(target, &old);
+    match moved.and_then(|()| fs::rename(&fresh, target)) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            if !target.exists() {
+                let _ = fs::rename(&old, target);
+            }
+            let _ = fs::remove_file(&fresh);
+            Err(format!(
+                "Cannot replace {}: {}\n\nClose png2svg and try again.",
+                target.display(),
+                e
+            ))
         }
     }
 }
 
-fn install(
-    dir: &Path,
-    logs: &mut Vec<String>,
-    desktop: bool,
-    menu: bool,
-) -> Result<PathBuf, String> {
+/// Setups up to 1.12.2 left out a backslash and wrote `Software\Classes.png`
+/// instead of `Software\Classes\.png`, so png2svg never showed up under "Open
+/// with". Nothing else uses those names; take them away again.
+fn remove_misplaced_keys() {
+    reg_delete_tree(&format!("{}{}", CLASSES, PROG_ID));
+    for ext in EXTENSIONS {
+        reg_delete_tree(&format!("{CLASSES}{ext}"));
+    }
+}
+
+fn register_file_types(exe: &str, icon: &str) {
+    // Both lists Windows reads for "Open with". Neither takes the default
+    // handler away from the user's photo viewer.
+    let command = format!("\"{exe}\" \"%1\"");
+    for class in [PROG_ID.to_string(), format!(r"Applications\{APP_EXE}")] {
+        let root = format!(r"{CLASSES}\{class}");
+        reg_sz(&root, "FriendlyAppName", APP_NAME);
+        reg_sz(&format!(r"{root}\DefaultIcon"), "", icon);
+        reg_sz(&format!(r"{root}\shell\open"), "FriendlyAppName", APP_NAME);
+        reg_sz(&format!(r"{root}\shell\open\command"), "", &command);
+    }
+    for ext in EXTENSIONS {
+        reg_sz(&format!(r"{CLASSES}\Applications\{APP_EXE}\SupportedTypes"), ext, "");
+        reg_none(&format!(r"{CLASSES}\{ext}\OpenWithProgids"), PROG_ID);
+    }
+}
+
+fn unregister_file_types() {
+    for ext in EXTENSIONS {
+        reg_delete_value(&format!(r"{CLASSES}\{ext}\OpenWithProgids"), PROG_ID);
+    }
+    reg_delete_tree(&format!(r"{CLASSES}\{PROG_ID}"));
+    reg_delete_tree(&format!(r"{CLASSES}\Applications\{APP_EXE}"));
+}
+
+/// Explorer caches icons and "Open with" lists until it is told.
+fn notify_shell() {
+    unsafe {
+        // SHCNE_ASSOCCHANGED, SHCNF_IDLIST
+        SHChangeNotify(0x0800_0000, 0, core::ptr::null(), core::ptr::null());
+    }
+}
+
+fn install(dir: &Path, logs: &mut Vec<String>, choices: Choices) -> Result<PathBuf, String> {
+    if !dir.is_absolute() {
+        return Err(format!(
+            "{} is not a full path. Choose a folder like C:\\Apps\\png2svg.",
+            dir.display()
+        ));
+    }
+    let update = existing_install().is_some();
+    // A move to another folder must not leave the old copy behind.
+    let previous = existing_install().filter(|old| {
+        !same_folder(&old.dir.display().to_string(), &dir.display().to_string())
+    });
+
     fs::create_dir_all(dir).map_err(|e| format!("Cannot create {}: {}", dir.display(), e))?;
-    let exe = dir.join(format!("{}.exe", APP_NAME));
-    fs::write(&exe, APP).map_err(|e| format!("Cannot write {}: {}", exe.display(), e))?;
+    let exe = dir.join(APP_EXE);
+    replace_program(&exe, APP)?;
     let _ = fs::write(
         dir.join("README.txt"),
-        "png2svg - PNG and JPEG to SVG, entirely on this machine.\n\
-         No upload, no account, no telemetry.\n\n\
-         Start it from the shortcut you chose, or double-click png2svg.exe.\n\
-         Uninstall from Settings > Apps.\n",
+        "png2svg - PNG, JPEG and BMP to SVG, entirely on this machine.\r\n\
+         No upload, no account, no telemetry.\r\n\r\n\
+         Start it from the shortcut you chose, or double-click png2svg.exe.\r\n\
+         In a terminal: png2svg convert logo.png --auto\r\n\
+         Uninstall from Settings > Apps, or run uninstall.exe.\r\n",
     );
     let _ = fs::write(dir.join("LICENSE"), include_str!("../../LICENSE"));
-
     log(logs, format!("wrote {}", exe.display()));
-    let path = exe.display().to_string();
-    let display_icon = format!("{},0", path);
 
-    // Uninstall entry: appears in Settings > Apps, removes itself cleanly.
-    let setup = std::env::current_exe()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|_| "png2svg-setup.exe".to_string());
-    reg_sz(UNINSTALL_KEY, "DisplayName", "png2svg");
-    reg_sz(UNINSTALL_KEY, "DisplayVersion", VERSION);
-    reg_sz(UNINSTALL_KEY, "DisplayIcon", &display_icon);
-    reg_sz(UNINSTALL_KEY, "Publisher", "png2svg contributors");
-    reg_sz(UNINSTALL_KEY, "InstallLocation", &dir.display().to_string());
-    reg_dword(UNINSTALL_KEY, "NoModify", 1);
-    reg_sz(
-        UNINSTALL_KEY,
-        "UninstallString",
-        &format!("\"{}\" /uninstall", setup),
-    );
-    reg_sz(
-        UNINSTALL_KEY,
-        "QuietUninstallString",
-        &format!("\"{}\" /uninstall /quiet", setup),
-    );
-
-    // "Open with" entry: png2svg shows up in the list without stealing the
-    // default handler from the user's photo viewer.
-    let open_key = format!(r"Software\Classes\{}\shell\open\command", PROG_ID);
-    reg_sz(&open_key, "", &format!("\"{}\" \"%1\"", path));
-    let icon_key = format!(r"Software\Classes{}\DefaultIcon", PROG_ID);
-    reg_sz(&icon_key, "", &display_icon);
-    for ext in [".png", ".jpg", ".jpeg"] {
-        let key = format!(r"Software\Classes{}\OpenWithProgids", ext);
-        reg_none(&key, PROG_ID);
+    // The uninstall entry needs a program that is still there in a year. The
+    // downloaded setup file is usually deleted by then, so a copy stays here.
+    let uninstaller = dir.join(UNINSTALLER);
+    let me = std::env::current_exe().map_err(|e| format!("Cannot find the setup file: {e}"))?;
+    if me != uninstaller {
+        fs::copy(&me, &uninstaller)
+            .map_err(|e| format!("Cannot write {}: {}", uninstaller.display(), e))?;
     }
 
-    // The shortcuts the user ticked in the wizard.
-    create_shortcuts(&exe, desktop, menu, logs);
+    let path = exe.display().to_string();
+    let icon = format!("{},0", path);
+    let size = [&exe, &uninstaller]
+        .iter()
+        .filter_map(|p| fs::metadata(p).ok())
+        .map(|m| m.len() / 1024)
+        .sum::<u64>() as u32;
+    let uninstaller = uninstaller.display().to_string();
+    for (name, value) in [
+        ("DisplayName", APP_NAME),
+        ("DisplayVersion", VERSION),
+        ("DisplayIcon", &icon),
+        ("Publisher", "png2svg contributors"),
+        ("InstallLocation", &dir.display().to_string()),
+        ("URLInfoAbout", HOMEPAGE),
+        ("UninstallString", &format!("\"{uninstaller}\" /uninstall")),
+        ("QuietUninstallString", &format!("\"{uninstaller}\" /uninstall /quiet")),
+    ] {
+        if !reg_sz(UNINSTALL_KEY, name, value) {
+            log(logs, format!("registry: cannot write {name}"));
+        }
+    }
+    reg_dword(UNINSTALL_KEY, "NoModify", 1);
+    reg_dword(UNINSTALL_KEY, "NoRepair", 1);
+    reg_dword(UNINSTALL_KEY, "EstimatedSize", size);
 
+    remove_misplaced_keys();
+    register_file_types(&path, &icon);
+    reg_sz(APP_PATHS_KEY, "", &path);
+    reg_sz(APP_PATHS_KEY, "Path", &dir.display().to_string());
+    notify_shell();
+
+    if let Some(old) = previous {
+        if old.choices.path {
+            set_env_path(&old.dir, false, logs);
+        }
+        remove_files(&old.dir, logs);
+        log(logs, format!("moved from {}", old.dir.display()));
+    }
+    let had_path = matches!(reg_value(UNINSTALL_KEY, "AddedToPath"), Ok((_, b)) if b == 1u32.to_ne_bytes());
+    // Only touch PATH when asked to, or to undo what an earlier setup did.
+    if choices.path || had_path {
+        let on = set_env_path(dir, choices.path, logs);
+        reg_dword(UNINSTALL_KEY, "AddedToPath", on as u32);
+    }
+
+    apply_shortcuts(&exe, choices, update, logs);
     Ok(exe)
 }
 
+/// Delete our own files from `dir`, then the folder if that left it empty.
+///
+/// A file that is in use (the window is still open, or this very program is
+/// the `uninstall.exe` in that folder) is handed to a hidden shell that tries
+/// again once we are gone. It gets the same list of names: whatever else lies
+/// in the folder stays.
+fn remove_files(dir: &Path, logs: &mut Vec<String>) {
+    let mut busy: Vec<PathBuf> = Vec::new();
+    for name in OWN_FILES {
+        let file = dir.join(name);
+        match fs::remove_file(&file) {
+            Ok(()) => log(logs, format!("deleted {}", file.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                log(logs, format!("{} is in use ({e}), deleting it later", file.display()));
+                busy.push(file);
+            }
+        }
+    }
+    if busy.is_empty() {
+        // Fails on a folder that still holds something, which is the point.
+        let _ = fs::remove_dir(dir);
+        return;
+    }
+    let _ = Command::new("cmd.exe")
+        .creation_flags(CREATE_NO_WINDOW)
+        .current_dir(std::env::temp_dir())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .raw_arg(delete_later_args(dir, &busy))
+        .spawn();
+}
+
+/// The `cmd.exe` arguments that delete `files` once they are free. It looks every
+/// two seconds and stops as soon as they are gone; after ten minutes it gives up
+/// on a window that somebody leaves open.
+fn delete_later_args(dir: &Path, files: &[PathBuf]) -> String {
+    let names: String = files.iter().map(|f| format!(" \"{}\"", f.display())).collect();
+    let gone: String = files.iter().map(|f| format!("if not exist \"{}\" ", f.display())).collect();
+    format!(
+        "/d /s /c \"for /l %i in (1,1,300) do (ping -n 3 127.0.0.1 >nul & del /f /q{names} 2>nul & rmdir \"{}\" 2>nul & {gone}exit)\"",
+        dir.display()
+    )
+}
+
 fn uninstall(logs: &mut Vec<String>) -> Result<(), String> {
-    // The folder the user picked at install time, not the default guess.
+    // The folder the user picked at install time. Without the registry entry,
+    // the folder this uninstaller sits in is the next best evidence.
     let dir = reg_read("InstallLocation")
         .map(PathBuf::from)
+        .or_else(|| {
+            let me = std::env::current_exe().ok()?;
+            (me.file_name()? == UNINSTALLER).then(|| me.parent().map(Path::to_path_buf))?
+        })
         .unwrap_or_else(install_dir);
+    if matches!(reg_value(UNINSTALL_KEY, "AddedToPath"), Ok((_, b)) if b == 1u32.to_ne_bytes()) {
+        set_env_path(&dir, false, logs);
+    }
     remove_shortcuts();
     log(logs, "removed the shortcuts");
     reg_delete_tree(UNINSTALL_KEY);
-    for ext in [".png", ".jpg", ".jpeg"] {
-        reg_delete_value(&format!(r"Software\Classes{}\OpenWithProgids", ext), PROG_ID);
-    }
-    reg_delete_tree(&format!(r"Software\Classes\{}", PROG_ID));
-
-    let exe = dir.join(format!("{}.exe", APP_NAME));
-    // A running copy locks the file. Deleting it after a short delay from a
-    // detached shell is what most installers do; it keeps the uninstall
-    // working even when the user forgot to close the window.
-    match fs::remove_file(&exe) {
-        Ok(()) => {
-            log(logs, format!("deleted {}", exe.display()));
-            let _ = fs::remove_file(dir.join("README.txt"));
-            let _ = fs::remove_file(dir.join("LICENSE"));
-            let _ = fs::remove_dir(&dir);
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => {
-            log(logs, format!("delete failed ({}), scheduling", e));
-            let _ = Command::new("cmd.exe")
-                .creation_flags(CREATE_NO_WINDOW)
-                .args([
-                    "/c",
-                    "ping",
-                    "-n",
-                    "3",
-                    "127.0.0.1",
-                    ">nul",
-                    "&",
-                    "del",
-                    "/f",
-                    "/q",
-                    &exe.display().to_string(),
-                    "&",
-                    "rmdir",
-                    "/s",
-                    "/q",
-                    &dir.display().to_string(),
-                ])
-                .spawn();
-        }
-    }
+    reg_delete_tree(APP_PATHS_KEY);
+    unregister_file_types();
+    remove_misplaced_keys();
+    notify_shell();
+    remove_files(&dir, logs);
     Ok(())
 }
 
@@ -780,9 +1063,12 @@ fn log(lines: &mut Vec<String>, line: impl Into<String>) {
     lines.push(line.into());
 }
 
+fn log_path() -> PathBuf {
+    std::env::temp_dir().join("png2svg-setup.log")
+}
+
 fn flush_log(lines: &[String]) {
-    let path = std::env::temp_dir().join("png2svg-setup.log");
-    let _ = fs::write(path, lines.join("\r\n"));
+    let _ = fs::write(log_path(), lines.join("\r\n"));
 }
 
 // ------------------------------------------------------------------ wizard ----
@@ -817,8 +1103,10 @@ struct Wizard {
     start: Hwnd,
     desk: Hwnd,
     menu: Hwnd,
+    env_path: Hwnd,
+    /// The install this run updates, if there is one.
+    existing: Option<Existing>,
     installed: PathBuf,
-    logs: Vec<String>,
 }
 
 impl Wizard {
@@ -921,8 +1209,8 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w: usize, l: isize) -> 
             if let Some(app) = wizard(hwnd) {
                 match id {
                     ID_PRIMARY => app.primary(),
-                    ID_BACK => app.show_page(Page::Welcome),
-                    ID_CANCEL => {
+                    ID_BACK => app.secondary(),
+                    ID_CANCEL | ID_ESCAPE => {
                         if app.page == Page::Working {
                             return 0;
                         }
@@ -936,6 +1224,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w: usize, l: isize) -> 
             }
             0
         }
+        DM_GETDEFID => (DC_HASDEFID << 16) | ID_PRIMARY as isize,
         WM_CLOSE => {
             if let Some(app) = wizard(hwnd) {
                 if app.page == Page::Working {
@@ -1012,7 +1301,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w: usize, l: isize) -> 
                 TextOutW(hdc, app.px(76), app.px(20), title.as_ptr(), 7);
                 SelectObject(hdc, app.font);
                 let sub = wide(&format!(
-                    "PNG and JPEG to SVG, entirely on this PC  ·  version {}",
+                    "Pictures to SVG, STL and 3MF, entirely on this PC  ·  version {}",
                     VERSION
                 ));
                 TextOutW(
@@ -1034,6 +1323,9 @@ impl Wizard {
     /// The one button that changes meaning per page.
     fn primary(&mut self) {
         match self.page {
+            // An update has its answers already: the folder and the shortcuts
+            // of the install that is there.
+            Page::Welcome if self.existing.is_some() => self.install_now(),
             Page::Welcome => self.show_page(Page::Location),
             Page::Location => self.install_now(),
             Page::Done => {
@@ -1049,18 +1341,47 @@ impl Wizard {
         }
     }
 
+    /// The button left of the primary one: *Back*, or *Change options* on the
+    /// first page of an update.
+    fn secondary(&mut self) {
+        match self.page {
+            Page::Welcome => self.show_page(Page::Location),
+            Page::Location => self.show_page(Page::Welcome),
+            _ => {}
+        }
+    }
+
+    fn welcome_text(&self) -> String {
+        match &self.existing {
+            Some(old) => format!(
+                "{}\r\n\r\n{}\r\n\r\n\
+                 \u{2022}  Your shortcuts and settings stay as they are.\r\n\
+                 \u{2022}  png2svg may stay open; the new version starts next time.",
+                if old.version == VERSION {
+                    format!("png2svg {VERSION} is already installed. Install it again?")
+                } else {
+                    format!("This updates png2svg {} to {VERSION}.", old.version)
+                },
+                old.dir.display()
+            ),
+            None => format!(
+                "This installs png2svg for your account.\r\n\r\n\
+                 \u{2022}  No administrator rights needed.\r\n\
+                 \u{2022}  Everything stays on this PC: no upload, no account.\r\n\
+                 \u{2022}  About {} MB in your own program folder.\r\n\
+                 \u{2022}  You can remove it any time in Settings > Apps.",
+                // The program, and the setup that stays as its uninstaller.
+                (APP.len() * 2).div_ceil(1024 * 1024)
+            ),
+        }
+    }
+
     fn show_page(&mut self, page: Page) {
         self.page = page;
+        show(self.env_path, page == Page::Location);
         match page {
             Page::Welcome => {
-                set_label(
-                    self.label,
-                    "This installs png2svg for your account.\r\n\r\n\
-                     \u{2022}  No administrator rights needed.\r\n\
-                     \u{2022}  Everything stays on this PC: no upload, no account.\r\n\
-                     \u{2022}  About 5 MB in your own program folder.\r\n\
-                     \u{2022}  You can remove it any time in Settings > Apps.",
-                );
+                set_label(self.label, &self.welcome_text());
                 show(self.label, true);
                 show(self.hint, false);
                 show(self.path, false);
@@ -1068,9 +1389,11 @@ impl Wizard {
                 show(self.start, false);
                 show(self.desk, false);
                 show(self.menu, false);
-                set_text(self.primary, "Next");
+                let update = self.existing.is_some();
+                set_text(self.primary, if update { "Update" } else { "Next" });
                 show(self.primary, true);
-                show(self.back, false);
+                set_text(self.back, "Options\u{2026}");
+                show(self.back, update);
                 set_text(self.cancel, "Cancel");
                 unsafe {
                     SetFocus(self.primary);
@@ -1080,7 +1403,7 @@ impl Wizard {
                 set_label(self.label, "Install location");
                 set_label(
                     self.hint,
-                    "png2svg.exe, a short README and the licence go here.",
+                    "The program and its uninstaller go here.",
                 );
                 show(self.label, true);
                 show(self.hint, true);
@@ -1091,7 +1414,12 @@ impl Wizard {
                 show(self.menu, true);
                 set_text(self.primary, "Install");
                 show(self.primary, true);
+                set_text(self.back, "Back");
                 show(self.back, true);
+                // A failed install comes back here with the button switched off.
+                unsafe {
+                    EnableWindow(self.cancel, 1);
+                }
                 set_text(self.cancel, "Cancel");
                 unsafe {
                     SendMessageW(self.path, 0x00B1, 0, -1); // EM_SETSEL: select all
@@ -1159,28 +1487,27 @@ impl Wizard {
         // hidden on the working page, not cleared.
         let desktop = unsafe { IsDlgButtonChecked(self.hwnd, ID_DESKTOP) } != 0;
         let menu = unsafe { IsDlgButtonChecked(self.hwnd, ID_MENU) } != 0;
+        let path = unsafe { IsDlgButtonChecked(self.hwnd, ID_ENV_PATH) } != 0;
+        let choices = Choices { desktop, menu, path };
         self.show_page(Page::Working);
         let mut logs = vec![format!(
-            "png2svg-setup {} - install to {} (start menu: {}, desktop: {})",
+            "png2svg-setup {} - install to {} ({:?})",
             VERSION,
             target.display(),
-            menu,
-            desktop
+            choices
         )];
-        match install(&target, &mut logs, desktop, menu) {
+        match install(&target, &mut logs, choices) {
             Ok(exe) => {
                 log(&mut logs, "result: ok");
                 flush_log(&logs);
                 self.installed = exe;
-                self.logs = logs;
                 self.show_page(Page::Done);
             }
             Err(e) => {
                 log(&mut logs, format!("result: error: {}", e));
                 flush_log(&logs);
-                self.logs = logs;
                 self.show_page(Page::Location);
-                message(&e, true);
+                message(&format!("{e}\n\nDetails: {}", log_path().display()), true);
             }
         }
     }
@@ -1210,7 +1537,7 @@ impl Wizard {
                     &path[..path.iter().position(|&c| c == 0).unwrap_or(0)],
                 );
                 // The chooser returns the parent; the app gets its own folder.
-                let chosen = Path::new(&text).join(APP_NAME);
+                let chosen = own_folder(Path::new(&text));
                 set_text(self.path, &chosen.display().to_string());
             }
             CoTaskMemFree(pidl);
@@ -1218,9 +1545,32 @@ impl Wizard {
     }
 }
 
+/// The app's own folder inside the one that was picked, unless the picked one
+/// already is it.
+fn own_folder(picked: &Path) -> PathBuf {
+    let named = picked
+        .file_name()
+        .map_or(false, |n| n.eq_ignore_ascii_case(APP_NAME));
+    if named {
+        picked.to_path_buf()
+    } else {
+        picked.join(APP_NAME)
+    }
+}
+
 fn run_wizard() -> i32 {
+    let existing = existing_install();
+    let choices = existing.as_ref().map(|e| e.choices).unwrap_or(Choices {
+        desktop: true,
+        menu: true,
+        path: false,
+    });
     unsafe {
         let _ = SetProcessDPIAware();
+        // The folder chooser is a COM object, and the themed controls come from
+        // the library this call loads. ICC_STANDARD_CLASSES.
+        let _ = CoInitializeEx(core::ptr::null_mut(), COINIT_APARTMENTTHREADED);
+        InitCommonControlsEx(&InitCommonControls { size: 8, classes: 0x4000 });
         let instance = GetModuleHandleW(core::ptr::null());
 
         // Every size below is written for 96 dpi and scaled here.
@@ -1295,7 +1645,10 @@ fn run_wizard() -> i32 {
         let white = CreateSolidBrush(0x00FF_FFFF);
         let accent = CreateSolidBrush(ACCENT);
 
-        let default_dir = install_dir();
+        let default_dir = existing
+            .as_ref()
+            .map(|e| e.dir.clone())
+            .unwrap_or_else(install_dir);
         let label = create_child(
             hwnd,
             "static",
@@ -1344,6 +1697,65 @@ fn run_wizard() -> i32 {
             ID_BROWSE,
             font,
         );
+        let start = create_child(
+            hwnd,
+            "button",
+            "Start png2svg now",
+            BS_AUTOCHECKBOX | WS_TABSTOP,
+            px(24),
+            px(300),
+            px(240),
+            px(24),
+            ID_START,
+            font,
+        );
+        if start.is_null() {
+            return 1;
+        }
+        SendMessageW(start, 0x00F1, 1, 0); // BM_SETCHECK
+        // A first install starts with both shortcuts ticked, an update with
+        // what the user has.
+        let menu = create_child(
+            hwnd,
+            "button",
+            "Create a Start menu shortcut",
+            BS_AUTOCHECKBOX | WS_TABSTOP,
+            px(24),
+            px(196),
+            px(320),
+            px(24),
+            ID_MENU,
+            font,
+        );
+        let desk = create_child(
+            hwnd,
+            "button",
+            "Create a desktop shortcut",
+            BS_AUTOCHECKBOX | WS_TABSTOP,
+            px(24),
+            px(224),
+            px(320),
+            px(24),
+            ID_DESKTOP,
+            font,
+        );
+        let env_path = create_child(
+            hwnd,
+            "button",
+            "Add to PATH, for using png2svg in a terminal",
+            BS_AUTOCHECKBOX | WS_TABSTOP,
+            px(24),
+            px(252),
+            px(400),
+            px(24),
+            ID_ENV_PATH,
+            font,
+        );
+        // BM_SETCHECK
+        SendMessageW(menu, 0x00F1, choices.menu as usize, 0);
+        SendMessageW(desk, 0x00F1, choices.desktop as usize, 0);
+        SendMessageW(env_path, 0x00F1, choices.path as usize, 0);
+        // Created last, so Tab walks the page from top to bottom.
         let primary = create_child(
             hwnd,
             "button",
@@ -1380,49 +1792,6 @@ fn run_wizard() -> i32 {
             ID_CANCEL,
             font,
         );
-        let start = create_child(
-            hwnd,
-            "button",
-            "Start png2svg now",
-            BS_AUTOCHECKBOX | WS_TABSTOP,
-            px(24),
-            px(300),
-            px(240),
-            px(24),
-            ID_START,
-            font,
-        );
-        if start.is_null() {
-            return 1;
-        }
-        SendMessageW(start, 0x00F1, 1, 0); // BM_SETCHECK
-        // The two shortcut choices. Both start ticked; the user can clear one.
-        let menu = create_child(
-            hwnd,
-            "button",
-            "Create a Start menu shortcut",
-            BS_AUTOCHECKBOX | WS_TABSTOP,
-            px(24),
-            px(196),
-            px(320),
-            px(24),
-            ID_MENU,
-            font,
-        );
-        let desk = create_child(
-            hwnd,
-            "button",
-            "Create a desktop shortcut",
-            BS_AUTOCHECKBOX | WS_TABSTOP,
-            px(24),
-            px(224),
-            px(320),
-            px(24),
-            ID_DESKTOP,
-            font,
-        );
-        SendMessageW(menu, 0x00F1, 1, 0); // BM_SETCHECK
-        SendMessageW(desk, 0x00F1, 1, 0);
         SendMessageW(label, WM_SETFONT, font_bold as usize, 1);
 
         let app = Box::new(Wizard {
@@ -1445,8 +1814,9 @@ fn run_wizard() -> i32 {
             start,
             desk,
             menu,
+            env_path,
+            existing,
             installed: PathBuf::new(),
-            logs: Vec::new(),
         });
         let app = Box::into_raw(app);
         set_window_data(hwnd, app as isize);
@@ -1460,8 +1830,11 @@ fn run_wizard() -> i32 {
 
         let mut msg: Msg = std::mem::zeroed();
         while GetMessageW(&mut msg, core::ptr::null_mut(), 0, 0) > 0 {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+            // Tab, Enter, Escape and the arrow keys.
+            if IsDialogMessageW(hwnd, &msg) == 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
         }
 
         // The window is gone; the box and its GDI objects go with it.
@@ -1477,66 +1850,261 @@ fn run_wizard() -> i32 {
     }
 }
 
-fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let quiet = args
-        .iter()
-        .any(|a| a.eq_ignore_ascii_case("/quiet") || a.eq_ignore_ascii_case("--quiet"));
-    let remove = args
-        .iter()
-        .any(|a| a.eq_ignore_ascii_case("/uninstall") || a.eq_ignore_ascii_case("--uninstall"));
-    // A silent install makes the Start menu entry; `/desktop` adds the desktop
-    // one too, for a script that wants both.
-    let desktop = args
-        .iter()
-        .any(|a| a.eq_ignore_ascii_case("/desktop") || a.eq_ignore_ascii_case("--desktop"));
+/// What the command line asked for.
+#[derive(Debug, Default, PartialEq)]
+struct Args {
+    quiet: bool,
+    uninstall: bool,
+    help: bool,
+    desktop: bool,
+    no_menu: bool,
+    path: bool,
+    dir: Option<PathBuf>,
+}
 
-    if remove {
-        let mut lines = vec![format!("png2svg-setup {} - uninstall", VERSION)];
-        if !quiet && !confirm("Remove png2svg from this account?") {
-            std::process::exit(0);
-        }
-        let result = uninstall(&mut lines);
-        log(
-            &mut lines,
-            match &result {
-                Ok(()) => "result: ok".to_string(),
-                Err(e) => format!("result: error: {}", e),
-            },
-        );
-        flush_log(&lines);
-        match result {
-            Ok(()) => {
-                if !quiet {
-                    message("png2svg was removed from this account.", false);
-                }
-                std::process::exit(0);
-            }
-            Err(e) => {
-                if !quiet {
-                    message(&e, true);
-                }
-                std::process::exit(1);
-            }
+const USAGE: &str = "png2svg-setup.exe [switches]\n\n\
+    /quiet\tinstall or update without a window\n\
+    /dir=<folder>\tinstall there (with /quiet)\n\
+    /desktop\talso create a desktop shortcut\n\
+    /nomenu\tno Start menu shortcut\n\
+    /path\tadd the folder to PATH\n\
+    /uninstall\tremove png2svg (with /quiet: without asking)\n\n\
+    Exit code 0 means done, 1 failed, 2 wrong switch.\n\
+    The log is png2svg-setup.log in %TEMP%.";
+
+/// Every switch works as `/name` and as `--name`. An unknown one is an error: a
+/// script with a typo must not install something else than it asked for.
+fn parse_args(args: &[String]) -> Result<Args, String> {
+    let mut out = Args::default();
+    for arg in args {
+        let name = arg
+            .strip_prefix("--")
+            .or_else(|| arg.strip_prefix('/'))
+            .ok_or_else(|| format!("unknown argument: {arg}"))?;
+        let (name, value) = match name.split_once('=') {
+            Some((n, v)) => (n, Some(v.trim_matches('"'))),
+            None => (name, None),
+        };
+        match (name.to_ascii_lowercase().as_str(), value) {
+            ("quiet" | "silent" | "s", None) => out.quiet = true,
+            ("uninstall", None) => out.uninstall = true,
+            ("?" | "h" | "help", None) => out.help = true,
+            ("desktop", None) => out.desktop = true,
+            ("nomenu", None) => out.no_menu = true,
+            ("path", None) => out.path = true,
+            ("dir", Some(v)) if !v.is_empty() => out.dir = Some(PathBuf::from(v)),
+            _ => return Err(format!("unknown switch: {arg}")),
         }
     }
+    if !out.quiet && !out.uninstall && (out.dir.is_some() || out.desktop || out.no_menu || out.path) {
+        return Err("/dir, /desktop, /nomenu and /path need /quiet; the wizard asks for them".into());
+    }
+    Ok(out)
+}
 
-    if quiet {
-        // Silent install, for a script or a machine setup.
-        let mut lines = vec![format!("png2svg-setup {} - quiet install", VERSION)];
-        // A silent install has no wizard to ask: it creates the Start menu
-        // entry and leaves the desktop alone unless `/desktop` is given.
-        let result = install(&install_dir(), &mut lines, desktop, true);
-        log(
-            &mut lines,
+/// Write the log with the outcome as its last line, and give the exit code.
+fn finish(mut lines: Vec<String>, result: &Result<(), String>) -> i32 {
+    log(
+        &mut lines,
+        match result {
+            Ok(()) => "result: ok".to_string(),
+            Err(e) => format!("result: error: {e}"),
+        },
+    );
+    flush_log(&lines);
+    result.is_err() as i32
+}
+
+fn main() {
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    let args = match parse_args(&raw) {
+        Ok(args) => args,
+        Err(e) => {
+            flush_log(&[format!("png2svg-setup {VERSION} - {e}")]);
+            let silent = raw.iter().any(|a| {
+                let a = a.trim_start_matches(['/', '-']);
+                ["quiet", "silent", "s"].iter().any(|q| a.eq_ignore_ascii_case(q))
+            });
+            if !silent {
+                message(&format!("{e}\n\n{USAGE}"), true);
+            }
+            std::process::exit(2);
+        }
+    };
+    if args.help {
+        message(USAGE, false);
+        return;
+    }
+
+    if args.uninstall {
+        if !args.quiet
+            && !confirm("Remove png2svg from this account?\n\nYour pictures, SVG files and projects stay.")
+        {
+            return;
+        }
+        let mut lines = vec![format!("png2svg-setup {VERSION} - uninstall")];
+        let result = uninstall(&mut lines);
+        let code = finish(lines, &result);
+        if !args.quiet {
             match &result {
-                Ok(_) => "result: ok".to_string(),
-                Err(e) => format!("result: error: {}", e),
-            },
-        );
-        flush_log(&lines);
-        std::process::exit(if result.is_ok() { 0 } else { 1 });
+                Ok(()) => message("png2svg was removed from this account.", false),
+                Err(e) => message(e, true),
+            }
+        }
+        std::process::exit(code);
+    }
+
+    if args.quiet {
+        // No window to ask in: an update keeps what is there, a first install
+        // creates the Start menu entry, and the switches add to that.
+        let existing = existing_install();
+        let before = existing.as_ref().map(|e| e.choices);
+        let choices = Choices {
+            desktop: args.desktop || before.map_or(false, |c| c.desktop),
+            menu: !args.no_menu && before.map_or(true, |c| c.menu),
+            path: args.path || before.map_or(false, |c| c.path),
+        };
+        let dir = args
+            .dir
+            .or_else(|| existing.map(|e| e.dir))
+            .unwrap_or_else(install_dir);
+        let mut lines = vec![format!(
+            "png2svg-setup {VERSION} - quiet install to {} ({choices:?})",
+            dir.display()
+        )];
+        let result = install(&dir, &mut lines, choices).map(|_| ());
+        std::process::exit(finish(lines, &result));
     }
 
     std::process::exit(run_wizard());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Result<Args, String> {
+        parse_args(&list.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    }
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("png2svg-setup-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn switches_are_read_in_both_spellings() {
+        let a = args(&["/QUIET", "--desktop", r"/dir=D:\My Apps\png2svg"]).unwrap();
+        assert!(a.quiet && a.desktop && !a.path);
+        assert_eq!(a.dir, Some(PathBuf::from(r"D:\My Apps\png2svg")));
+    }
+
+    #[test]
+    fn a_typo_is_an_error_and_not_an_install() {
+        assert!(args(&["/uninstal"]).is_err());
+        assert!(args(&["quiet"]).is_err());
+        assert!(args(&["/quiet", "/dir="]).is_err());
+        assert!(args(&["/desktop"]).is_err(), "the wizard would ignore it");
+    }
+
+    #[test]
+    fn path_gets_the_folder_once_and_keeps_the_rest() {
+        let before = r"%USERPROFILE%\bin;C:\Tools\;";
+        let with = path_with(before, r"C:\Apps\png2svg").unwrap();
+        assert_eq!(with, r"%USERPROFILE%\bin;C:\Tools\;C:\Apps\png2svg");
+        assert_eq!(path_with(&with, r"c:\apps\PNG2SVG\"), None, "already there");
+        assert_eq!(
+            path_without(&with, r"C:\Apps\png2svg").unwrap(),
+            r"%USERPROFILE%\bin;C:\Tools\"
+        );
+        assert_eq!(path_without(before, r"C:\Apps\png2svg"), None);
+        assert_eq!(path_with("", r"C:\A").unwrap(), r"C:\A");
+    }
+
+    #[test]
+    fn foreign_files_survive_the_uninstall() {
+        let dir = scratch("foreign");
+        fs::write(dir.join(APP_EXE), b"x").unwrap();
+        fs::write(dir.join(UNINSTALLER), b"x").unwrap();
+        fs::write(dir.join("holiday.jpg"), b"mine").unwrap();
+        remove_files(&dir, &mut Vec::new());
+        assert!(!dir.join(APP_EXE).exists());
+        assert!(!dir.join(UNINSTALLER).exists());
+        assert!(dir.join("holiday.jpg").exists(), "not our file");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_empty_folder_goes_with_the_program() {
+        let dir = scratch("empty");
+        fs::write(dir.join(APP_EXE), b"x").unwrap();
+        remove_files(&dir, &mut Vec::new());
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn the_late_delete_never_takes_a_whole_tree() {
+        let line = delete_later_args(Path::new(r"D:\Tools"), &[PathBuf::from(r"D:\Tools\png2svg.exe")]);
+        assert!(line.contains(r#""D:\Tools\png2svg.exe""#), "{line}");
+        assert!(!line.contains("rmdir /s"), "{line}");
+    }
+
+    /// The folder name carries a space and an ampersand on purpose: both are
+    /// special to the shell that does the late delete.
+    #[test]
+    fn a_program_in_use_is_deleted_once_it_ends() {
+        let root = scratch("late");
+        let dir = root.join("My Apps & more");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("holiday.jpg"), b"mine").unwrap();
+        let exe = dir.join(APP_EXE);
+        let system = std::env::var("SystemRoot").unwrap();
+        fs::copy(format!(r"{system}\System32\PING.EXE"), &exe).unwrap();
+        let mut child = Command::new(&exe)
+            .args(["-n", "4", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap();
+        remove_files(&dir, &mut Vec::new());
+        assert!(exe.exists(), "still running");
+        let _ = child.wait();
+        for _ in 0..40 {
+            if !exe.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        assert!(!exe.exists(), "the late delete did not run");
+        assert!(dir.join("holiday.jpg").exists(), "not our file");
+    }
+
+    #[test]
+    fn a_running_program_is_replaced() {
+        let dir = scratch("running");
+        let exe = dir.join(APP_EXE);
+        let system = std::env::var("SystemRoot").unwrap();
+        fs::copy(format!(r"{system}\System32\PING.EXE"), &exe).unwrap();
+        let mut child = Command::new(&exe)
+            .args(["-n", "20", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap();
+        let result = replace_program(&exe, b"the new version");
+        let now = fs::read(&exe);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(result, Ok(()));
+        assert_eq!(now.unwrap(), b"the new version");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_picked_folder_is_not_nested_twice() {
+        assert_eq!(own_folder(Path::new(r"C:\Apps")), Path::new(r"C:\Apps\png2svg"));
+        assert_eq!(own_folder(Path::new(r"C:\Apps\PNG2SVG")), Path::new(r"C:\Apps\PNG2SVG"));
+    }
 }

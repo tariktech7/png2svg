@@ -10,7 +10,7 @@
 //! on purpose is transparent in the result, and calling that a mistake would
 //! bury the real ones.
 
-use crate::image::Rgba;
+use crate::image::{Image, Rgba};
 
 /// Difference (0..=255, one channel) above which a pixel counts as off.
 pub const OFF: f64 = 32.0;
@@ -133,9 +133,78 @@ pub fn compare(original: &[Rgba], result: &[u8], w: usize, h: usize, scale: usiz
     }
 }
 
+/// How far the finished picture is from the picture that was handed in: the mean
+/// difference (0..=255) and the share of pixels that are clearly off.
+///
+/// [`compare`] measures against the prepared pixels, which is right for finding
+/// a bad spot in the editor. It says nothing about blur and resampling though: a
+/// conversion that washed the picture out first would score perfectly. This one
+/// averages the raster down to the original's own grid, so two conversions with
+/// different settings can be held against each other.
+pub fn against(original: &Image, result: &[u8], rw: usize, rh: usize) -> (f64, f64) {
+    let (w, h) = (original.width, original.height);
+    if w == 0 || h == 0 || rw == 0 || rh == 0 || result.len() < rw * rh * 4 {
+        return (0.0, 0.0);
+    }
+    let span = |i: usize, n: usize, rn: usize| {
+        let from = (i * rn / n).min(rn - 1);
+        (from, ((i + 1) * rn / n).clamp(from + 1, rn))
+    };
+    let (mut total, mut off, mut checked) = (0.0f64, 0usize, 0usize);
+    for y in 0..h {
+        let (y0, y1) = span(y, h, rh);
+        for x in 0..w {
+            let (x0, x1) = span(x, w, rw);
+            let mut sum = [0.0f64; 4];
+            for ry in y0..y1 {
+                for px in result[(ry * rw + x0) * 4..(ry * rw + x1) * 4].chunks_exact(4) {
+                    let a = px[3] as f64;
+                    for k in 0..3 {
+                        sum[k] += px[k] as f64 * a;
+                    }
+                    sum[3] += a;
+                }
+            }
+            let alpha = sum[3] / ((y1 - y0) * (x1 - x0)) as f64 / 255.0;
+            // Removed on purpose, or never there: not a mistake.
+            if alpha < 0.5 {
+                continue;
+            }
+            let src = original.pixels[y * w + x];
+            let sa = src.a as f64 / 255.0;
+            let d = [src.r, src.g, src.b]
+                .iter()
+                .enumerate()
+                .map(|(k, &c)| {
+                    let a = c as f64 * sa + 255.0 * (1.0 - sa);
+                    let b = sum[k] / sum[3] * alpha + 255.0 * (1.0 - alpha);
+                    (a - b).abs()
+                })
+                .fold(0.0, f64::max);
+            total += d;
+            checked += 1;
+            off += (d > OFF) as usize;
+        }
+    }
+    let n = checked.max(1) as f64;
+    (total / n, off as f64 / n)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_final_score_is_taken_on_the_grid_of_the_original() {
+        let mut img = Image::blank(2, 1);
+        img.pixels = vec![Rgba::new(0, 0, 0, 255), Rgba::new(255, 255, 255, 255)];
+        // A 2x raster: the left pixel is half black, half white - 127.5 off.
+        let px = |v: u8| [v, v, v, 255];
+        let row = [px(0), px(255), px(255), px(255)].concat();
+        let (mean, off) = against(&img, &[row.clone(), row].concat(), 4, 2);
+        assert!((mean - 63.75).abs() < 1e-9, "{mean}");
+        assert_eq!(off, 0.5);
+    }
 
     fn flat(n: usize, c: Rgba) -> Vec<Rgba> {
         vec![c; n]

@@ -119,6 +119,13 @@ pub struct FieldSources {
     pub blank: Source,
     pub report: Source,
     pub selected_color_count: Source,
+    pub upscale: Source,
+    pub denoise: Source,
+    pub despeckle: Source,
+    pub optimize: Source,
+    pub remove_background: Source,
+    pub palette: Source,
+    pub auto: Source,
 }
 
 /// How the editor is presented once the server is listening.
@@ -274,6 +281,23 @@ pub struct Config {
     pub pick: bool,
     /// `--selected-colors`: number of palette colours to show in the editor (0 = show all).
     pub selected_color_count: usize,
+    /// `--auto`: look at each picture and pick the settings for it. Whatever
+    /// was set by hand stays.
+    pub auto: bool,
+    /// `--preview`: also write the result as a PNG.
+    pub preview: Option<PathBuf>,
+    /// `--compare`: also write original and result next to each other as a PNG.
+    pub compare: Option<PathBuf>,
+    /// `--out-dir`: where the results of many inputs go.
+    pub out_dir: Option<PathBuf>,
+    /// `--recursive`: folders and wildcards look in subfolders too.
+    pub recursive: bool,
+    /// `--skip-existing`: leave a picture alone when its result is there.
+    pub skip_existing: bool,
+    /// `--jobs`: pictures converted at the same time, 0 = decide.
+    pub jobs: usize,
+    /// The folders the inputs were found under (see `files::expand`).
+    pub roots: Vec<PathBuf>,
     /// `--print-config`: print the resolved configuration with per-field
     /// source tags, write nothing.
     pub print_config: bool,
@@ -341,6 +365,14 @@ impl Default for Config {
             check: false,
             dry_run: false,
             stats: false,
+            auto: false,
+            preview: None,
+            compare: None,
+            out_dir: None,
+            recursive: false,
+            skip_existing: false,
+            jobs: 0,
+            roots: Vec::new(),
             print_config: false,
             sources: FieldSources::default(),
             selected_color_count: 0, // 0 = show all colors
@@ -430,10 +462,20 @@ impl Config {
             target,
             nozzle_mm,
             flatness,
+            upscale,
+            denoise,
+            despeckle,
+            optimize,
+            remove_background,
+            auto,
             json,
             quiet,
             report,
         );
+        if let Some(v) = &o.palette {
+            self.palette = v.clone();
+            self.sources.palette = src;
+        }
         // Config keeps these optional, so the overlay value is the *content*.
         if let Some(v) = o.width_mm {
             self.width_mm = Some(v);
@@ -513,6 +555,15 @@ impl Config {
             "--output" => output,
             "--blank" => blank,
             "--selected-colors" => selected_color_count,
+            "--upscale" => upscale,
+            "--denoise" => denoise,
+            "--despeckle" => despeckle,
+            "--optimize" => optimize,
+            "--remove-background" => remove_background,
+            "--remove-bg" => remove_background,
+            "--palette" => palette,
+            "--palette-file" => palette,
+            "--auto" => auto,
         );
     }
 }
@@ -563,16 +614,41 @@ Turns a raster PNG or JPEG into scalable, editable SVG paths. Everything happens
 on this machine: no upload, no account, no credits, no rate limits.
 
 USAGE:
-    png2svg [OPTIONS] <INPUT> [MORE ...]
-    png2svg serve [OPTIONS] <INPUT>
+    png2svg                                  open the editor
+    png2svg <PICTURE>                        open the editor with a picture
+    png2svg convert [OPTIONS] <INPUT> [...]  convert and exit
+    png2svg serve [OPTIONS] <INPUT>          the older editor in a browser
+    png2svg completions <powershell|bash>    print a tab completion script
 
-INPUT FORMATS:
-    PNG and JPEG (baseline, extended sequential and progressive). The format is
-    detected from the file's magic bytes, so the extension does not matter.
+    Any option makes it a conversion, with or without the word 'convert'.
+
+INPUT:
+    PNG, JPEG (baseline, extended sequential and progressive) and BMP. The
+    format is detected from the file's first bytes, not from its name.
+    An input is a file, a folder, a pattern like '*.png', or - for standard
+    input (the result then goes to standard output).
+        -r, --recursive      look in subfolders of a folder or pattern too
+
+START HERE:
+        --auto               look at each picture and pick the settings for it:
+                             flat artwork gets exactly the colours it has and
+                             sharp corners, a photo a small palette and a strong
+                             cleanup. Every option set by hand still wins.
 
 OUTPUT:
     -o, --output <FILE>      output path (default: input with a .svg extension)
-                             only valid for a single input file
+                             only valid for a single input file; - writes to
+                             standard output, and a folder works like --out-dir
+        --out-dir <DIR>      write the results there, keeping the subfolders of
+                             a --recursive run. Two pictures that would get one
+                             name (logo.png, logo.jpg) do not overwrite each
+                             other: the second becomes logo-jpg.svg
+        --skip-existing      leave a picture alone when its result is there
+    -j, --jobs <N>           pictures converted at the same time (default: up
+                             to 4, depending on the machine)
+        --preview <FILE>     also write the result as a PNG, at most 2048 px
+        --compare <FILE>     also write original and result side by side as a
+                             PNG, to judge the result without an SVG viewer
         --no-size            emit only viewBox, no width/height attributes
         --scale <F>          width/height scale factor (default 1.0)
         --background <COLOR> paint a background rect ('none' to omit)
@@ -769,9 +845,13 @@ MISC:
                              counts, jaggedness in degrees, self-intersections);
                              in --target 3d the physical size/winding summary
                              always goes to stderr
-        --json               machine readable summary on stdout
-        --quiet              suppress per-file output
-    -h, --help               show this help
+        --json               machine readable summary on stdout, with the
+                             quality numbers: kinks, crossings, and how far the
+                             result is from the picture (meanError 0..255,
+                             offShare 0..1)
+    -q, --quiet              suppress per-file output
+    -h                       the short help
+        --help               this help
     -V, --version            show the version
 
 SERVE (interactive editor + live preview):
@@ -803,11 +883,18 @@ SERVE (interactive editor + live preview):
     the pixels at adjustable opacity, which is the clearest way to judge
     whether a curve actually follows the edge.
 
+EXIT CODE:
+    0 everything was converted, 1 at least one picture failed, 2 a wrong
+    option (or a quality violation with --check)
+
 COLOUR FORMAT:
     #rgb, #rrggbb, rgb(r,g,b), black, white, none
 
 EXAMPLES:
-    png2svg logo.png
+    png2svg convert logo.png --auto
+    png2svg convert *.png --auto --out-dir svg
+    png2svg convert pictures -r --auto --out-dir svg --skip-existing
+    png2svg convert - < logo.png > logo.svg
     png2svg logo.png -o logo.svg --colors 8 --fit spline --corner 70
     png2svg circle.png --colors 4 --splice 30 --fit-error 4
     png2svg scan.png --mode bw --threshold 140 --fg '#1b1b1b'
@@ -819,6 +906,203 @@ EXAMPLES:
 ",
         version = VERSION
     )
+}
+
+/// The short help: what most runs need, on one screen.
+pub fn short_help() -> String {
+    format!(
+        "png2svg {VERSION} - PNG, JPEG and BMP to SVG, STL and 3MF, on this machine
+
+    png2svg                             open the editor
+    png2svg convert logo.png --auto     logo.svg next to the picture
+    png2svg convert *.png --auto --out-dir svg
+    png2svg convert logo.png --3mf --width-mm 80
+
+    --auto                pick the settings from the picture
+    --colors <N>          palette size, 2..256
+    --palette <LIST>      exactly these colours: '#112233,#ffffff'
+    --remove-background   make what touches the image edge transparent
+    --preset <NAME>       {}
+    --upscale <1-4>       finer tracing, smoother curves
+    --despeckle <N>       swallow colour islands of up to N pixels
+    -o, --output <FILE>   one result            --out-dir <DIR>  many results
+    -r, --recursive       subfolders too        --skip-existing  only new ones
+    --stl | --3mf         a printable model     --width-mm <F>   its size
+    --compare <FILE>      a PNG with original and result side by side
+    --json                machine readable report
+
+png2svg --help lists every option.
+",
+        PresetKind::names().join(", ")
+    )
+}
+
+/// Every option of `convert`, with the values it can take (empty = a switch,
+/// `FILE`/`N`/... = free text). Feeds the tab completion and the "did you mean"
+/// hint; a test keeps it in step with the parser.
+pub const OPTIONS: &[(&str, &str)] = &[
+    ("--auto", ""),
+    ("--output", "FILE"),
+    ("--out-dir", "DIR"),
+    ("--recursive", ""),
+    ("--skip-existing", ""),
+    ("--jobs", "N"),
+    ("--preview", "FILE"),
+    ("--compare", "FILE"),
+    ("--preset", "logo icon photo scan lineart"),
+    ("--config", "FILE"),
+    ("--mode", "color bw"),
+    ("--colors", "N"),
+    ("--kmeans", "N"),
+    ("--color-precision", "N"),
+    ("--palette", "LIST"),
+    ("--palette-file", "FILE"),
+    ("--remove-background", ""),
+    ("--adaptive", ""),
+    ("--adaptive-window", "N"),
+    ("--adaptive-t", "N"),
+    ("--threshold", "N"),
+    ("--fg", "COLOR"),
+    ("--alpha-threshold", "N"),
+    ("--fit", "spline polygon"),
+    ("--corner", "N"),
+    ("--length", "N"),
+    ("--splice", "N"),
+    ("--fit-error", "N"),
+    ("--tolerance", "N"),
+    ("--smooth", "N"),
+    ("--min-area", "N"),
+    ("--despeckle", "N"),
+    ("--precision", "N"),
+    ("--optimize", "0 1 2"),
+    ("--seam-cover", "N"),
+    ("--simplify", "N"),
+    ("--gradients", ""),
+    ("--background", "COLOR"),
+    ("--scale", "N"),
+    ("--denoise", "N"),
+    ("--upscale", "1 2 3 4"),
+    ("--target", "screen 3d"),
+    ("--width-mm", "N"),
+    ("--height-mm", "N"),
+    ("--nozzle", "N"),
+    ("--flatness", "N"),
+    ("--fill-rule", "nonzero evenodd"),
+    ("--stl", ""),
+    ("--3mf", ""),
+    ("--thickness-mm", "N"),
+    ("--step-mm", "N"),
+    ("--back", "flat mirror through"),
+    ("--check", ""),
+    ("--stats", ""),
+    ("--dry-run", ""),
+    ("--print-config", ""),
+    ("--no-size", ""),
+    ("--json", ""),
+    ("--report", ""),
+    ("--quiet", ""),
+    ("--help", ""),
+    ("--version", ""),
+];
+
+/// How many single-letter edits turn `a` into `b`.
+fn edits(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut corner = row[0];
+        row[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let next = (corner + (ca != *cb) as usize).min(row[j] + 1).min(row[j + 1] + 1);
+            corner = row[j + 1];
+            row[j + 1] = next;
+        }
+    }
+    row[b.len()]
+}
+
+/// The option that was probably meant, when one is close enough.
+fn suggestion(typed: &str) -> Option<&'static str> {
+    OPTIONS
+        .iter()
+        .map(|(name, _)| (edits(&typed.to_lowercase(), name), *name))
+        .min()
+        .filter(|(distance, name)| *distance <= (name.len() / 4).clamp(1, 3))
+        .map(|(_, name)| name)
+}
+
+fn unknown_option(typed: &str) -> CliError {
+    CliError::Message(match suggestion(typed) {
+        Some(name) => format!("unknown option '{typed}' - did you mean {name}?"),
+        None => format!("unknown option '{typed}'"),
+    })
+}
+
+/// The tab completion script for a shell.
+pub fn completions(shell: &str) -> Result<String, String> {
+    let values = |v: &str| {
+        if v.chars().any(|c| c.is_ascii_lowercase() || c.is_ascii_digit()) {
+            v.split(' ').map(str::to_string).collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        }
+    };
+    match shell {
+        "powershell" | "pwsh" => {
+            let table: String = OPTIONS
+                .iter()
+                .map(|(name, v)| {
+                    let list: Vec<String> = values(v).iter().map(|x| format!("'{x}'")).collect();
+                    format!("    '{name}' = @({})\n", list.join(", "))
+                })
+                .collect();
+            Ok(format!(
+                "# png2svg tab completion. Add this line to your $PROFILE:\n\
+                 #   png2svg completions powershell | Out-String | Invoke-Expression\n\
+                 $png2svgOptions = [ordered]@{{\n{table}}}\n\
+                 Register-ArgumentCompleter -Native -CommandName png2svg, png2svg.exe -ScriptBlock {{\n    \
+                 param($word, $ast, $cursor)\n    \
+                 $before = @($ast.CommandElements | Where-Object {{ $_.Extent.EndOffset -lt $cursor }} | ForEach-Object {{ $_.ToString() }})\n    \
+                 $last = if ($before.Count) {{ $before[-1] }} else {{ '' }}\n    \
+                 $offer = if ($png2svgOptions.Contains($last) -and $png2svgOptions[$last].Count) {{ $png2svgOptions[$last] }}\n        \
+                 elseif ($word.StartsWith('-')) {{ $png2svgOptions.Keys }}\n        \
+                 elseif ($before.Count -le 1) {{ 'convert', 'serve', 'completions' }}\n    \
+                 $offer | Where-Object {{ $_ -like \"$word*\" }} | ForEach-Object {{\n        \
+                 [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)\n    }}\n}}\n"
+            ))
+        }
+        "bash" => {
+            let cases: String = OPTIONS
+                .iter()
+                .filter(|(_, v)| !values(v).is_empty())
+                .map(|(name, v)| {
+                    format!("    {name}) COMPREPLY=($(compgen -W '{v}' -- \"$word\")); return;;\n")
+                })
+                .collect();
+            let names: Vec<&str> = OPTIONS.iter().map(|(n, _)| *n).collect();
+            Ok(format!(
+                "# png2svg tab completion:  source <(png2svg completions bash)\n\
+                 _png2svg() {{\n  \
+                 local word=\"${{COMP_WORDS[COMP_CWORD]}}\"\n  \
+                 case \"${{COMP_WORDS[COMP_CWORD-1]}}\" in\n{cases}  esac\n  \
+                 if [[ \"$word\" == -* ]]; then\n    \
+                 COMPREPLY=($(compgen -W '{}' -- \"$word\"))\n  \
+                 elif [[ $COMP_CWORD -eq 1 ]]; then\n    \
+                 COMPREPLY=($(compgen -W 'convert serve completions' -- \"$word\") $(compgen -f -- \"$word\"))\n  fi\n}}\n\
+                 complete -o default -F _png2svg png2svg png2svg.exe\n",
+                names.join(" ")
+            ))
+        }
+        _ => Err(format!("no completion for '{shell}' (expected 'powershell' or 'bash')")),
+    }
+}
+
+/// A colour list from a config file: the same spelling as `--palette`.
+pub fn palette_from_text(text: &str) -> Result<Vec<Rgba>, String> {
+    parse_palette_list(text).map_err(|e| match e {
+        CliError::Message(m) => m,
+        _ => "not a list of colours".to_string(),
+    })
 }
 
 /// Parse a comma/whitespace/newline separated colour list for `--palette`.
@@ -1170,9 +1454,31 @@ pub fn parse(args: Vec<String>) -> Result<Config, CliError> {
         }
 
         match name.as_str() {
-            "-h" | "--help" => return Err(CliError::Help(help_text())),
+            "-h" => return Err(CliError::Help(short_help())),
+            "--help" => return Err(CliError::Help(help_text())),
             "-V" | "--version" => return Err(CliError::Version(VERSION.to_string())),
-            "-o" | "--output" => cfg.output = Some(PathBuf::from(value!())),
+            "-o" | "--output" => {
+                let v = value!();
+                let path = PathBuf::from(&v);
+                if v.ends_with(['/', '\\']) || path.is_dir() {
+                    cfg.out_dir = Some(path);
+                } else {
+                    cfg.output = Some(path);
+                }
+            }
+            "--out-dir" => cfg.out_dir = Some(PathBuf::from(value!())),
+            "-r" | "--recursive" => cfg.recursive = true,
+            "--skip-existing" => cfg.skip_existing = true,
+            "-j" | "--jobs" => {
+                let v: usize = number!(usize);
+                if !(1..=64).contains(&v) {
+                    return Err(CliError::Message("--jobs must be 1..64".into()));
+                }
+                cfg.jobs = v;
+            }
+            "--auto" => cfg.auto = true,
+            "--preview" => cfg.preview = Some(PathBuf::from(value!())),
+            "--compare" => cfg.compare = Some(PathBuf::from(value!())),
             "--mode" => {
                 let v = value!().to_ascii_lowercase();
                 cfg.mode = match v.as_str() {
@@ -1494,7 +1800,7 @@ pub fn parse(args: Vec<String>) -> Result<Config, CliError> {
             }
             other => {
                 if other.starts_with('-') && other.len() > 1 {
-                    return Err(CliError::Message(format!("unknown option '{}'", other)));
+                    return Err(unknown_option(other));
                 }
                 cfg.inputs.push(PathBuf::from(arg));
             }
@@ -1513,9 +1819,41 @@ pub fn parse(args: Vec<String>) -> Result<Config, CliError> {
     if cfg.inputs.is_empty() && !cfg.print_config {
         return Err(CliError::Message("no input file given".into()));
     }
-    if cfg.output.is_some() && cfg.inputs.len() > 1 {
+    if cfg.auto && cfg.preset.is_some() {
         return Err(CliError::Message(
-            "--output can only be used with a single input file".into(),
+            "--auto and --preset both choose the settings; use one of them".into(),
+        ));
+    }
+    if cfg.stl && cfg.mf {
+        return Err(CliError::Message("use --stl or --3mf, not both".into()));
+    }
+    (cfg.inputs, cfg.roots) =
+        crate::files::expand(&cfg.inputs, cfg.recursive).map_err(CliError::Message)?;
+    let many = cfg.inputs.len() > 1;
+    for (given, flag) in [
+        (cfg.output.is_some(), "--output"),
+        (cfg.preview.is_some(), "--preview"),
+        (cfg.compare.is_some(), "--compare"),
+    ] {
+        if given && many {
+            return Err(CliError::Message(format!(
+                "{flag} can only be used with a single input file{}",
+                if flag == "--output" { "; --out-dir takes many" } else { "" }
+            )));
+        }
+    }
+    let from_stdin = cfg.inputs.iter().any(|i| crate::files::is_stdio(i));
+    if from_stdin && many {
+        return Err(CliError::Message("- (standard input) must be the only input".into()));
+    }
+    let to_stdout = !many
+        && cfg
+            .inputs
+            .first()
+            .map_or(false, |i| crate::files::is_stdio(&crate::files::output_for(i, &cfg)));
+    if to_stdout && (cfg.json || cfg.report) && !(cfg.check || cfg.stats || cfg.dry_run) {
+        return Err(CliError::Message(
+            "the result already goes to standard output; add -o <FILE> to use --json or --report".into(),
         ));
     }
 
@@ -1529,6 +1867,72 @@ pub fn parse(args: Vec<String>) -> Result<Config, CliError> {
 mod tests {
     use super::*;
     use std::fs;
+
+    /// The list behind completion and hints must not drift from the parser.
+    #[test]
+    fn every_listed_option_is_known_to_the_parser() {
+        for (name, values) in OPTIONS {
+            // These end the process or the parse before any error could show.
+            if ["--check", "--stats", "--dry-run", "--print-config", "--config"].contains(name) {
+                continue;
+            }
+            let mut args = vec![name.to_string()];
+            if !values.is_empty() {
+                args.push(values.split(' ').next().unwrap().to_string());
+            }
+            args.push("a.png".into());
+            if let Err(CliError::Message(m)) = parse(args) {
+                assert!(!m.contains("unknown option"), "{name}: {m}");
+                assert!(!m.contains("no input file"), "{name} swallowed the input");
+            }
+        }
+    }
+
+    #[test]
+    fn a_typo_gets_a_hint() {
+        assert!(err_of(&["--colour", "4", "a.png"]).contains("did you mean --colors?"));
+        assert!(err_of(&["--remove-backgroud", "a.png"]).contains("--remove-background"));
+        assert!(!err_of(&["--banana", "a.png"]).contains("did you mean"));
+    }
+
+    #[test]
+    fn auto_keeps_what_was_set_by_hand() {
+        let cfg = cfg_of(&["--auto", "--colors", "7", "a.png"]);
+        let img = crate::image::Image::blank(64, 64);
+        let (out, plan) = crate::auto::configure(&img, &cfg);
+        assert!(plan.is_some());
+        assert_eq!(out.colors, 7, "typed on the command line");
+        assert_eq!(out.kmeans, 4, "picked");
+        assert!(err_of(&["--auto", "--preset", "logo", "a.png"]).contains("use one"));
+    }
+
+    #[test]
+    fn the_quality_options_can_live_in_the_config_file() {
+        let toml = toml_file(
+            "auto = true\nupscale = 3\ndenoise = 1.5\ndespeckle = 20\noptimize = 2\n\
+             remove-background = true\npalette = \"#000000,#ffffff\"\n",
+        );
+        let cfg = cfg_of(&["--config", toml.to_str().unwrap(), "--upscale", "1", "a.png"]);
+        assert!(cfg.auto && cfg.remove_background);
+        assert_eq!((cfg.upscale, cfg.despeckle, cfg.optimize), (1, 20, 2));
+        assert_eq!(cfg.palette.len(), 2);
+    }
+
+    #[test]
+    fn standard_streams_are_checked_before_the_work_starts() {
+        assert!(err_of(&["-", "a.png"]).contains("only input"));
+        assert!(err_of(&["-", "--json"]).contains("standard output"));
+        assert_eq!(cfg_of(&["-", "-o", "x.svg", "--json"]).inputs.len(), 1);
+    }
+
+    #[test]
+    fn completion_scripts_list_the_options() {
+        for shell in ["powershell", "bash"] {
+            let script = completions(shell).unwrap();
+            assert!(script.contains("--remove-background") && script.contains("lineart"));
+        }
+        assert!(completions("fish").is_err());
+    }
 
     fn cfg_of(args: &[&str]) -> Config {
         match parse(args.iter().map(|s| s.to_string()).collect()) {

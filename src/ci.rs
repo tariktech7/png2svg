@@ -5,11 +5,11 @@
 //! than in `main` so that the whole precedence chain
 //! (`Default -> --preset -> png2svg.toml -> CLI`) stays in `cli::parse`.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::cli::{Config, FitMode, Source, Target};
 use crate::pipeline;
-use crate::quantize::{self, Mode};
+use crate::quantize::Mode;
 
 /// A vector is clean when nothing loops through itself.
 pub const MAX_SELF_CROSSINGS: usize = 0;
@@ -66,26 +66,9 @@ pub type CheckOutcome = (String, Result<Inspected, String>);
 /// write - and measure the geometry.
 pub fn inspect(input: &Path, cfg: &Config) -> Result<Inspected, String> {
     let bytes = std::fs::read(input).map_err(|e| format!("cannot read file: {}", e))?;
-    let img = crate::png::decode_png(&bytes)?;
-
-    let qopts = quantize::Options {
-        mode: cfg.mode,
-        colors: cfg.colors,
-        alpha_threshold: cfg.alpha_threshold,
-        bw_threshold: cfg.bw_threshold,
-        fg: cfg.fg,
-        kmeans_iterations: cfg.kmeans,
-        color_precision: cfg.color_precision,
-        palette: cfg.palette.clone(),
-        despeckle: cfg.despeckle,
-        bw_adaptive: cfg.bw_adaptive,
-        bw_adaptive_window: cfg.bw_adaptive_window,
-        bw_adaptive_t: cfg.bw_adaptive_t,
-    };
-    let mut q = quantize::quantize(&img, &qopts);
-    if cfg.remove_background {
-        quantize::clear_border_components(&mut q.labels, q.width, q.height);
-    }
+    let img = crate::decode::decode_image(&bytes)?;
+    let r = pipeline::reduce(&img, cfg);
+    let (q, cfg) = (r.q, &r.cfg);
 
     let title = format!("generated locally by png2svg {}", crate::cli::VERSION);
     // Same routing as the converter: the 3D target validates and orients the
@@ -198,18 +181,22 @@ pub fn check_json(results: &[CheckOutcome]) -> String {
 /// `--dry-run`: one line per input - what would be converted, with which
 /// settings (SETTINGS.md §2.2). Writes nothing, always exits 0.
 pub fn plan_lines(cfg: &Config) -> Vec<String> {
-    cfg.inputs
+    crate::files::outputs(cfg)
         .iter()
-        .map(|input| {
+        .map(|(input, output)| {
+            if cfg.skip_existing && output.exists() {
+                return format!("{} -> {}  skipped, it exists", input.display(), output.display());
+            }
             format!(
                 "{} -> {}  preset={} {}",
                 input.display(),
-                output_path_for(input, cfg).display(),
+                output.display(),
                 match cfg.preset {
                     Some(p) => p.name(),
+                    None if cfg.auto => "auto",
                     None => "none",
                 },
-                summary_pairs(cfg)
+                planned_pairs(input, cfg)
                     .iter()
                     .map(|(k, v)| format!("{}={}", k, v))
                     .collect::<Vec<_>>()
@@ -219,13 +206,52 @@ pub fn plan_lines(cfg: &Config) -> Vec<String> {
         .collect()
 }
 
+/// The parameters for one file. `--auto` has to look at the picture for that.
+fn planned_pairs(input: &Path, cfg: &Config) -> Vec<(&'static str, String)> {
+    if !cfg.auto {
+        return summary_pairs(cfg);
+    }
+    std::fs::read(input)
+        .ok()
+        .and_then(|bytes| crate::decode::decode_image(&bytes).ok())
+        .map(|img| summary_pairs(&crate::auto::configure(&img, cfg).0))
+        .unwrap_or_default()
+}
+
+/// What a conversion used, for the JSON report. In pixels of the picture that
+/// came in, so every value can be handed back as an option.
+pub fn settings_json(cfg: &Config) -> String {
+    format!(
+        "{{\"colours\":{},\"denoise\":{},\"upscale\":{},\"minArea\":{},\"despeckle\":{},\
+\"fit\":\"{}\",\"corner\":{},\"splice\":{},\"fitError\":{},\"length\":{},\
+\"palette\":[{}],\"removeBackground\":{}}}",
+        cfg.colors,
+        fmt_num(cfg.denoise),
+        cfg.upscale,
+        fmt_num(cfg.min_area),
+        cfg.despeckle,
+        match cfg.fit {
+            crate::cli::FitMode::Spline => "spline",
+            crate::cli::FitMode::Polygon => "polygon",
+        },
+        fmt_num(cfg.corner_deg),
+        fmt_num(cfg.splice_deg),
+        fmt_num(cfg.fit_error),
+        fmt_num(cfg.length_threshold),
+        cfg.palette
+            .iter()
+            .map(|c| format!("\"{}\"", c.to_hex()))
+            .collect::<Vec<_>>()
+            .join(","),
+        cfg.remove_background
+    )
+}
+
 /// `--dry-run` in machine readable form.
 pub fn plan_json(cfg: &Config) -> String {
-    let items: Vec<String> = cfg
-        .inputs
+    let items: Vec<String> = crate::files::outputs(cfg)
         .iter()
-        .map(|input| {
-            let out = output_path_for(input, cfg);
+        .map(|(input, out)| {
             let mut fields = vec![
                 format!("\"input\":\"{}\"", json_str(&input.display().to_string())),
                 format!("\"output\":\"{}\"", json_str(&out.display().to_string())),
@@ -237,7 +263,7 @@ pub fn plan_json(cfg: &Config) -> String {
                     }
                 ),
             ];
-            for (k, v) in summary_pairs(cfg) {
+            for (k, v) in planned_pairs(input, cfg) {
                 fields.push(format!("\"{}\":\"{}\"", k, json_str(&v)));
             }
             format!("{{{}}}", fields.join(","))
@@ -251,7 +277,10 @@ fn summary_pairs(cfg: &Config) -> Vec<(&'static str, String)> {
     let mut v = vec![
         ("mode", mode_name(cfg.mode).to_string()),
         ("fit", fit_name(cfg.fit).to_string()),
+        ("upscale", cfg.upscale.to_string()),
+        ("denoise", fmt_num(cfg.denoise)),
         ("min-area", fmt_num(cfg.min_area)),
+        ("despeckle", cfg.despeckle.to_string()),
         ("alpha-threshold", cfg.alpha_threshold.to_string()),
         ("precision", cfg.precision.to_string()),
         ("scale", fmt_num(cfg.scale)),
@@ -322,6 +351,25 @@ fn resolved_fields(cfg: &Config) -> Vec<Resolved> {
     let s = cfg.sources;
     let rows: Vec<(&'static str, String, Source)> = vec![
         ("command", "convert".to_string(), Source::Default),
+        ("auto", cfg.auto.to_string(), s.auto),
+        ("upscale", cfg.upscale.to_string(), s.upscale),
+        ("denoise", fmt_num(cfg.denoise), s.denoise),
+        ("despeckle", cfg.despeckle.to_string(), s.despeckle),
+        ("optimize", cfg.optimize.to_string(), s.optimize),
+        (
+            "remove_background",
+            cfg.remove_background.to_string(),
+            s.remove_background,
+        ),
+        (
+            "palette",
+            if cfg.palette.is_empty() {
+                "auto".to_string()
+            } else {
+                cfg.palette.iter().map(|c| c.to_hex()).collect::<Vec<_>>().join(",")
+            },
+            s.palette,
+        ),
         (
             "preset",
             match cfg.preset {
@@ -448,15 +496,6 @@ pub fn config_report_json(cfg: &Config) -> String {
     )
 }
 
-/// Where a converted file would be written (`-o` wins, else `<input>.svg`).
-/// Kept in sync with `main::output_path_for`.
-fn output_path_for(input: &Path, cfg: &Config) -> PathBuf {
-    match &cfg.output {
-        Some(o) => o.clone(),
-        None => input.with_extension("svg"),
-    }
-}
-
 /// One JSON object describing an image and the settings it suggests.
 ///
 /// This exists for machine callers: an agent that wants a good SVG should not
@@ -534,6 +573,8 @@ pub fn image_stats(input: &Path) -> Result<String, String> {
         "png"
     } else if bytes.starts_with(&[0xFF, 0xD8]) {
         "jpeg"
+    } else if bytes.starts_with(b"BM") {
+        "bmp"
     } else {
         "unknown"
     };
@@ -566,12 +607,16 @@ pub fn image_stats(input: &Path) -> Result<String, String> {
     // source, whose pixels are already small on screen.
     let pixels = w as u64 * h as u64;
     let suggested_upscale = if pixels * 4 <= 8_000_000 { 2 } else { 1 };
-
+    let plan = crate::auto::plan(&img);
+    let mut planned = Config::default();
+    plan.apply(&mut planned);
 
     Ok(format!(
         "{{\"path\":\"{}\",\"format\":\"{}\",\"width\":{},\"height\":{},\
 \"colours\":{},\"transparent\":{:.4},\"saturation\":{:.4},\"edgeDensity\":{:.4},\
-\"style\":\"{}\",\"suggestedColours\":{},\"suggestedDenoise\":{},\"suggestedUpscale\":{}}}",
+\"style\":\"{}\",\"suggestedColours\":{},\"suggestedDenoise\":{},\"suggestedUpscale\":{},\
+\"autoKind\":\"{}\",\"autoColours\":{},\"autoDenoise\":{},\"autoUpscale\":{},\
+\"autoMinArea\":{},\"autoDespeckle\":{}}}",
         json_escape(&input.display().to_string()),
         format,
         w,
@@ -583,7 +628,16 @@ pub fn image_stats(input: &Path) -> Result<String, String> {
         style,
         suggested_colours,
         suggested_denoise,
-        suggested_upscale
+        suggested_upscale,
+        match plan.kind {
+            crate::auto::Kind::Flat => "flat",
+            crate::auto::Kind::Photo => "photo",
+        },
+        plan.colors,
+        fmt_num(plan.denoise),
+        plan.upscale,
+        fmt_num(planned.min_area),
+        planned.despeckle
     ))
 }
 
@@ -716,6 +770,7 @@ fn json_str(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn clean() -> Inspected {
         Inspected {
@@ -862,10 +917,20 @@ mod tests {
         assert!(plan_lines(&cfg)[0].starts_with("a.png -> out/one.svg"));
     }
 
+    /// The report with its column padding taken out.
+    fn squeeze(report: &str) -> String {
+        let mut out = String::new();
+        for line in report.lines() {
+            out += &line.split_whitespace().collect::<Vec<_>>().join(" ");
+            out.push('\n');
+        }
+        out
+    }
+
     #[test]
     fn config_report_tags_every_field() {
         let cfg = Config::default();
-        let report = config_report(&cfg);
+        let report = squeeze(&config_report(&cfg));
         for key in [
             "command",
             "mode",
@@ -899,10 +964,10 @@ mod tests {
             assert!(report.contains(&format!("{} ", key)), "missing {}", key);
         }
         assert!(report.contains("# default"), "{}", report);
-        assert!(report.contains("mode            = color  # default"), "{}", report);
-        assert!(report.contains("colors          = 16  # default"), "{}", report);
-        assert!(report.contains("background      = null  # default"), "{}", report);
-        assert!(report.contains("nozzle          = 0.4  # default"), "{}", report);
+        assert!(report.contains("mode = color # default"), "{}", report);
+        assert!(report.contains("colors = 16 # default"), "{}", report);
+        assert!(report.contains("background = null # default"), "{}", report);
+        assert!(report.contains("nozzle = 0.4 # default"), "{}", report);
     }
 
     #[test]
@@ -914,10 +979,10 @@ mod tests {
         cfg.sources.preset = Source::Cli;
         cfg.output = Some(PathBuf::from("x.svg"));
         cfg.sources.output = Source::Cli;
-        let report = config_report(&cfg);
-        assert!(report.contains("preset          = logo  # cli"), "{}", report);
-        assert!(report.contains("colors          = 8  # preset"), "{}", report);
-        assert!(report.contains("output          = x.svg  # cli"), "{}", report);
+        let report = squeeze(&config_report(&cfg));
+        assert!(report.contains("preset = logo # cli"), "{}", report);
+        assert!(report.contains("colors = 8 # preset"), "{}", report);
+        assert!(report.contains("output = x.svg # cli"), "{}", report);
     }
 
     #[test]

@@ -437,6 +437,55 @@ fn start(program: &Path, reopen: Option<&Path>) {
     let _ = creation_flags(&mut cmd).spawn();
 }
 
+/// Windows lists the installed version in Settings > Apps. The setup writes it,
+/// and an update from inside the program would leave the old number standing. A
+/// portable copy has no entry, or one that belongs to another folder: then
+/// nothing is written.
+#[allow(unsafe_code)]
+fn note_installed_version(target: &Path) {
+    use windows_sys::Win32::System::Registry::{
+        RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ,
+    };
+    let key = wide(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\png2svg");
+    let mut buf = [0u16; 1024];
+    let mut size = std::mem::size_of_val(&buf) as u32;
+    // SAFETY: every string is NUL terminated and outlives the call, and `size`
+    // is the length of `buf` in bytes.
+    let found = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            wide("InstallLocation").as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut size,
+        )
+    };
+    if found != 0 {
+        return;
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let listed = PathBuf::from(String::from_utf16_lossy(&buf[..len]));
+    let same = |a: &Path, b: &Path| {
+        matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
+    };
+    if !target.parent().map_or(false, |dir| same(dir, &listed)) {
+        return;
+    }
+    let version = wide(env!("CARGO_PKG_VERSION"));
+    unsafe {
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            wide("DisplayVersion").as_ptr(),
+            REG_SZ,
+            version.as_ptr().cast(),
+            (version.len() * 2) as u32,
+        );
+    }
+}
+
 /// `png2svg --apply-update <target> <pid> [image]`
 ///
 /// Runs in the freshly downloaded copy. It never returns.
@@ -453,6 +502,7 @@ pub fn apply_update(args: &[String]) -> ! {
     wait_for_exit(pid, 30_000);
     match swap(&target) {
         Ok(()) => {
+            note_installed_version(&target);
             start(&target, reopen.as_deref());
             std::process::exit(0);
         }

@@ -14,9 +14,24 @@ pub fn open_image() -> Option<PathBuf> {
     dialog(
         false,
         "Open an image",
-        "Images (*.png;*.jpg;*.jpeg)\0*.png;*.jpg;*.jpeg\0All files\0*.*\0\0",
+        "Images (*.png;*.jpg;*.jpeg;*.bmp)\0*.png;*.jpg;*.jpeg;*.bmp\0All files\0*.*\0\0",
         "",
     )
+}
+
+/// Open Explorer with this file selected.
+pub fn reveal(path: &std::path::Path) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // Explorer reads its own quoting: the quotes go around the path, not
+        // around the whole argument, which is what `arg` would do.
+        let _ = std::process::Command::new("explorer.exe")
+            .raw_arg(format!("/select,\"{}\"", path.display()))
+            .spawn();
+    }
+    #[cfg(not(windows))]
+    let _ = path;
 }
 
 /// Ask a yes/no question with the system box.
@@ -108,7 +123,7 @@ fn multiple_images() -> Vec<PathBuf> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    let filter = "Images (*.png;*.jpg;*.jpeg)\0*.png;*.jpg;*.jpeg\0All files\0*.*\0\0";
+    let filter = "Images (*.png;*.jpg;*.jpeg;*.bmp)\0*.png;*.jpg;*.jpeg;*.bmp\0All files\0*.*\0\0";
     let filter_w: Vec<u16> = filter.encode_utf16().chain(std::iter::once(0)).collect();
     let title_w = wide("Pick the pictures to convert");
     // 64 KiB of names: enough for a folder of several hundred pictures.
@@ -205,6 +220,10 @@ fn dialog(save: bool, title: &str, filter: &str, default_name: &str) -> Option<P
 
     let filter_w: Vec<u16> = filter.encode_utf16().chain(std::iter::once(0)).collect();
     let title_w = wide(title);
+    // "logo" typed into a save box becomes logo.svg, not a file without a type.
+    let extension = std::path::Path::new(default_name)
+        .extension()
+        .map(|e| wide(&e.to_string_lossy()));
     let mut file_buf = vec![0u16; 2048];
     if !default_name.is_empty() {
         let name = wide(default_name);
@@ -218,6 +237,9 @@ fn dialog(save: bool, title: &str, filter: &str, default_name: &str) -> Option<P
     ofn.lpstrFile = file_buf.as_mut_ptr();
     ofn.nMaxFile = file_buf.len() as u32;
     ofn.lpstrTitle = title_w.as_ptr();
+    if let Some(extension) = &extension {
+        ofn.lpstrDefExt = extension.as_ptr();
+    }
     ofn.Flags = OFN_EXPLORER
         | OFN_PATHMUSTEXIST
         | OFN_NOCHANGEDIR

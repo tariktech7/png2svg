@@ -5,7 +5,18 @@ use crate::image::Image;
 const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
 const JPEG_MAGIC: &[u8] = &[0xFF, 0xD8, 0xFF];
 
-/// Decodes a PNG or JPEG image. New formats only need one more arm here.
+/// The file name endings of what can be read. Only for dialogs and folder
+/// listings: the format itself is sniffed from the bytes.
+pub const EXTENSIONS: [&str; 4] = ["png", "jpg", "jpeg", "bmp"];
+
+/// Does the name look like a picture this program reads?
+pub fn is_picture(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map_or(false, |e| EXTENSIONS.iter().any(|x| x.eq_ignore_ascii_case(e)))
+}
+
+/// Decodes a PNG, JPEG or BMP image. New formats only need one more arm here.
 pub fn decode_image(bytes: &[u8]) -> Result<Image, String> {
     if bytes.starts_with(PNG_MAGIC) {
         return crate::png::decode_png(bytes);
@@ -13,13 +24,16 @@ pub fn decode_image(bytes: &[u8]) -> Result<Image, String> {
     if bytes.starts_with(JPEG_MAGIC) {
         return crate::jpeg::decode(bytes);
     }
+    if bytes.starts_with(b"BM") {
+        return crate::bmp::decode(bytes);
+    }
     let preview: Vec<String> = bytes
         .iter()
         .take(8)
         .map(|b| format!("{:02X}", b))
         .collect();
     Err(format!(
-        "unsupported image format (starts with [{}]); supported formats: PNG, JPEG",
+        "unsupported image format (starts with [{}]); supported formats: PNG, JPEG, BMP",
         preview.join(" ")
     ))
 }

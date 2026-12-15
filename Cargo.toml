@@ -1,9 +1,9 @@
 [package]
 name = "png2svg"
-version = "1.12.2"
+version = "1.13.0"
 edition = "2021"
 rust-version = "1.70"
-description = "Fully local PNG/JPEG -> SVG vectorizer with a native editor window. No server, no account, no cloud."
+description = "Fully local PNG/JPEG/BMP -> SVG vectorizer with a native editor window. No server, no account, no cloud."
 license = "MIT"
 authors = ["Tarik"]
 repository = "https://github.com/tariktech7/png2svg"
@@ -21,6 +21,9 @@ windows-sys = { version = "0.52", features = [
     "Win32_Foundation",
     "Win32_Networking_WinHttp",
     "Win32_System_Console",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_UI_Controls_Dialogs",
     "Win32_UI_WindowsAndMessaging",

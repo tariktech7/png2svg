@@ -6,15 +6,19 @@
 
 #![deny(unsafe_code)]
 
+mod auto;
 mod batch;
+mod bmp;
 mod ci;
 mod cli;
+mod clipboard;
 mod config;
 mod curve;
 mod console;
 mod decode;
 mod dialog;
 mod editor;
+mod files;
 mod gradient;
 mod parallel;
 mod window;
@@ -26,6 +30,7 @@ mod pipeline;
 mod png;
 mod pick;
 mod preset;
+mod preview;
 mod project;
 mod quality;
 mod quantize;
@@ -44,7 +49,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use cli::{CliError, Command, Config, FitMode};
-use quantize::{Mode, Options as QOptions};
+use quantize::Mode;
 use pipeline::Geometry;
 
 struct Report {
@@ -63,6 +68,17 @@ struct Report {
     mean_kink: f64,
     worst_kink: f64,
     crossings: usize,
+    /// How far the result is from the picture: mean difference 0..255, and the
+    /// share of pixels that are clearly off.
+    quality: (f64, f64),
+    /// What `--auto` decided.
+    plan: Option<String>,
+    /// The settings that were used, as a JSON object.
+    settings: String,
+    /// The `--report` lines, for stdout.
+    details: Vec<String>,
+    /// The size of a print, for stderr.
+    print: Vec<String>,
 }
 
 fn json_escape(s: &str) -> String {
@@ -84,7 +100,7 @@ fn json_escape(s: &str) -> String {
 impl Report {
     fn to_line(&self) -> String {
         format!(
-            "{} -> {}  [{}x{}, {} colours, {} paths, {} points, {} B -> {} B, {} ms]",
+            "{} -> {}  [{}x{}, {} colours, {} paths, {} points, {} B -> {} B, {} ms]{}",
             self.input,
             self.output,
             self.width,
@@ -94,13 +110,17 @@ impl Report {
             self.points,
             self.input_bytes,
             self.output_bytes,
-            self.millis
+            self.millis,
+            match &self.plan {
+                Some(plan) => format!("  auto: {plan}"),
+                None => String::new(),
+            }
         )
     }
 
     fn to_json(&self) -> String {
         format!(
-            "{{\"input\":\"{}\",\"output\":\"{}\",\"width\":{},\"height\":{},\"colors\":{},\"paths\":{},\"points\":{},\"inputBytes\":{},\"outputBytes\":{},\"millis\":{},\"meanKink\":{:.3},\"worstKink\":{:.3},\"crossings\":{}}}",
+            "{{\"input\":\"{}\",\"output\":\"{}\",\"width\":{},\"height\":{},\"colors\":{},\"paths\":{},\"points\":{},\"inputBytes\":{},\"outputBytes\":{},\"millis\":{},\"meanKink\":{:.3},\"worstKink\":{:.3},\"crossings\":{},\"meanError\":{:.3},\"offShare\":{:.4},\"auto\":{},\"settings\":{}}}",
             json_escape(&self.input),
             json_escape(&self.output),
             self.width,
@@ -113,97 +133,96 @@ impl Report {
             self.millis,
             self.mean_kink,
             self.worst_kink,
-            self.crossings
+            self.crossings,
+            self.quality.0,
+            self.quality.1,
+            match &self.plan {
+                Some(plan) => format!("\"{}\"", json_escape(plan)),
+                None => "null".to_string(),
+            },
+            self.settings
         )
     }
 }
 
-/// Print a geometry quality report.
-fn print_quality_report(g: &Geometry, cfg: &Config) {
-    let unit = match cfg.fit {
-        FitMode::Spline => "curves",
-        FitMode::Polygon => "vertices",
+/// The geometry quality report, line by line.
+fn quality_lines(g: &Geometry, quality: (f64, f64), cfg: &Config) -> Vec<String> {
+    let (fit, unit) = match cfg.fit {
+        FitMode::Spline => ("spline (cubic Bezier)", "curves"),
+        FitMode::Polygon => ("polygon (straight edges)", "vertices"),
     };
-
-    println!("geometry report");
-    println!(
-        "  fit              : {}",
-        match cfg.fit {
-            FitMode::Spline => "spline (cubic Bezier)",
-            FitMode::Polygon => "polygon (straight edges)",
-        }
-    );
-    println!("  rings / {:<8} : {} / {}", unit, g.rings, g.segments);
-    println!(
-        "  kink per px      : mean {:.3} deg, worst {:.3} deg",
-        g.mean_kink_deg, g.worst_kink_deg
-    );
-    println!("                     (direction change per pixel of arc length)");
+    let mut out = vec![
+        "geometry report".to_string(),
+        format!("  fit              : {fit}"),
+        format!("  rings / {:<8} : {} / {}", unit, g.rings, g.segments),
+        format!(
+            "  kink per px      : mean {:.3} deg, worst {:.3} deg",
+            g.mean_kink_deg, g.worst_kink_deg
+        ),
+        "                     (direction change per pixel of arc length)".to_string(),
+    ];
     if g.excluded > 0 {
-        println!("  excluded rings   : {} canvas border", g.excluded);
+        out.push(format!("  excluded rings   : {} canvas border", g.excluded));
     }
-    println!("  self-crossings   : {}", g.self_crossings);
+    out.push(format!("  self-crossings   : {}", g.self_crossings));
+    out.push(format!(
+        "  off the picture  : mean {:.2} of 255, {:.2} % of the pixels clearly",
+        quality.0,
+        quality.1 * 100.0
+    ));
+    out
 }
 
-fn output_path_for(input: &Path, cfg: &Config) -> PathBuf {
-    if let Some(o) = &cfg.output {
-        return o.clone();
+/// Write a file, and the folder it goes into when that is missing. `-` is
+/// standard output.
+fn write_out(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if files::is_stdio(path) {
+        use std::io::Write;
+        let mut out = std::io::stdout().lock();
+        return out
+            .write_all(bytes)
+            .and_then(|()| out.flush())
+            .map_err(|e| format!("cannot write to standard output: {}", e));
     }
-    if cfg.mf {
-        return input.with_extension("3mf");
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create {}: {}", parent.display(), e))?;
+        }
     }
-    if cfg.stl {
-        return input.with_extension("stl");
-    }
-    input.with_extension("svg")
+    fs::write(path, bytes).map_err(|e| format!("cannot write {}: {}", path.display(), e))
 }
 
-fn convert(input: &Path, cfg: &Config) -> Result<Report, String> {
+fn read_in(path: &Path) -> Result<Vec<u8>, String> {
+    if files::is_stdio(path) {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        std::io::stdin()
+            .lock()
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("cannot read standard input: {}", e))?;
+        return Ok(bytes);
+    }
+    fs::read(path).map_err(|e| format!("cannot read file: {}", e))
+}
+
+fn convert(input: &Path, out_path: &Path, cfg: &Config) -> Result<Report, String> {
     let started = Instant::now();
-    let bytes = fs::read(input).map_err(|e| format!("cannot read file: {}", e))?;
-    // PNG or JPEG: the dispatcher sniffs the magic bytes, so a batch run over a
-    // mixed folder needs no per-file extension logic.
-    let img = decode::decode_image(&bytes)
-        .map_err(|e| format!("{}: {}", input.display(), e))?;
+    let bytes = read_in(input)?;
+    // The dispatcher sniffs the magic bytes, so a batch run over a mixed folder
+    // needs no per-file extension logic.
+    let original = decode::decode_image(&bytes)?;
     pipeline::timing("decode", started);
     // `--upscale` traces a resampled copy and writes the original size back out.
-    // It has to happen before quantising, and it hands back a config whose
-    // pixel-based tolerances are scaled to match, so the look is unchanged.
     // The reported size stays the *source* size: that is what the user sees.
-    let (src_w, src_h) = (img.width, img.height);
-    let prepared = Instant::now();
-    let (img, cfg) = pipeline::prepare(&img, cfg);
-    pipeline::timing("prepare", prepared);
-
-    let qopts = QOptions {
-        mode: cfg.mode,
-        colors: cfg.colors,
-        alpha_threshold: cfg.alpha_threshold,
-        bw_threshold: cfg.bw_threshold,
-        fg: cfg.fg,
-        kmeans_iterations: cfg.kmeans,
-        color_precision: cfg.color_precision,
-        palette: cfg.palette.clone(),
-        despeckle: cfg.despeckle,
-        bw_adaptive: cfg.bw_adaptive,
-        bw_adaptive_window: cfg.bw_adaptive_window,
-        bw_adaptive_t: cfg.bw_adaptive_t,
-    };
-    let quantised = Instant::now();
-    let mut q = quantize::quantize(&img, &qopts);
-    pipeline::timing("quantise", quantised);
-    // "Remove the background" is a rule about the label map, not a colour: every
-    // area that reaches the edge goes, so the white inside a logo stays.
-    if cfg.remove_background {
-        quantize::clear_border_components(&mut q.labels, q.width, q.height);
-    }
+    let pipeline::Reduced { cfg, q, plan, chosen } = pipeline::reduce(&original, cfg);
 
     let title = format!("generated locally by png2svg {}", cli::VERSION);
     // The 3D target validates and orients the layers before writing (holes
     // reversed for nonzero, open/self-intersecting rings refused), so it needs
     // the layer vector, not just the document. stdout keeps its contract (one
     // machine-readable line per file); the 3D summary goes to stderr.
-    let (document, layers, threed_summary, printed) = if cfg.stl || cfg.mf {
+    let (payload, layers, print) = if cfg.stl || cfg.mf {
         // A printable solid: the same layers, extruded into one object.
         let layers = pipeline::build_layers_from(&q.labels, &q.palette, q.width, q.height, &cfg);
         let (width_mm, height_mm) = stl::resolve_size(q.width, q.height, cfg.width_mm, cfg.height_mm);
@@ -216,21 +235,13 @@ fn convert(input: &Path, cfg: &Config) -> Result<Report, String> {
         };
         // A picture whose background was removed prints as its own outline,
         // not as a plate the size of the canvas.
-        let base = if q.labels.iter().any(|&l| l < 0) {
-            Some(stl::silhouette_rings(
-                &q.labels,
-                q.width,
-                q.height,
-                &cfg.fit_params(),
-                cfg.min_area,
-            ))
-        } else {
-            None
-        };
+        let base = q.labels.iter().any(|&l| l < 0).then(|| {
+            stl::silhouette_rings(&q.labels, q.width, q.height, &cfg.fit_params(), cfg.min_area)
+        });
         let (tris, colours, report) =
             stl::build_coloured_with_base(&layers, base.as_deref(), q.width, q.height, &options)?;
         let mut summary = report.report_lines();
-        if cfg.mf {
+        let bytes = if cfg.mf {
             let parts = threemf::parts_from(&tris, &colours);
             summary.push(format!(
                 "  parts           : {} (one per colour, each with its material)",
@@ -238,12 +249,14 @@ fn convert(input: &Path, cfg: &Config) -> Result<Report, String> {
             ));
             let name = input
                 .file_stem()
+                .filter(|_| !files::is_stdio(input))
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "png2svg".to_string());
-            (None, layers, Some(summary), Some(threemf::encode(&parts, &name)))
+            threemf::encode(&parts, &name)
         } else {
-            (None, layers, Some(summary), Some(stl::encode(&tris)))
-        }
+            stl::encode(&tris)
+        };
+        (bytes, layers, summary)
     } else if cfg.is_3d() {
         let mut layers =
             pipeline::build_layers_from(&q.labels, &q.palette, q.width, q.height, &cfg);
@@ -255,61 +268,46 @@ fn convert(input: &Path, cfg: &Config) -> Result<Report, String> {
             Some(&title),
         )
         .map_err(|e| e.to_string())?;
-        (Some(document), layers, Some(report.report_lines()), None)
+        (document.into_bytes(), layers, report.report_lines())
     } else {
         let (document, layers) = pipeline::render(&q, &cfg, Some(&title));
-        (Some(document), layers, None, None)
+        (document.into_bytes(), layers, Vec::new())
     };
+    write_out(out_path, &payload)?;
 
-    let out_path = output_path_for(input, &cfg);
-    if let Some(parent) = out_path.parent() {
-        if !parent.as_os_str().is_empty() && !parent.exists() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("cannot create {}: {}", parent.display(), e))?;
+    if cfg.preview.is_some() || cfg.compare.is_some() {
+        let picture = preview::picture(&layers, q.width, q.height, 2048);
+        if let Some(path) = &cfg.preview {
+            write_out(path, &png::encode_small(picture.width, picture.height, &picture.pixels))?;
+        }
+        if let Some(path) = &cfg.compare {
+            let both = preview::side_by_side(&original, &picture, 640);
+            write_out(path, &png::encode_small(both.width, both.height, &both.pixels))?;
         }
     }
-    let payload: &[u8] = match (&document, &printed) {
-        (Some(doc), _) => doc.as_bytes(),
-        (None, Some(bytes)) => bytes,
-        // One of the two is always set: every branch above fills one.
-        (None, None) => b"",
-    };
-    fs::write(&out_path, payload)
-        .map_err(|e| format!("cannot write {}: {}", out_path.display(), e))?;
 
     let (shapes, points) = pipeline::geometry_counts(&layers);
     // Only measured when someone reads it: the quality report and the JSON both
     // need the kinks, and no other output does. Measuring a photo anyway used
     // to add minutes to a conversion that had already finished.
     let analysed = Instant::now();
-    let geo = if cfg.report || cfg.json {
-        pipeline::analyse(&layers, img.width, img.height)
+    let (geo, quality) = if cfg.report || cfg.json {
+        let scale = preview::vector_scale(q.width, q.height);
+        let drawn = preview::rasterize_layers(&layers, q.width, q.height, scale);
+        (
+            pipeline::analyse(&layers, q.width, q.height),
+            quality::against(&original, &drawn, q.width * scale, q.height * scale),
+        )
     } else {
-        pipeline::Geometry {
-            rings: shapes,
-            segments: points,
-            ..Default::default()
-        }
+        Default::default()
     };
     pipeline::timing("analyse", analysed);
-
-    if cfg.report {
-        print_quality_report(&geo, &cfg);
-    }
-
-    if let Some(lines) = threed_summary {
-        if !cfg.quiet && !cfg.json {
-            for line in lines {
-                eprintln!("{}", line);
-            }
-        }
-    }
 
     Ok(Report {
         input: input.display().to_string(),
         output: out_path.display().to_string(),
-        width: src_w,
-        height: src_h,
+        width: original.width,
+        height: original.height,
         colors: layers.len(),
         shapes,
         points,
@@ -319,7 +317,139 @@ fn convert(input: &Path, cfg: &Config) -> Result<Report, String> {
         mean_kink: geo.mean_kink_deg,
         worst_kink: geo.worst_kink_deg,
         crossings: geo.self_crossings,
+        details: if cfg.report {
+            quality_lines(&geo, quality, &cfg)
+        } else {
+            Vec::new()
+        },
+        quality,
+        plan: plan.map(|p| p.describe()),
+        settings: ci::settings_json(&chosen),
+        print,
     })
+}
+
+/// What happened to one picture of a run.
+enum Outcome {
+    Done(Box<Report>),
+    Skipped,
+    Failed(String),
+}
+
+/// Convert every input and return how many failed.
+///
+/// Several pictures run at the same time, but the output comes in the order of
+/// the inputs, so two runs over one folder print the same lines.
+fn run_all(cfg: &Config) -> usize {
+    let started = Instant::now();
+    let work = files::outputs(cfg);
+    let threads = match cfg.jobs {
+        // Each picture already spreads its colours over the cores; a few at a
+        // time fill the gaps without holding a dozen photos in memory.
+        0 => (parallel::threads() / 2).clamp(1, 4),
+        n => n,
+    }
+    .min(work.len().max(1));
+
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, Outcome)>();
+    let mut items: Vec<String> = Vec::new();
+    let (mut skipped, mut failed) = (0usize, 0usize);
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            let (tx, next, work) = (tx.clone(), &next, &work);
+            scope.spawn(move || loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some((input, output)) = work.get(i) else {
+                    return;
+                };
+                let outcome = if cfg.skip_existing && output.exists() {
+                    Outcome::Skipped
+                } else {
+                    // One broken picture must not take the other ninety down.
+                    let run = std::panic::AssertUnwindSafe(|| convert(input, output, cfg));
+                    match std::panic::catch_unwind(run) {
+                        Ok(Ok(report)) => Outcome::Done(Box::new(report)),
+                        Ok(Err(e)) => Outcome::Failed(e),
+                        Err(_) => Outcome::Failed("the converter stopped unexpectedly".into()),
+                    }
+                };
+                if tx.send((i, outcome)).is_err() {
+                    return;
+                }
+            });
+        }
+        drop(tx);
+
+        let mut waiting = std::collections::BTreeMap::new();
+        let mut turn = 0;
+        for (i, outcome) in rx {
+            waiting.insert(i, outcome);
+            while let Some(outcome) = waiting.remove(&turn) {
+                let (input, output) = &work[turn];
+                turn += 1;
+                let name = input.display().to_string();
+                match outcome {
+                    Outcome::Done(report) => {
+                        if cfg.json {
+                            items.push(report.to_json());
+                            continue;
+                        }
+                        for line in &report.details {
+                            println!("{line}");
+                        }
+                        if cfg.quiet {
+                            continue;
+                        }
+                        for line in &report.print {
+                            eprintln!("{line}");
+                        }
+                        if files::is_stdio(output) {
+                            eprintln!("{}", report.to_line());
+                        } else {
+                            println!("{}", report.to_line());
+                        }
+                    }
+                    Outcome::Skipped => {
+                        skipped += 1;
+                        if cfg.json {
+                            items.push(format!(
+                                "{{\"input\":\"{}\",\"output\":\"{}\",\"skipped\":true}}",
+                                json_escape(&name),
+                                json_escape(&output.display().to_string())
+                            ));
+                        }
+                    }
+                    Outcome::Failed(e) => {
+                        failed += 1;
+                        if cfg.json {
+                            items.push(format!(
+                                "{{\"input\":\"{}\",\"error\":\"{}\"}}",
+                                json_escape(&name),
+                                json_escape(&e)
+                            ));
+                        } else {
+                            eprintln!("error: {name}: {e}");
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    if cfg.json {
+        println!("[{}]", items.join(","));
+    } else if !cfg.quiet && work.len() > 1 {
+        eprintln!(
+            "{} pictures: {} converted, {} skipped, {} failed, {:.1} s",
+            work.len(),
+            work.len() - skipped - failed,
+            skipped,
+            failed,
+            started.elapsed().as_secs_f64()
+        );
+    }
+    failed
 }
 
 /// Resolve `serve --pick` into `serve <file>` before parsing.
@@ -380,15 +510,19 @@ fn positional_input(args: &[String]) -> Option<&String> {
 
 /// Does this command line belong to the window instead of the batch pipeline?
 ///
-/// No arguments, or a picture as the first argument, means the desktop window.
-/// `convert` and `serve` are explicit and always run headless; a leading flag
-/// (`--help`, `--version`, `--check`) is a command-line question.
+/// No arguments, or one picture (or project) and nothing else, means the
+/// desktop window: that is what a double click and "Open with" send. An option,
+/// a second file, a folder or a pattern is a job for the converter.
 fn gui_mode(args: &[String]) -> bool {
-    match args.first().map(|s| s.as_str()) {
-        None => true,
-        Some("convert") | Some("serve") => false,
-        Some(first) if first.starts_with('-') => false,
-        Some(_) => true,
+    match args {
+        [] => true,
+        [one] => {
+            !one.starts_with('-')
+                && !["convert", "serve", "completions"].contains(&one.as_str())
+                && !one.contains(['*', '?'])
+                && !Path::new(one).is_dir()
+        }
+        _ => false,
     }
 }
 
@@ -477,6 +611,16 @@ fn main() {
     // -o a.svg` and `png2svg a.png -o a.svg` take the same path.
     let raw = match raw.first().map(|s| s.as_str()) {
         Some("convert") => raw.into_iter().skip(1).collect::<Vec<String>>(),
+        Some("completions") => {
+            match cli::completions(raw.get(1).map_or("powershell", |s| s.as_str())) {
+                Ok(script) => print!("{script}"),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    std::process::exit(2);
+                }
+            }
+            return;
+        }
         _ => raw,
     };
 
@@ -501,21 +645,13 @@ fn main() {
         }
     };
 
-    let mode_note = match cfg.mode {
-        Mode::Color => format!("palette of {} colours", cfg.colors),
-        Mode::Bw => format!("black & white (luma < {})", cfg.bw_threshold),
-    };
-    let fit_note = match cfg.fit {
-        FitMode::Spline => "spline".to_string(),
-        FitMode::Polygon => "polygon".to_string(),
-    };
     if !cfg.quiet && !cfg.json {
-        eprintln!(
-            "png2svg {} - {} mode, {} fit, 100% offline",
-            cli::VERSION,
-            mode_note,
-            fit_note
-        );
+        let what = match (cfg.auto, cfg.mode) {
+            (true, _) => "settings picked per picture".to_string(),
+            (_, Mode::Color) => format!("palette of {} colours", cfg.colors),
+            (_, Mode::Bw) => format!("black & white (luma < {})", cfg.bw_threshold),
+        };
+        eprintln!("png2svg {} - {}, 100% offline", cli::VERSION, what);
     }
 
     if let Command::Serve { input, port, .. } = &cfg.command {
@@ -529,38 +665,7 @@ fn main() {
         return;
     }
 
-    let mut failures = 0usize;
-    let mut json_items: Vec<String> = Vec::new();
-
-    for input in &cfg.inputs {
-        match convert(input, &cfg) {
-            Ok(report) => {
-                if cfg.json {
-                    json_items.push(report.to_json());
-                } else if !cfg.quiet {
-                    println!("{}", report.to_line());
-                }
-            }
-            Err(err) => {
-                failures += 1;
-                if cfg.json {
-                    json_items.push(format!(
-                        "{{\"input\":\"{}\",\"error\":\"{}\"}}",
-                        json_escape(&input.display().to_string()),
-                        json_escape(&err)
-                    ));
-                } else {
-                    eprintln!("error: {}: {}", input.display(), err);
-                }
-            }
-        }
-    }
-
-    if cfg.json {
-        println!("[{}]", json_items.join(","));
-    }
-
-    if failures > 0 {
+    if run_all(&cfg) > 0 {
         std::process::exit(1);
     }
 }
@@ -575,10 +680,20 @@ mod tests {
         // asks for a picture itself.
         assert!(super::gui_mode(&[]));
         assert!(super::gui_mode(&["logo.png".to_string()]));
-        assert!(super::gui_mode(&[
-            "logo.png".to_string(),
-            "--colors".to_string()
-        ]));
+    }
+
+    #[test]
+    fn an_option_or_a_second_file_is_a_conversion() {
+        // `png2svg logo.png -o logo.svg` stood in the help for a long time and
+        // opened the editor instead.
+        let gui = |args: &[&str]| {
+            super::gui_mode(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+        };
+        assert!(!gui(&["logo.png", "-o", "logo.svg"]));
+        assert!(!gui(&["a.png", "b.png"]));
+        assert!(!gui(&["*.png"]));
+        assert!(!gui(&["-"]));
+        assert!(!gui(&["completions"]));
     }
 
     #[test]
@@ -675,8 +790,9 @@ mod tests {
 
         let mut cfg = crate::cli::Config::default();
         cfg.colors = 8;
-        cfg.output = Some(dir.join("photo.svg"));
-        let report = super::convert(&input, &cfg).expect("jpeg conversion");
+        cfg.json = true;
+        let report = super::convert(&input, &dir.join("photo.svg"), &cfg).expect("jpeg conversion");
+        assert!(report.quality.0 > 0.0, "the JSON carries the fidelity");
         assert_eq!((report.width, report.height), (280, 175));
 
         let svg = std::fs::read_to_string(dir.join("photo.svg")).unwrap();

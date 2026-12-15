@@ -384,6 +384,39 @@ fn apply_key(
             ov.flatness = Some(v);
         }
         "fill-rule" => ov.fill_rule = Some(as_fill_rule(value)?),
+        "upscale" => {
+            let v = as_i64(value)?;
+            if !(1..=4).contains(&v) {
+                return Err("upscale must be 1..4".into());
+            }
+            ov.upscale = Some(v as u32);
+        }
+        "denoise" => {
+            let v = as_f64(value)?;
+            if !(0.0..=4.0).contains(&v) {
+                return Err("denoise must be 0..4".into());
+            }
+            ov.denoise = Some(v);
+        }
+        "despeckle" => {
+            let v = as_i64(value)?;
+            if !(0..=4000).contains(&v) {
+                return Err("despeckle must be 0..4000".into());
+            }
+            ov.despeckle = Some(v as usize);
+        }
+        "optimize" => {
+            let v = as_i64(value)?;
+            if !(0..=2).contains(&v) {
+                return Err("optimize must be 0, 1 or 2".into());
+            }
+            ov.optimize = Some(v as u8);
+        }
+        "remove-background" => ov.remove_background = Some(as_bool(value)?),
+        "palette" => {
+            ov.palette = Some(crate::cli::palette_from_text(&as_text(value))?);
+        }
+        "auto" => ov.auto = Some(as_bool(value)?),
         "json" => ov.json = Some(as_bool(value)?),
         "quiet" => ov.quiet = Some(as_bool(value)?),
         "report" => ov.report = Some(as_bool(value)?),

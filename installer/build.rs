@@ -1,6 +1,7 @@
-//! Puts the png2svg icon into the setup program, so the .exe and the
-//! "Apps & features" entry show the product icon. Same approach as the app's
-//! build script; when rc.exe is missing the setup still builds.
+//! Puts the png2svg icon, the version facts and the manifest into the setup
+//! program. The manifest asks for the current Windows controls (without it the
+//! buttons look like Windows 95) and for no administrator rights. When rc.exe
+//! is missing the setup still builds, only plainer.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -64,7 +65,25 @@ fn main() {
     let script = out.join("png2svg-setup.rc");
     let res = out.join("png2svg-setup.res");
     let escaped = icon.display().to_string().replace('\\', "\\\\");
-    if std::fs::write(&script, format!("1 ICON \"{}\"\n", escaped)).is_err() {
+    println!("cargo:rerun-if-changed=setup.manifest");
+    let manifest = std::fs::canonicalize("setup.manifest").expect("setup.manifest");
+    let manifest = manifest.display().to_string().replace('\\', "\\\\");
+    let version = std::env::var("CARGO_PKG_VERSION").expect("version");
+    let comma = format!("{},0", version.replace('.', ","));
+    let text = format!(
+        "1 ICON \"{escaped}\"\n\
+         1 24 \"{manifest}\"\n\
+         1 VERSIONINFO\nFILEVERSION {comma}\nPRODUCTVERSION {comma}\nFILETYPE 1\n\
+         BEGIN\n BLOCK \"StringFileInfo\"\n BEGIN\n  BLOCK \"040904b0\"\n  BEGIN\n\
+         VALUE \"FileDescription\", \"png2svg setup\"\n\
+         VALUE \"ProductName\", \"png2svg\"\n\
+         VALUE \"CompanyName\", \"png2svg contributors\"\n\
+         VALUE \"LegalCopyright\", \"MIT license\"\n\
+         VALUE \"FileVersion\", \"{version}\"\n\
+         VALUE \"ProductVersion\", \"{version}\"\n\
+         END\n END\n BLOCK \"VarFileInfo\"\n BEGIN\n  VALUE \"Translation\", 0x409, 1200\n END\nEND\n"
+    );
+    if std::fs::write(&script, text).is_err() {
         return;
     }
 

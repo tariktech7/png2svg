@@ -1,18 +1,14 @@
 //! Convert a whole folder of pictures with the window's settings.
 //!
-//! The window runs one file per frame instead of one long loop: the progress
-//! bar moves, and the window still takes clicks while a run of thirty pictures
-//! is going. The work per file is exactly what `png2svg convert` does -
+//! The window runs one file at a time on a worker thread: the progress bar
+//! moves, and the window still takes clicks while a run of thirty pictures is
+//! going. The work per file is exactly what `png2svg convert` does -
 //! decode, prepare, quantise, trace, write - so a batch and a single export of
 //! the same picture with the same settings produce the same document.
 
 use std::path::PathBuf;
 
 use crate::cli::Config;
-
-/// What the decoder can read. Only a filter for the folder listing: the format
-/// is sniffed from the bytes, never from the name.
-const EXTENSIONS: [&str; 3] = ["png", "jpg", "jpeg"];
 
 /// One picture and the SVG it becomes.
 #[derive(Clone, Debug, PartialEq)]
@@ -43,22 +39,19 @@ impl Done {
 /// picture is dropped, so a filter that let a stray file through cannot make the
 /// run fail halfway.
 pub fn jobs_for(paths: &[PathBuf]) -> Vec<Job> {
-    let mut jobs: Vec<Job> = paths
+    let mut inputs: Vec<PathBuf> = paths
         .iter()
-        .filter(|p| {
-            p.is_file()
-                && p.extension()
-                    .and_then(|e| e.to_str())
-                    .map(|e| EXTENSIONS.iter().any(|x| x.eq_ignore_ascii_case(e)))
-                    .unwrap_or(false)
-        })
-        .map(|p| Job {
-            output: p.with_extension("svg"),
-            input: p.clone(),
-        })
+        .filter(|p| p.is_file() && crate::decode::is_picture(p))
+        .cloned()
         .collect();
-    jobs.sort_by(|a, b| a.input.cmp(&b.input));
-    jobs
+    inputs.sort();
+    inputs.dedup();
+    // The same naming as the command line: logo.png and logo.jpg do not write
+    // over each other.
+    crate::files::outputs(&Config { inputs, ..Config::default() })
+        .into_iter()
+        .map(|(input, output)| Job { input, output })
+        .collect()
 }
 
 /// Convert one picture and write its SVG next to it.
@@ -88,19 +81,9 @@ fn convert(job: &Job, cfg: &Config) -> Result<usize, String> {
     let bytes = std::fs::read(&job.input).map_err(|e| format!("Cannot read the file: {}", e))?;
     let img = crate::decode::decode_image(&bytes)?;
     crate::pipeline::timing("decode", started);
-    // `prepare` applies upscale and blur and hands back the settings scaled to
-    // the trace resolution, exactly as the command line does.
-    let started = std::time::Instant::now();
-    let (img, scaled) = crate::pipeline::prepare(&img, cfg);
-    crate::pipeline::timing("prepare", started);
-    let started = std::time::Instant::now();
-    let mut q = crate::quantize::quantize(&img, &scaled.qopts(scaled.colors));
-    if scaled.remove_background {
-        crate::quantize::clear_border_components(&mut q.labels, q.width, q.height);
-    }
-    crate::pipeline::timing("quantise", started);
+    let r = crate::pipeline::reduce(&img, cfg);
     let title = format!("generated locally by png2svg {}", crate::cli::VERSION);
-    let (document, _layers) = crate::pipeline::render(&q, &scaled, Some(&title));
+    let (document, _layers) = crate::pipeline::render(&r.q, &r.cfg, Some(&title));
     std::fs::write(&job.output, document.as_bytes())
         .map_err(|e| format!("Cannot write {}: {}", job.output.display(), e))?;
     Ok(document.len())

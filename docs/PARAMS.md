@@ -61,6 +61,25 @@ Regler-Katalog.
 
 ---
 
+### Seit 1.13.0 dazugekommen
+
+| Langflag | Kurz | Typ | Default | Wirkung |
+|---|---|---|---|---|
+| `--auto` | – | Flag | aus | sieht sich jedes Bild an und wählt Palette, Trace-Faktor, Blur und Aufräumen; alles per Hand, Preset oder Datei Gesetzte gewinnt |
+| `--out-dir` | – | Pfad | – | Ergebnisse dorthin, Unterordner bleiben |
+| `--recursive` | `-r` | Flag | aus | Unterordner mitnehmen |
+| `--skip-existing` | – | Flag | aus | Bilder mit vorhandenem Ergebnis auslassen |
+| `--jobs` | `-j` | Zahl | bis 4 | Bilder gleichzeitig |
+| `--preview` | – | Pfad | – | Ergebnis zusätzlich als PNG |
+| `--compare` | – | Pfad | – | Original und Ergebnis nebeneinander als PNG |
+
+Eine Eingabe darf eine Datei, ein Ordner, ein Muster oder `-` (stdin) sein. Die
+vollständige, immer aktuelle Liste ist `png2svg --help`; die Tabelle `OPTIONS` in
+`src/cli.rs` speist die Vervollständigung und wird per Test gegen den Parser
+geprüft.
+
+---
+
 ## 3. Trivial parsebarer Block
 
 Jeder Eintrag trägt exakt die Felder, die A2 zum Rendern eines Reglers braucht:

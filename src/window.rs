@@ -35,7 +35,12 @@ pub struct WindowState {
     pub panel_width: f32,
     /// The sections of that column the user folded away, by title.
     pub closed_sections: Vec<String>,
+    /// The files opened last, newest first.
+    pub recent: Vec<PathBuf>,
 }
+
+/// How many files the window remembers.
+pub const MAX_RECENT: usize = 8;
 
 impl Default for WindowState {
     fn default() -> Self {
@@ -47,6 +52,7 @@ impl Default for WindowState {
             maximized: false,
             panel_width: START_PANEL_WIDTH,
             closed_sections: Vec::new(),
+            recent: Vec::new(),
         }
     }
 }
@@ -58,6 +64,13 @@ impl WindowState {
         let mut state = WindowState::default();
         let mut pos = None;
         for line in text.lines() {
+            // Before the comments are cut off: a path may hold a '#'.
+            if let Some(path) = line.strip_prefix("recent=") {
+                if state.recent.len() < MAX_RECENT && !path.trim().is_empty() {
+                    state.recent.push(PathBuf::from(path.trim()));
+                }
+                continue;
+            }
             let line = line.split('#').next().unwrap_or("").trim();
             let Some((key, value)) = line.split_once('=') else {
                 continue;
@@ -138,6 +151,9 @@ impl WindowState {
         ));
         if !self.closed_sections.is_empty() {
             text.push_str(&format!("closed={}\n", self.closed_sections.join(",")));
+        }
+        for path in self.recent.iter().take(MAX_RECENT) {
+            text.push_str(&format!("recent={}\n", path.display()));
         }
         text
     }
@@ -221,6 +237,7 @@ mod tests {
             maximized: true,
             panel_width: 402.0,
             closed_sections: vec!["Quality".to_string(), "3D print".to_string()],
+            recent: vec![PathBuf::from("C:\\art #2\\logo.png"), PathBuf::from("b.jpg")],
         };
         assert_eq!(WindowState::parse(&state.to_text()), state);
     }
@@ -301,6 +318,7 @@ mod tests {
             maximized: false,
             panel_width: 320.0,
             closed_sections: vec!["Palette".to_string()],
+            recent: Vec::new(),
         };
         save_at(&file, &state).unwrap();
         assert_eq!(load_at(&file), state);
