@@ -206,6 +206,27 @@ fn area(poly: &[P]) -> f64 {
     a * 0.5
 }
 
+/// The centre of a polygon, in the same units as its points.
+fn centroid(poly: &[P]) -> (f64, f64) {
+    let n = poly.len();
+    if n < 3 {
+        return (0.0, 0.0);
+    }
+    let (mut a, mut cx, mut cy) = (0.0, 0.0, 0.0);
+    for i in 0..n {
+        let (x1, y1) = poly[i];
+        let (x2, y2) = poly[(i + 1) % n];
+        let cross = x1 * y2 - x2 * y1;
+        a += cross;
+        cx += (x1 + x2) * cross;
+        cy += (y1 + y2) * cross;
+    }
+    if a.abs() < 1e-12 {
+        return (0.0, 0.0);
+    }
+    (cx / (3.0 * a), cy / (3.0 * a))
+}
+
 fn cross(o: P, a: P, b: P) -> f64 {
     (a.0 - o.0) * (b.1 - o.1) - (a.1 - o.1) * (b.0 - o.0)
 }
@@ -1003,6 +1024,32 @@ pub fn build(layers: &[Layer], w: usize, h: usize, o: &Options) -> Result<(Vec<T
     build_coloured(layers, w, h, o).map(|(tris, _, report)| (tris, report))
 }
 
+/// The outline of everything that is not transparent, as closed polylines in
+/// image pixels.
+///
+/// This is the base of a print whose background was removed: the piece is the
+/// logo itself, not a plate the size of the picture. The rings come from the
+/// same tracer and the same fit settings as the colour layers, so the base wall
+/// and the colour wall share their edge exactly.
+pub fn silhouette_rings(
+    labels: &[i32],
+    w: usize,
+    h: usize,
+    fit: &crate::curve::FitParams,
+    min_area: f64,
+) -> Vec<Vec<P>> {
+    let mut mask = vec![false; w * h];
+    for (i, &l) in labels.iter().enumerate() {
+        if l >= 0 {
+            mask[i] = true;
+        }
+    }
+    crate::trace::trace_mask_spline(&mask, w, h, fit, min_area)
+        .iter()
+        .map(|c| ring_polyline(&Ring::Cubic(c.clone())))
+        .collect()
+}
+
 /// The same model, with the colour of every triangle.
 ///
 /// An STL carries no colour, but a picture does: the preview paints each area
@@ -1010,6 +1057,22 @@ pub fn build(layers: &[Layer], w: usize, h: usize, o: &Options) -> Result<(Vec<T
 /// a blank plate. The body under the areas is a neutral grey.
 pub fn build_coloured(
     layers: &[Layer],
+    w: usize,
+    h: usize,
+    o: &Options,
+) -> Result<(Vec<Triangle>, Vec<[u8; 3]>, Report), String> {
+    build_coloured_with_base(layers, None, w, h, o)
+}
+
+/// As [`build_coloured`], but the body under the areas is the given outline
+/// instead of the whole picture.
+///
+/// `base` is the silhouette of everything that is not transparent, in image
+/// pixels (see [`silhouette_rings`]). With `None` the body is the full canvas,
+/// which is right for a picture that has no transparency.
+pub fn build_coloured_with_base(
+    layers: &[Layer],
+    base: Option<&[Vec<P>]>,
     w: usize,
     h: usize,
     o: &Options,
@@ -1052,9 +1115,18 @@ pub fn build_coloured(
     let mirror_x = |p: P| (o.width_mm - p.0, p.1);
 
     let mut mesh = Mesh::default();
-    // Plate: the whole picture, so separate letters stay one object.
-    mesh.box_up(0.0, 0.0, o.width_mm, o.height_mm, 0.0, o.thickness_mm);
-    let mut colours: Vec<[u8; 3]> = vec![BODY; mesh.tris.len()];
+    let tol = (o.width_mm.min(o.height_mm) / 6000.0).max(0.002);
+    let mut colours: Vec<[u8; 3]> = Vec::new();
+    // Every kept ring, with its pixel area and centre. The base of a print with
+    // a removed background is matched to these, so the base wall and the colour
+    // wall share the exact same polyline instead of two nearly equal ones.
+    let mut ring_shapes: Vec<(f64, (f64, f64), Vec<P>, [u8; 3])> = Vec::new();
+    if base.is_none() {
+        // Plate: the whole picture, so separate letters stay one object. It is
+        // the first part of the model, the one the projection shows as body.
+        mesh.box_up(0.0, 0.0, o.width_mm, o.height_mm, 0.0, o.thickness_mm);
+        colours.resize(mesh.tris.len(), BODY);
+    }
 
     let started = std::time::Instant::now();
     let mut cap_time = std::time::Duration::ZERO;
@@ -1099,6 +1171,12 @@ pub fn build_coloured(
                 dropped += 1;
                 continue;
             }
+            ring_shapes.push((
+                area(&poly).abs(),
+                centroid(&poly),
+                simple.clone(),
+                [layer.color.r, layer.color.g, layer.color.b],
+            ));
             // How wide is this area? For a strip the edge length is twice its
             // length, so `2 * area / edges` is the width itself.
             let edge_len = perimeter(&simple);
@@ -1183,6 +1261,74 @@ pub fn build_coloured(
         }
     }
 
+    // The body: the whole picture when it has no transparency, otherwise the
+    // outline of what is left. A logo with its background removed must print as
+    // the logo, not as a plate the size of the canvas.
+    let mut base_polys: Vec<Vec<P>> = Vec::new();
+    let mut base_colors: Vec<[u8; 3]> = Vec::new();
+    if let Some(rings) = base {
+        let mut used: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        for ring in rings {
+            let a = area(ring).abs();
+            let c = centroid(ring);
+            let mut best: Option<(f64, usize)> = None;
+            for (idx, (ra, rc, _, _)) in ring_shapes.iter().enumerate() {
+                let ratio = (a - ra).abs() / a.max(*ra).max(1e-9);
+                let d = ((c.0 - rc.0).powi(2) + (c.1 - rc.1).powi(2)).sqrt();
+                if ratio < 0.02 && d < 2.0 {
+                    let score = ratio + d / 100.0;
+                    if best.map_or(true, |(s, _)| score < s) {
+                        best = Some((score, idx));
+                    }
+                }
+            }
+            if let Some((_, idx)) = best {
+                if used.insert(idx) {
+                    base_polys.push(ring_shapes[idx].2.clone());
+                    base_colors.push(ring_shapes[idx].3);
+                }
+            } else {
+                // No colour ring matches: map and simplify the silhouette itself.
+                let mapped: Vec<P> = ring.iter().map(|&p| map(p)).collect();
+                if area(&mapped).abs() < MIN_AREA_MM2 {
+                    continue;
+                }
+                let mut simple = simplify_ring(&mapped, tol);
+                clean_ring(&mut simple);
+                if simple.len() >= 3 {
+                    base_polys.push(simple);
+                    base_colors.push(BODY);
+                }
+            }
+        }
+    }
+    if base_polys.is_empty() {
+        if base.is_some() {
+            // The silhouette had no ring left: fall back to the full plate.
+            mesh.box_up(0.0, 0.0, o.width_mm, o.height_mm, 0.0, o.thickness_mm);
+        }
+        colours.resize(mesh.tris.len(), BODY);
+    } else {
+        // The base belongs to the colour that owns its outline, not to a
+        // separate body: its bottom cap and side walls join that colour's own
+        // bottom cap at `thickness_mm`, so the union is closed without a
+        // duplicate cap that the weld pass would tear apart.
+        let holes = classify_holes(&base_polys);
+        let caps = triangulate(&base_polys, &holes);
+        let main = base_polys
+            .iter()
+            .enumerate()
+            .max_by(|a, b| area(a.1).abs().partial_cmp(&area(b.1).abs()).unwrap())
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        mesh.cap(&caps, 0.0, false);
+        colours.resize(mesh.tris.len(), base_colors[main]);
+        for (i, (r, &hole)) in base_polys.iter().zip(holes.iter()).enumerate() {
+            mesh.wall(r, 0.0, o.thickness_mm, hole);
+            colours.resize(mesh.tris.len(), base_colors[i]);
+        }
+    }
+
     // Two colour areas meet along one border, each simplified on its own. Cut
     // the longer side of every such seam at the corners of the other, so the
     // check finds no open edge where the surfaces meet.
@@ -1197,9 +1343,20 @@ pub fn build_coloured(
             mesh.tris.len()
         );
     }
+    // The real size of the model, not the canvas: a logo with its background
+    // removed is smaller than the picture it came from.
+    let (mut lo, mut hi) = ([f64::MAX; 3], [f64::MIN; 3]);
+    for t in &mesh.tris {
+        for v in t {
+            for a in 0..3 {
+                lo[a] = lo[a].min(v[a]);
+                hi[a] = hi[a].max(v[a]);
+            }
+        }
+    }
     let report = Report {
-        width_mm: o.width_mm,
-        height_mm: o.height_mm,
+        width_mm: hi[0] - lo[0],
+        height_mm: hi[1] - lo[1],
         bottom_mm: mesh.bottom,
         top_mm: mesh.top,
         layers: used_layers,
@@ -1681,6 +1838,39 @@ mod tests {
         };
         let err = build(&[layer(rings)], 100_000, 100_000, &big).unwrap_err();
         assert!(err.contains("min-area"), "the message must say what to do: {err}");
+    }
+
+    #[test]
+    fn a_removed_background_prints_as_the_logo_not_the_canvas() {
+        let (w, h) = (100usize, 100usize);
+        let mut labels = vec![-1i32; w * h];
+        for y in 30..70 {
+            for x in 30..70 {
+                labels[y * w + x] = 0;
+            }
+        }
+        let palette = vec![Rgba::new(200, 30, 30, 255)];
+        let cfg = crate::cli::Config::default();
+        let layers = crate::pipeline::build_layers_from(&labels, &palette, w, h, &cfg);
+        let base = silhouette_rings(&labels, w, h, &cfg.fit_params(), cfg.min_area);
+        let o = Options {
+            width_mm: 100.0,
+            height_mm: 100.0,
+            ..opts()
+        };
+        let (tris, _, _) = build_coloured_with_base(&layers, Some(&base), w, h, &o).unwrap();
+        let check = crate::meshcheck::check(&tris);
+        assert_eq!(check.open_edges, 0, "the silhouette base must close the print");
+        // 40 px of 100 is 40 mm: the print is the logo, not the 100 mm canvas.
+        assert!(
+            (check.size_mm[0] - 40.0).abs() < 1.0 && (check.size_mm[1] - 40.0).abs() < 1.0,
+            "size {:?}",
+            check.size_mm
+        );
+        // Without transparency the full canvas is still the body.
+        let (tris, _, _) = build_coloured(&layers, w, h, &o).unwrap();
+        let check = crate::meshcheck::check(&tris);
+        assert!((check.size_mm[0] - 100.0).abs() < 1e-6, "size {:?}", check.size_mm);
     }
 
     #[test]

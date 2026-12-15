@@ -3050,7 +3050,26 @@ impl EditorApp {
             step_mm: crate::stl::DEFAULT_STEP_MM,
             back: self.stl_back,
         };
-        let outcome = crate::stl::build_coloured(&self.layers, w, h, &options).and_then(
+        // A picture with a removed background prints as its own outline.
+        let base = if ed.labels.iter().any(|&l| l < 0) {
+            Some(crate::stl::silhouette_rings(
+                &ed.labels,
+                w,
+                h,
+                &self.trace_cfg.fit_params(),
+                self.trace_cfg.min_area,
+            ))
+        } else {
+            None
+        };
+        let outcome = crate::stl::build_coloured_with_base(
+            &self.layers,
+            base.as_deref(),
+            w,
+            h,
+            &options,
+        )
+        .and_then(
             |(tris, colours, report)| {
                 let parts = crate::threemf::parts_from(&tris, &colours);
                 crate::threemf::write(&path, &parts, &stem)
@@ -3166,7 +3185,24 @@ impl EditorApp {
             back: self.stl_back,
         };
         let key = self.preview_mesh_key();
-        let built = crate::stl::build_coloured(&self.layers, w, h, &options);
+        let base = if ed.labels.iter().any(|&l| l < 0) {
+            Some(crate::stl::silhouette_rings(
+                &ed.labels,
+                w,
+                h,
+                &self.trace_cfg.fit_params(),
+                self.trace_cfg.min_area,
+            ))
+        } else {
+            None
+        };
+        let built = crate::stl::build_coloured_with_base(
+            &self.layers,
+            base.as_deref(),
+            w,
+            h,
+            &options,
+        );
         let Some(p) = self.preview.as_mut() else { return };
         p.mesh_key = key;
         p.image_key = 0;

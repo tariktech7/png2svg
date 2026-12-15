@@ -214,7 +214,21 @@ fn convert(input: &Path, cfg: &Config) -> Result<Report, String> {
             step_mm: cfg.step_mm,
             back: cfg.back,
         };
-        let (tris, colours, report) = stl::build_coloured(&layers, q.width, q.height, &options)?;
+        // A picture whose background was removed prints as its own outline,
+        // not as a plate the size of the canvas.
+        let base = if q.labels.iter().any(|&l| l < 0) {
+            Some(stl::silhouette_rings(
+                &q.labels,
+                q.width,
+                q.height,
+                &cfg.fit_params(),
+                cfg.min_area,
+            ))
+        } else {
+            None
+        };
+        let (tris, colours, report) =
+            stl::build_coloured_with_base(&layers, base.as_deref(), q.width, q.height, &options)?;
         let mut summary = report.report_lines();
         if cfg.mf {
             let parts = threemf::parts_from(&tris, &colours);
