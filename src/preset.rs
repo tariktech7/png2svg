@@ -24,15 +24,11 @@ pub struct Overlay {
     pub alpha_threshold: Option<u8>,
     pub fit: Option<FitMode>,
     pub tolerance: Option<f64>,
-    pub smooth: Option<u32>,
     pub corner_deg: Option<f64>,
-    pub length_threshold: Option<f64>,
-    pub splice_deg: Option<f64>,
     pub fit_error: Option<f64>,
     pub min_area: Option<f64>,
     pub precision: Option<usize>,
     pub seam_cover: Option<f64>,
-    pub simplify: Option<f64>,
     pub gradients: Option<bool>,
     pub background: Option<Option<Rgba>>,
     pub include_size: Option<bool>,
@@ -98,44 +94,45 @@ impl PresetKind {
     pub fn bundle(self) -> Overlay {
         let mut b = Overlay::default();
         match self {
-            // §1.1 logo: sharp corners, small palette, almost no noise filter.
+            // Few exact colours and sharp corners, hardly any clean-up.
             PresetKind::Logo => {
                 b.mode = Some(Mode::Color);
                 b.colors = Some(8);
                 b.kmeans = Some(8);
                 b.fit = Some(FitMode::Spline);
-                b.corner_deg = Some(80.0);
-                b.splice_deg = Some(45.0);
-                b.fit_error = Some(4.0);
-                b.length_threshold = Some(3.0);
+                b.corner_deg = Some(50.0);
+                b.fit_error = Some(0.25);
                 b.min_area = Some(1.0);
                 b.alpha_threshold = Some(4);
+                b.seam_cover = Some(1.2);
+                b.gradients = Some(true);
             }
-            // §1.2 icon: tiny palette, aggressive anti-aliasing filter.
+            // A tiny palette and calm curves.
             PresetKind::Icon => {
                 b.mode = Some(Mode::Color);
                 b.colors = Some(4);
-                b.kmeans = Some(4);
+                b.kmeans = Some(8);
                 b.fit = Some(FitMode::Spline);
-                b.corner_deg = Some(70.0);
-                b.splice_deg = Some(40.0);
-                b.fit_error = Some(6.0);
-                b.length_threshold = Some(4.0);
+                b.corner_deg = Some(55.0);
+                b.fit_error = Some(0.4);
                 b.min_area = Some(6.0);
                 b.alpha_threshold = Some(16);
+                b.seam_cover = Some(1.2);
+                b.gradients = Some(true);
             }
-            // §1.3 photo: many colours, highest curve fidelity.
+            // Many colours, shaded areas, a little smoothing against grain.
             PresetKind::Photo => {
                 b.mode = Some(Mode::Color);
                 b.colors = Some(64);
-                b.kmeans = Some(16);
+                b.kmeans = Some(8);
                 b.fit = Some(FitMode::Spline);
-                b.corner_deg = Some(45.0);
-                b.splice_deg = Some(30.0);
-                b.fit_error = Some(3.0);
-                b.length_threshold = Some(2.5);
-                b.min_area = Some(2.0);
+                b.corner_deg = Some(60.0);
+                b.fit_error = Some(0.5);
+                b.min_area = Some(4.0);
                 b.alpha_threshold = Some(8);
+                b.denoise = Some(1.5);
+                b.seam_cover = Some(1.2);
+                b.gradients = Some(true);
             }
             // §1.4 scan: one ink, clear threshold, polygon for small files.
             PresetKind::Scan => {
@@ -144,8 +141,7 @@ impl PresetKind {
                 b.fg = Some(None); // auto = mean ink
                 b.alpha_threshold = Some(8);
                 b.fit = Some(FitMode::Polygon);
-                b.tolerance = Some(1.0);
-                b.smooth = Some(1);
+                b.tolerance = Some(0.6);
                 b.min_area = Some(4.0);
             }
             // §1.5 lineart: faithful stroke, transparent background.
@@ -155,10 +151,8 @@ impl PresetKind {
                 b.fg = Some(None); // auto = mean ink
                 b.alpha_threshold = Some(8);
                 b.fit = Some(FitMode::Spline);
-                b.corner_deg = Some(70.0);
-                b.splice_deg = Some(30.0);
-                b.fit_error = Some(2.0);
-                b.length_threshold = Some(2.0);
+                b.corner_deg = Some(60.0);
+                b.fit_error = Some(0.3);
                 b.min_area = Some(2.0);
                 b.background = Some(None); // none = transparent
             }
@@ -178,10 +172,8 @@ mod tests {
         assert_eq!(b.colors, Some(8));
         assert_eq!(b.kmeans, Some(8));
         assert_eq!(b.fit, Some(FitMode::Spline));
-        assert_eq!(b.corner_deg, Some(80.0));
-        assert_eq!(b.splice_deg, Some(45.0));
-        assert_eq!(b.fit_error, Some(4.0));
-        assert_eq!(b.length_threshold, Some(3.0));
+        assert_eq!(b.corner_deg, Some(50.0));
+        assert_eq!(b.fit_error, Some(0.25));
         assert_eq!(b.min_area, Some(1.0));
         assert_eq!(b.alpha_threshold, Some(4));
         // Fields the preset deliberately does not touch.
@@ -194,11 +186,9 @@ mod tests {
     fn icon_bundle_matches_settings_doc() {
         let b = PresetKind::Icon.bundle();
         assert_eq!(b.colors, Some(4));
-        assert_eq!(b.kmeans, Some(4));
-        assert_eq!(b.corner_deg, Some(70.0));
-        assert_eq!(b.splice_deg, Some(40.0));
-        assert_eq!(b.fit_error, Some(6.0));
-        assert_eq!(b.length_threshold, Some(4.0));
+        assert_eq!(b.kmeans, Some(8));
+        assert_eq!(b.corner_deg, Some(55.0));
+        assert_eq!(b.fit_error, Some(0.4));
         assert_eq!(b.min_area, Some(6.0));
         assert_eq!(b.alpha_threshold, Some(16));
     }
@@ -207,12 +197,10 @@ mod tests {
     fn photo_bundle_matches_settings_doc() {
         let b = PresetKind::Photo.bundle();
         assert_eq!(b.colors, Some(64));
-        assert_eq!(b.kmeans, Some(16));
-        assert_eq!(b.corner_deg, Some(45.0));
-        assert_eq!(b.splice_deg, Some(30.0));
-        assert_eq!(b.fit_error, Some(3.0));
-        assert_eq!(b.length_threshold, Some(2.5));
-        assert_eq!(b.min_area, Some(2.0));
+        assert_eq!(b.kmeans, Some(8));
+        assert_eq!(b.corner_deg, Some(60.0));
+        assert_eq!(b.fit_error, Some(0.5));
+        assert_eq!(b.min_area, Some(4.0));
     }
 
     #[test]
@@ -223,8 +211,7 @@ mod tests {
         assert_eq!(b.fg, Some(None));
         assert_eq!(b.alpha_threshold, Some(8));
         assert_eq!(b.fit, Some(FitMode::Polygon));
-        assert_eq!(b.tolerance, Some(1.0));
-        assert_eq!(b.smooth, Some(1));
+        assert_eq!(b.tolerance, Some(0.6));
         assert_eq!(b.min_area, Some(4.0));
         // A scan keeps its (unsigned) colours usable on screen.
         assert_eq!(b.background, None);
@@ -237,10 +224,8 @@ mod tests {
         assert_eq!(b.bw_threshold, Some(128.0));
         assert_eq!(b.fg, Some(None));
         assert_eq!(b.fit, Some(FitMode::Spline));
-        assert_eq!(b.corner_deg, Some(70.0));
-        assert_eq!(b.splice_deg, Some(30.0));
-        assert_eq!(b.fit_error, Some(2.0));
-        assert_eq!(b.length_threshold, Some(2.0));
+        assert_eq!(b.corner_deg, Some(60.0));
+        assert_eq!(b.fit_error, Some(0.3));
         assert_eq!(b.min_area, Some(2.0));
         assert_eq!(b.background, Some(None));
     }

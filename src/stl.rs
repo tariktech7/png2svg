@@ -1028,26 +1028,9 @@ pub fn build(layers: &[Layer], w: usize, h: usize, o: &Options) -> Result<(Vec<T
 /// image pixels.
 ///
 /// This is the base of a print whose background was removed: the piece is the
-/// logo itself, not a plate the size of the picture. The rings come from the
-/// same tracer and the same fit settings as the colour layers, so the base wall
-/// and the colour wall share their edge exactly.
-pub fn silhouette_rings(
-    labels: &[i32],
-    w: usize,
-    h: usize,
-    fit: &crate::curve::FitParams,
-    min_area: f64,
-) -> Vec<Vec<P>> {
-    let mut mask = vec![false; w * h];
-    for (i, &l) in labels.iter().enumerate() {
-        if l >= 0 {
-            mask[i] = true;
-        }
-    }
-    crate::trace::trace_mask_spline(&mask, w, h, fit, min_area)
-        .iter()
-        .map(|c| ring_polyline(&Ring::Cubic(c.clone())))
-        .collect()
+/// logo itself, not a plate the size of the picture.
+pub fn silhouette_rings(outline: &[Ring]) -> Vec<Vec<P>> {
+    outline.iter().map(ring_polyline).collect()
 }
 
 /// The same model, with the colour of every triangle.
@@ -1433,7 +1416,9 @@ mod tests {
     fn layer(rings: Vec<Ring>) -> Layer {
         Layer {
             color: Rgba::new(0, 0, 0, 255),
-            gradient: None,
+            seams: Vec::new(),
+            buried: Vec::new(),
+            shades: Vec::new(),
             rings,
         }
     }
@@ -1851,8 +1836,8 @@ mod tests {
         }
         let palette = vec![Rgba::new(200, 30, 30, 255)];
         let cfg = crate::cli::Config::default();
-        let layers = crate::pipeline::build_layers_from(&labels, &palette, w, h, &cfg);
-        let base = silhouette_rings(&labels, w, h, &cfg.fit_params(), cfg.min_area);
+        let layers = crate::pipeline::build_layers_from(&labels, &palette, w, h, None, &cfg);
+        let base = silhouette_rings(&crate::pipeline::silhouette(&labels, &palette, w, h, None, &cfg));
         let o = Options {
             width_mm: 100.0,
             height_mm: 100.0,

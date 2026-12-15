@@ -1,34 +1,38 @@
-//! Gradients: several flat bands of one smooth ramp, written as one gradient.
+//! Shading: areas that are filled with a gradient instead of one flat colour.
 //!
-//! A photograph has smooth ramps, and a flat palette turns each ramp into a
-//! stack of bands. The bands are a faithful description of the picture, but as
-//! SVG they read as rings. When a set of bands is a genuine ramp - the colours
-//! step by a small amount, the bands touch along a real border, and they are
-//! either nested (a radial ramp) or side by side along one line (a linear
-//! ramp) - the bands are folded into one region, and that region is filled by a
-//! gradient whose stops are the band colours.
-//!
-//! The test is deliberately strict: a chain needs **three** bands, so a normal
-//! two-colour logo can never be folded. Gradients are also opt-in.
+//! A flat palette turns every ramp of the picture into a stack of bands. This
+//! undoes that in two steps. Where the picture runs smoothly across the border
+//! between two bands, they belong together, and the whole area is tried as one
+//! gradient: the direction (or the centre) comes from the pixels, and so do the
+//! colours along it. After that every larger area that is left gets a gradient
+//! of its own, if its pixels have one: a sky made of twenty shaded areas shows
+//! no steps. A gradient is only used when it describes the pixels better than
+//! the flat colour, so a logo with three even greys is never touched.
 
 use std::collections::HashMap;
 
-use crate::image::{lab_distance, Rgba};
+use crate::image::{lab_distance, Image, Rgba};
 
-/// Largest colour step between two neighbouring bands of one ramp, in CIE76
-/// ΔE. Above this the step is a real edge, not a shade of the same ramp.
-pub const MAX_STEP: f64 = 10.0;
+/// Steps from one pixel to the next up to this size, on every channel, are a
+/// ramp. Above it begins an edge.
+const SMOOTH: i32 = 6;
+/// Borders shorter than this, in pixels, say nothing.
+const MIN_TOUCH: u32 = 8;
+/// An area with fewer even pixels than this is not worth a gradient.
+const MIN_AREA: usize = 200;
+/// How far, on average, the pixels may be off the gradient (0..=255).
+const MAX_ERROR: f64 = 5.0;
+/// Below this error a flat colour is good enough.
+const FLAT_ERROR: f64 = 0.8;
+/// Places along the ramp where its colour is measured.
+const BINS: usize = 64;
 
-/// Shared border, in pixels, two bands need before their colours are compared.
-/// A few touching pixels are a corner, not a gradient.
-pub const MIN_TOUCH: u32 = 6;
-
-/// The shape of a folded ramp.
+/// The shape of a ramp.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Shape {
-    /// Around a centre; `t = 0` is the middle, `t = 1` the outer band.
+    /// Around a centre; `t = 0` is the middle, `t = 1` the outer edge.
     Radial { cx: f64, cy: f64, r: f64 },
-    /// From one point to another; `t = 0` is the first stop's band.
+    /// From one point to another.
     Linear { x1: f64, y1: f64, x2: f64, y2: f64 },
 }
 
@@ -43,519 +47,531 @@ pub struct Gradient {
 impl Gradient {
     /// The colour at `t`.
     pub fn at(&self, t: f64) -> Rgba {
-        let t = t.clamp(0.0, 1.0);
-        if self.stops.is_empty() {
+        let (Some(first), Some(last)) = (self.stops.first(), self.stops.last()) else {
             return Rgba::TRANSPARENT;
-        }
-        if t <= self.stops[0].0 {
-            return self.stops[0].1;
+        };
+        if t <= first.0 {
+            return first.1;
         }
         for pair in self.stops.windows(2) {
-            let (o0, c0) = pair[0];
-            let (o1, c1) = pair[1];
+            let ((o0, c0), (o1, c1)) = (pair[0], pair[1]);
             if t <= o1 {
-                let span = (o1 - o0).max(1e-9);
-                let k = (t - o0) / span;
-                let mix = |a: u8, b: u8| {
-                    (a as f64 + (b as f64 - a as f64) * k).round().clamp(0.0, 255.0) as u8
-                };
-                return Rgba::new(
-                    mix(c0.r, c1.r),
-                    mix(c0.g, c1.g),
-                    mix(c0.b, c1.b),
-                    mix(c0.a, c1.a),
-                );
+                let k = (t - o0) / (o1 - o0).max(1e-9);
+                let mix = |a: u8, b: u8| (a as f64 + (b as f64 - a as f64) * k).round() as u8;
+                return Rgba::new(mix(c0.r, c1.r), mix(c0.g, c1.g), mix(c0.b, c1.b), mix(c0.a, c1.a));
             }
         }
-        self.stops[self.stops.len() - 1].1
+        last.1
     }
 }
 
-/// A set of bands that read as one ramp.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Group {
-    /// Palette indices of the bands that were folded.
-    pub labels: Vec<usize>,
-    /// The fill for the folded region.
-    pub gradient: Gradient,
+/// The gradients of a picture and where they go.
+pub struct Shading {
+    /// The label map to trace: the bands of a ramp have one label now.
+    pub labels: Vec<i32>,
+    /// For every pixel the number of its gradient, counted from 1. 0 is flat.
+    pub patch: Vec<u32>,
+    pub gradients: Vec<Gradient>,
 }
 
-/// What one label covers.
-#[derive(Clone, Copy, Debug)]
-struct Band {
-    area: usize,
-    sum_x: f64,
-    sum_y: f64,
-    bbox: (f64, f64, f64, f64),
-}
-
-impl Band {
-    fn centroid(&self) -> (f64, f64) {
-        if self.area == 0 {
-            (0.0, 0.0)
-        } else {
-            (self.sum_x / self.area as f64, self.sum_y / self.area as f64)
+/// Find the ramps. `None` when the picture has none.
+pub fn shade(labels: &[i32], palette: &[Rgba], source: &Image) -> Option<Shading> {
+    let (w, h) = (source.width, source.height);
+    if palette.is_empty() || w < 2 || h < 2 || labels.len() != w * h {
+        return None;
+    }
+    let usable = usable(labels, palette, source)?;
+    let mut merged = labels.to_vec();
+    if let Some(group) = related(labels, &usable, source) {
+        let of: Vec<i32> =
+            labels.iter().map(|&l| if l < 0 { -1 } else { group[l as usize] as i32 }).collect();
+        let areas = areas(&of, w, h, false, MIN_AREA);
+        let found = fit_all(&areas, |pixels| {
+            let (error, flat, _) = fit(pixels, labels, palette, source)?;
+            (error <= MAX_ERROR && error < 0.6 * flat).then_some(())
+        });
+        for (pixels, _) in areas.iter().zip(found).filter(|(_, f)| f.is_some()) {
+            let mut count = vec![0usize; palette.len()];
+            for &i in pixels {
+                count[labels[i as usize] as usize] += 1;
+            }
+            let most = (0..count.len()).max_by_key(|&l| (count[l], std::cmp::Reverse(l))).unwrap_or(0);
+            for &i in pixels {
+                merged[i as usize] = most as i32;
+            }
         }
     }
+    // Small areas are cheaper flat, and nobody sees a ramp in them.
+    let least = (w * h / 12_000).clamp(MIN_AREA, 1200);
+    let of: Vec<i32> =
+        merged.iter().map(|&l| if l >= 0 && usable[l as usize] { l } else { -1 }).collect();
+    let areas = areas(&of, w, h, true, least);
+    let found = fit_all(&areas, |pixels| {
+        let (error, flat, gradient) = fit(pixels, &merged, palette, source)?;
+        (flat > FLAT_ERROR && error < 0.9 * flat).then_some(gradient)
+    });
+    let mut patch = vec![0u32; w * h];
+    let mut gradients = Vec::new();
+    for (pixels, gradient) in areas.iter().zip(found) {
+        if let Some(g) = gradient {
+            gradients.push(g);
+            for &i in pixels {
+                patch[i as usize] = gradients.len() as u32;
+            }
+        }
+    }
+    (!gradients.is_empty()).then_some(Shading { labels: merged, patch, gradients })
 }
 
-/// Find the bands that form one gradient.
-pub fn groups(labels: &[i32], palette: &[Rgba], w: usize, h: usize) -> Vec<Group> {
-    let n = palette.len();
-    if n < 3 || labels.len() < w * h || w == 0 || h == 0 {
-        return Vec::new();
+/// The connected areas of at least `least` pixels, without those below zero.
+fn areas(of: &[i32], w: usize, h: usize, corners: bool, least: usize) -> Vec<Vec<u32>> {
+    let mut out = Vec::new();
+    let mut seen = vec![false; w * h];
+    let near = [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1i64)];
+    let near = &near[..if corners { 8 } else { 4 }];
+    for start in 0..w * h {
+        if seen[start] || of[start] < 0 {
+            continue;
+        }
+        seen[start] = true;
+        let mut pixels = vec![start as u32];
+        let mut next = 0;
+        while next < pixels.len() {
+            let i = pixels[next] as usize;
+            next += 1;
+            let (x, y) = ((i % w) as i64, (i / w) as i64);
+            for (dx, dy) in near {
+                let (nx, ny) = (x + dx, y + dy);
+                if nx < 0 || ny < 0 || nx >= w as i64 || ny >= h as i64 {
+                    continue;
+                }
+                let n = ny as usize * w + nx as usize;
+                if !seen[n] && of[n] == of[start] {
+                    seen[n] = true;
+                    pixels.push(n as u32);
+                }
+            }
+        }
+        if pixels.len() >= least {
+            out.push(pixels);
+        }
     }
+    out
+}
 
-    let empty = Band {
-        area: 0,
-        sum_x: 0.0,
-        sum_y: 0.0,
-        bbox: (f64::MAX, f64::MAX, f64::MIN, f64::MIN),
+/// Run `job` on every area, spread over the cores.
+fn fit_all<T: Send>(areas: &[Vec<u32>], job: impl Fn(&[u32]) -> Option<T> + Sync) -> Vec<Option<T>> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let out: Vec<std::sync::Mutex<Option<T>>> = areas.iter().map(|_| Default::default()).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..crate::parallel::threads().min(areas.len()) {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(area) = areas.get(i) else { break };
+                *out[i].lock().unwrap_or_else(|e| e.into_inner()) = job(area);
+            });
+        }
+    });
+    out.into_iter().map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner())).collect()
+}
+
+fn step(a: Rgba, b: Rgba) -> i32 {
+    let d = |x: u8, y: u8| (x as i32 - y as i32).abs();
+    d(a.r, b.r).max(d(a.g, b.g)).max(d(a.b, b.b)).max(d(a.a, b.a))
+}
+
+/// Which palette entries still stand for the pixels they cover. A colour the
+/// user has changed has nothing to do with them any more, and a half
+/// transparent one cannot be shaded.
+fn usable(labels: &[i32], palette: &[Rgba], source: &Image) -> Option<Vec<bool>> {
+    let mut sum = vec![[0u64; 4]; palette.len()];
+    for (p, &l) in source.pixels.iter().zip(labels) {
+        if l >= 0 {
+            let s = sum.get_mut(l as usize)?;
+            for (s, v) in s.iter_mut().zip([p.r as u64, p.g as u64, p.b as u64, 1]) {
+                *s += v;
+            }
+        }
+    }
+    let close = |(c, [r, g, b, count]): (&Rgba, [u64; 4])| {
+        let mean = |v: u64| (v / count.max(1)) as u8;
+        count > 0 && c.a == 255 && lab_distance(*c, Rgba::new(mean(r), mean(g), mean(b), 255)) < 8.0
     };
-    let mut bands = vec![empty; n];
-    let mut touch: HashMap<(usize, usize), u32> = HashMap::new();
+    Some(palette.iter().zip(sum).map(close).collect())
+}
 
+/// Which colours run into each other: the first of its group per palette entry,
+/// -1 for a colour that stands alone. `None` when all do.
+fn related(labels: &[i32], usable: &[bool], source: &Image) -> Option<Vec<i64>> {
+    let (w, h, n) = (source.width, source.height, usable.len());
+    let mut touch: HashMap<(i32, i32), [u32; 2]> = HashMap::new();
     for y in 0..h {
         for x in 0..w {
             let i = y * w + x;
-            let l = labels[i];
-            if l < 0 || l as usize >= n {
-                continue;
-            }
-            let l = l as usize;
-            let b = &mut bands[l];
-            b.area += 1;
-            b.sum_x += x as f64 + 0.5;
-            b.sum_y += y as f64 + 0.5;
-            b.bbox.0 = b.bbox.0.min(x as f64);
-            b.bbox.1 = b.bbox.1.min(y as f64);
-            b.bbox.2 = b.bbox.2.max(x as f64 + 1.0);
-            b.bbox.3 = b.bbox.3.max(y as f64 + 1.0);
-
-            // Right and down neighbour: every shared border is counted once.
-            for (nx, ny) in [(x + 1, y), (x, y + 1)] {
-                if nx >= w || ny >= h {
-                    continue;
-                }
-                let m = labels[ny * w + nx];
-                if m < 0 || m == l as i32 || m as usize >= n {
-                    continue;
-                }
-                let key = if l < m as usize {
-                    (l, m as usize)
-                } else {
-                    (m as usize, l)
-                };
-                *touch.entry(key).or_insert(0) += 1;
-            }
-        }
-    }
-
-    // Edges: two bands that share enough border and whose colours are one step
-    // apart on the same ramp.
-    let mut graph: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for (&(a, b), &count) in touch.iter() {
-        if count < MIN_TOUCH || bands[a].area == 0 || bands[b].area == 0 {
-            continue;
-        }
-        if lab_distance(palette[a], palette[b]) > MAX_STEP {
-            continue;
-        }
-        graph[a].push(b);
-        graph[b].push(a);
-    }
-
-    let mut found: Vec<Group> = Vec::new();
-    let mut seen = vec![false; n];
-    for start in 0..n {
-        if seen[start] || bands[start].area == 0 || graph[start].is_empty() {
-            continue;
-        }
-        // Walk the component. A ramp is a path, not a star: a colour that
-        // touches three others is a junction, and junctions are not ramps.
-        let mut component = Vec::new();
-        let mut stack = vec![start];
-        seen[start] = true;
-        let mut is_path = true;
-        while let Some(v) = stack.pop() {
-            component.push(v);
-            if graph[v].len() > 2 {
-                is_path = false;
-            }
-            for &u in &graph[v] {
-                if !seen[u] {
-                    seen[u] = true;
-                    stack.push(u);
+            let a = labels[i];
+            for j in [(x + 1 < w).then(|| i + 1), (y + 1 < h).then(|| i + w)].into_iter().flatten() {
+                let b = labels[j];
+                if a >= 0 && b >= 0 && a != b {
+                    let t = touch.entry((a.min(b), a.max(b))).or_insert([0; 2]);
+                    t[0] += 1;
+                    t[1] += (step(source.pixels[i], source.pixels[j]) <= SMOOTH) as u32;
                 }
             }
         }
-        if !is_path || component.len() < 3 {
-            continue;
-        }
-
-        // Nested bands are a radial ramp; bands next to each other along a line
-        // are a linear one. Anything else stays as it is.
-        let mut by_area = component.clone();
-        by_area.sort_by(|a, b| bands[*b].area.cmp(&bands[*a].area));
-        let group = if nested(&bands, &by_area) {
-            radial(&bands, palette, &by_area)
-        } else {
-            linear(&bands, palette, &component)
-        };
-        if let Some(g) = group {
-            found.push(g);
-        }
     }
-    found
-}
-
-/// Every band after the first sits inside the one before it.
-fn nested(bands: &[Band], chain: &[usize]) -> bool {
-    for i in 1..chain.len() {
-        let outer = &bands[chain[i - 1]];
-        let inner = &bands[chain[i]];
-        // The next band has to be clearly smaller: a stack of same-size blobs
-        // side by side is not a ramp.
-        if (inner.area as f64) > outer.area as f64 * 0.8 {
-            return false;
+    let mut group: Vec<usize> = (0..n).collect();
+    fn root(group: &mut [usize], mut i: usize) -> usize {
+        while group[i] != i {
+            group[i] = group[group[i]];
+            i = group[i];
         }
-        // ... it has to lie within the outer band's box ...
-        if inner.bbox.0 < outer.bbox.0 - 1.0
-            || inner.bbox.1 < outer.bbox.1 - 1.0
-            || inner.bbox.2 > outer.bbox.2 + 1.0
-            || inner.bbox.3 > outer.bbox.3 + 1.0
-        {
-            return false;
-        }
-        // ... and near the middle of it, or the ramp would lean out of the blob.
-        let (ox, oy) = outer.centroid();
-        let (ix, iy) = inner.centroid();
-        let outer_r = (outer.area as f64 / std::f64::consts::PI).sqrt().max(1.0);
-        if (ix - ox).hypot(iy - oy) > outer_r * 0.75 {
-            return false;
+        i
+    }
+    let mut paired = vec![false; n];
+    for (&(a, b), &[all, smooth]) in &touch {
+        let (a, b) = (a as usize, b as usize);
+        if all >= MIN_TOUCH && smooth * 10 >= all * 7 && usable[a] && usable[b] {
+            let (ra, rb) = (root(&mut group, a), root(&mut group, b));
+            group[ra.max(rb)] = ra.min(rb);
+            paired[a] = true;
+            paired[b] = true;
         }
     }
-    true
-}
-
-/// A radial ramp: the smallest band's colour in the middle, the largest at the
-/// edge.
-fn radial(bands: &[Band], palette: &[Rgba], chain: &[usize]) -> Option<Group> {
-    let (cx, cy) = bands[*chain.last()?].centroid();
-    let outer = &bands[chain[0]];
-    let mut r: f64 = 0.0;
-    for (bx, by) in [
-        (outer.bbox.0, outer.bbox.1),
-        (outer.bbox.2, outer.bbox.1),
-        (outer.bbox.0, outer.bbox.3),
-        (outer.bbox.2, outer.bbox.3),
-    ] {
-        r = r.max((bx - cx).hypot(by - cy));
-    }
-    if r < 1.0 {
-        return None;
-    }
-
-    let last = chain.len() - 1;
-    let mut stops: Vec<(f64, Rgba)> = Vec::with_capacity(chain.len());
-    for (i, &label) in chain.iter().enumerate() {
-        let offset = if i == last {
-            0.0
-        } else if i == 0 {
-            1.0
-        } else {
-            let band_r = (bands[label].area as f64 / std::f64::consts::PI).sqrt();
-            (1.0 - band_r / r).clamp(0.02, 0.98)
-        };
-        stops.push((offset, palette[label]));
-    }
-    stops.sort_by(|a, b| a.0.total_cmp(&b.0));
-    finish(stops, Shape::Radial { cx, cy, r }, chain)
-}
-
-/// A linear ramp: the bands lie along one line, and the colour changes along it.
-fn linear(bands: &[Band], palette: &[Rgba], chain: &[usize]) -> Option<Group> {
-    let points: Vec<(usize, (f64, f64))> = chain.iter().map(|&l| (l, bands[l].centroid())).collect();
-
-    // The furthest pair of band centres is the axis of the ramp.
-    let mut axis_pair = (0usize, 0usize, 0.0f64);
-    for i in 0..points.len() {
-        for j in i + 1..points.len() {
-            let (a, b) = (points[i].1, points[j].1);
-            let d2 = (b.0 - a.0).powi(2) + (b.1 - a.1).powi(2);
-            if d2 > axis_pair.2 {
-                axis_pair = (i, j, d2);
-            }
-        }
-    }
-    let length = axis_pair.2.sqrt();
-    // Bands stacked on top of each other have no direction to go in.
-    if length < 8.0 {
-        return None;
-    }
-    let (a, b) = (points[axis_pair.0].1, points[axis_pair.1].1);
-    let dir = ((b.0 - a.0) / length, (b.1 - a.1) / length);
-
-    // Every band has to sit on that line, or it is not a linear ramp.
-    for (_, p) in &points {
-        let v = (p.0 - a.0, p.1 - a.1);
-        let along = v.0 * dir.0 + v.1 * dir.1;
-        let perp = (v.0 - along * dir.0, v.1 - along * dir.1);
-        if perp.0.hypot(perp.1) > length * 0.12 + 2.0 {
-            return None;
-        }
-    }
-
-    let mut ordered: Vec<(f64, usize)> = points
-        .iter()
-        .map(|(l, p)| ((p.0 - a.0) * dir.0 + (p.1 - a.1) * dir.1, *l))
-        .collect();
-    ordered.sort_by(|x, y| x.0.total_cmp(&y.0));
-    let min = ordered.first()?.0;
-    let max = ordered.last()?.0;
-    if max - min < 8.0 {
-        return None;
-    }
-    // The colours must step smoothly along that order, not just where they
-    // touch: the fold would otherwise draw a ramp the picture never had.
-    for pair in ordered.windows(2) {
-        if lab_distance(palette[pair[0].1], palette[pair[1].1]) > MAX_STEP {
-            return None;
-        }
-    }
-    let stops: Vec<(f64, Rgba)> = ordered
-        .iter()
-        .map(|(t, l)| ((t - min) / (max - min), palette[*l]))
-        .collect();
-    finish(
-        stops,
-        Shape::Linear {
-            x1: a.0,
-            y1: a.1,
-            x2: b.0,
-            y2: b.1,
-        },
-        chain,
-    )
-}
-
-/// Clamp the ends, drop duplicates, and build the group.
-fn finish(mut stops: Vec<(f64, Rgba)>, shape: Shape, chain: &[usize]) -> Option<Group> {
-    stops.sort_by(|a, b| a.0.total_cmp(&b.0));
-    // Two stops at the same place paint nothing between them.
-    let mut cleaned: Vec<(f64, Rgba)> = Vec::with_capacity(stops.len());
-    for stop in stops {
-        if let Some(last) = cleaned.last() {
-            if (last.0 - stop.0).abs() < 1e-6 {
-                continue;
-            }
-        }
-        cleaned.push(stop);
-    }
-    if cleaned.len() < 2 {
-        return None;
-    }
-    cleaned[0].0 = 0.0;
-    let last = cleaned.len() - 1;
-    cleaned[last].0 = 1.0;
-    Some(Group {
-        labels: chain.to_vec(),
-        gradient: Gradient {
-            shape,
-            stops: cleaned,
-        },
+    paired.iter().any(|p| *p).then(|| {
+        (0..n).map(|l| if paired[l] { root(&mut group, l) as i64 } else { -1 }).collect()
     })
 }
 
-/// Fold every ramp into one band.
-///
-/// Returns the label map to trace (the caller's map with the folded bands set
-/// to the first band's index) and the gradient for each folded band.
-pub fn fold(
+/// A pixel to measure by: its place and its colour.
+struct Sample {
+    x: f64,
+    y: f64,
+    c: [f64; 3],
+}
+
+/// The gradient that describes these pixels best: its error, the error of the
+/// flat colours, and the gradient.
+fn fit(
+    pixels: &[u32],
     labels: &[i32],
     palette: &[Rgba],
-    w: usize,
-    h: usize,
-) -> (Vec<i32>, HashMap<usize, Gradient>) {
-    let found = groups(labels, palette, w, h);
-    if found.is_empty() {
-        return (labels.to_vec(), HashMap::new());
-    }
-    let mut folded = labels.to_vec();
-    let mut gradients = HashMap::new();
-    for group in found {
-        let keep = group.labels[0] as i32;
-        for &inner in &group.labels[1..] {
-            for l in folded.iter_mut() {
-                if *l == inner as i32 {
-                    *l = keep;
-                }
-            }
+    source: &Image,
+) -> Option<(f64, f64, Gradient)> {
+    let (w, h) = (source.width, source.height);
+    // Only pixels inside the ramp count, not the soft ones at its edges.
+    let even = |i: usize| {
+        let (x, y) = (i % w, i / w);
+        let p = source.pixels[i];
+        p.a >= 250
+            && [(x > 0, 1, false), (x + 1 < w, 1, true), (y > 0, w, false), (y + 1 < h, w, true)]
+                .into_iter()
+                .filter(|s| s.0)
+                .all(|(_, d, up)| step(p, source.pixels[if up { i + d } else { i - d }]) <= SMOOTH)
+    };
+    let stride = (pixels.len() / 30_000).max(1);
+    let mut samples: Vec<Sample> = Vec::new();
+    let mut banded = 0.0;
+    for &i in pixels.iter().step_by(stride) {
+        let i = i as usize;
+        if even(i) {
+            let (p, q) = (source.pixels[i], palette[labels[i] as usize]);
+            let c = [p.r as f64, p.g as f64, p.b as f64];
+            banded += [q.r, q.g, q.b].iter().zip(c).map(|(&q, c)| (c - q as f64).powi(2)).sum::<f64>();
+            samples.push(Sample { x: (i % w) as f64 + 0.5, y: (i / w) as f64 + 0.5, c });
         }
-        gradients.insert(group.labels[0], group.gradient);
     }
-    (folded, gradients)
+    let tried = pixels.len() / stride;
+    if samples.len() * stride < MIN_AREA / 2 || samples.len() * 3 < tried {
+        return None;
+    }
+    let banded = (banded / (3 * samples.len()) as f64).sqrt();
+    let reach = |place: &dyn Fn(f64, f64) -> f64| {
+        pixels.iter().fold((f64::MAX, f64::MIN), |(lo, hi), &i| {
+            let t = place((i as usize % w) as f64 + 0.5, (i as usize / w) as f64 + 0.5);
+            (lo.min(t), hi.max(t))
+        })
+    };
+    let mut best: Option<(f64, Gradient)> = None;
+    if let Some((dx, dy)) = direction(&samples) {
+        let place = move |x: f64, y: f64| x * dx + y * dy;
+        let (lo, hi) = reach(&place);
+        let (error, stops) = profile(&samples, &place, lo, hi);
+        let n = samples.len() as f64;
+        let (mx, my) = samples.iter().fold((0.0, 0.0), |m, s| (m.0 + s.x / n, m.1 + s.y / n));
+        let at = |t: f64| (mx + (t - place(mx, my)) * dx, my + (t - place(mx, my)) * dy);
+        let ((x1, y1), (x2, y2)) = (at(lo), at(hi));
+        best = Some((error, Gradient { shape: Shape::Linear { x1, y1, x2, y2 }, stops }));
+    }
+    if let Some((cx, cy)) = centre(&samples) {
+        let place = move |x: f64, y: f64| (x - cx).hypot(y - cy);
+        let (_, r) = reach(&place);
+        let (error, stops) = profile(&samples, &place, 0.0, r);
+        // A straight ramp is also a circle of endless size; keep it simple.
+        if best.as_ref().map_or(true, |b| error < 0.8 * b.0) {
+            best = Some((error, Gradient { shape: Shape::Radial { cx, cy, r }, stops }));
+        }
+    }
+    let (error, gradient) = best?;
+    (gradient.stops.len() > 1).then_some((error, banded, gradient))
+}
+
+/// The slope of every channel over a set of pixels, summed up as a matrix of
+/// directions `[xx, xy, yy]`, and the middle of the set.
+fn slope<'a>(samples: impl Iterator<Item = &'a Sample> + Clone) -> Option<([f64; 3], (f64, f64))> {
+    let mut m = [0.0f64; 6];
+    let n = samples.clone().count() as f64;
+    if n < 12.0 {
+        return None;
+    }
+    for s in samples.clone() {
+        for (m, v) in m.iter_mut().zip([s.x, s.y, 0.0, s.c[0], s.c[1], s.c[2]]) {
+            *m += v / n;
+        }
+    }
+    let (mut xx, mut xy, mut yy) = (0.0, 0.0, 0.0);
+    let mut cov = [[0.0; 2]; 3];
+    for s in samples {
+        let (x, y) = (s.x - m[0], s.y - m[1]);
+        xx += x * x;
+        xy += x * y;
+        yy += y * y;
+        for k in 0..3 {
+            cov[k][0] += x * (s.c[k] - m[3 + k]);
+            cov[k][1] += y * (s.c[k] - m[3 + k]);
+        }
+    }
+    let det = xx * yy - xy * xy;
+    if det <= 1e-6 * (xx + yy).powi(2) {
+        return None;
+    }
+    let mut out = [0.0; 3];
+    for [cx, cy] in cov {
+        let (gx, gy) = ((cx * yy - cy * xy) / det, (cy * xx - cx * xy) / det);
+        out[0] += gx * gx;
+        out[1] += gx * gy;
+        out[2] += gy * gy;
+    }
+    Some((out, (m[0], m[1])))
+}
+
+/// The main direction of a slope matrix.
+fn main_axis([xx, xy, yy]: [f64; 3]) -> (f64, f64) {
+    let angle = 0.5 * (2.0 * xy).atan2(xx - yy);
+    (angle.cos(), angle.sin())
+}
+
+fn direction(samples: &[Sample]) -> Option<(f64, f64)> {
+    let (m, _) = slope(samples.iter())?;
+    (m[0] + m[2] > 1e-9).then(|| main_axis(m))
+}
+
+/// The point that all local slopes lead to or away from.
+fn centre(samples: &[Sample]) -> Option<(f64, f64)> {
+    let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+    for s in samples {
+        x0 = x0.min(s.x);
+        y0 = y0.min(s.y);
+        x1 = x1.max(s.x);
+        y1 = y1.max(s.y);
+    }
+    const CELLS: usize = 10;
+    let size = ((x1 - x0).max(y1 - y0) / CELLS as f64).max(1.0);
+    let mut cells: Vec<Vec<&Sample>> = (0..(CELLS + 1) * (CELLS + 1)).map(|_| Vec::new()).collect();
+    for s in samples {
+        let (cx, cy) = (((s.x - x0) / size) as usize, ((s.y - y0) / size) as usize);
+        cells[cy.min(CELLS) * (CELLS + 1) + cx.min(CELLS)].push(s);
+    }
+    // Each cell says: the centre lies on this line through me.
+    let (mut xx, mut xy, mut yy, mut bx, mut by) = (0.0, 0.0, 0.0, 0.0, 0.0);
+    for cell in &cells {
+        let Some((m, (x, y))) = slope(cell.iter().copied()) else { continue };
+        let strength = m[0] + m[2];
+        let (dx, dy) = main_axis(m);
+        let (nx, ny) = (-dy, dx);
+        let along = nx * x + ny * y;
+        xx += strength * nx * nx;
+        xy += strength * nx * ny;
+        yy += strength * ny * ny;
+        bx += strength * nx * along;
+        by += strength * ny * along;
+    }
+    let det = xx * yy - xy * xy;
+    // All lines in parallel: a straight ramp.
+    if det <= 1e-3 * (xx + yy).powi(2) {
+        return None;
+    }
+    Some(((bx * yy - by * xy) / det, (by * xx - bx * xy) / det))
+}
+
+/// The colours along the ramp, and how far the pixels are off them.
+fn profile(
+    samples: &[Sample],
+    place: &dyn Fn(f64, f64) -> f64,
+    lo: f64,
+    hi: f64,
+) -> (f64, Vec<(f64, Rgba)>) {
+    let span = (hi - lo).max(1e-9);
+    let mut bins = vec![[0.0f64; 5]; BINS];
+    let spot = |s: &Sample| ((place(s.x, s.y) - lo) / span).clamp(0.0, 1.0);
+    for s in samples {
+        let t = spot(s);
+        let b = &mut bins[((t * BINS as f64) as usize).min(BINS - 1)];
+        for (b, v) in b.iter_mut().zip([1.0, t, s.c[0], s.c[1], s.c[2]]) {
+            *b += v;
+        }
+    }
+    let mut points: Vec<[f64; 4]> = bins
+        .iter()
+        .filter(|b| b[0] > 0.0)
+        .map(|b| [b[1] / b[0], b[2] / b[0], b[3] / b[0], b[4] / b[0]])
+        .collect();
+    if points.len() < 2 {
+        return (f64::MAX, Vec::new());
+    }
+    // The colour goes on to the very ends at the pace of the last stretch.
+    let extend = |a: [f64; 4], b: [f64; 4], t: f64| {
+        let k = ((t - b[0]) / (b[0] - a[0])).clamp(0.0, 1.0);
+        [t, b[1] + (b[1] - a[1]) * k, b[2] + (b[2] - a[2]) * k, b[3] + (b[3] - a[3]) * k]
+    };
+    let first = extend(points[1], points[0], 0.0);
+    let last = extend(points[points.len() - 2], points[points.len() - 1], 1.0);
+    points.insert(0, first);
+    points.push(last);
+    let mut keep = vec![0, points.len() - 1];
+    thin_out(&points, 0, points.len() - 1, &mut keep);
+    keep.sort_unstable();
+    let byte = |v: f64| v.round().clamp(0.0, 255.0) as u8;
+    let mut stops: Vec<(f64, Rgba)> = Vec::new();
+    for i in keep {
+        let p = points[i];
+        if stops.last().map_or(true, |s| p[0] > s.0 + 1e-4) {
+            stops.push((p[0], Rgba::new(byte(p[1]), byte(p[2]), byte(p[3]), 255)));
+        }
+    }
+    if let Some(s) = stops.last_mut() {
+        s.0 = 1.0;
+    }
+    let ramp = Gradient { shape: Shape::Radial { cx: 0.0, cy: 0.0, r: 1.0 }, stops };
+    let off: f64 = samples
+        .iter()
+        .map(|s| {
+            let c = ramp.at(spot(s));
+            [c.r, c.g, c.b].iter().zip(s.c).map(|(&a, b)| (a as f64 - b).powi(2)).sum::<f64>()
+        })
+        .sum();
+    ((off / (3 * samples.len()) as f64).sqrt(), ramp.stops)
+}
+
+/// Keep the points the straight lines between the others miss.
+fn thin_out(points: &[[f64; 4]], a: usize, b: usize, keep: &mut Vec<usize>) {
+    if b <= a + 1 {
+        return;
+    }
+    let (p, q) = (points[a], points[b]);
+    let mut worst = (1.5, None);
+    for i in a + 1..b {
+        let k = (points[i][0] - p[0]) / (q[0] - p[0]).max(1e-9);
+        let off = (1..4).map(|c| (points[i][c] - p[c] - (q[c] - p[c]) * k).abs()).fold(0.0, f64::max);
+        if off > worst.0 {
+            worst = (off, Some(i));
+        }
+    }
+    if let Some(i) = worst.1 {
+        keep.push(i);
+        thin_out(points, a, i, keep);
+        thin_out(points, i, b, keep);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Nested discs: a three-step ramp from the middle out.
-    fn ramp(w: usize, h: usize, radii: [f64; 3]) -> (Vec<i32>, Vec<Rgba>) {
-        let (cx, cy) = (w as f64 / 2.0, h as f64 / 2.0);
-        let palette = vec![
-            Rgba::new(60, 60, 60, 255),
-            Rgba::new(80, 80, 80, 255),
-            Rgba::new(100, 100, 100, 255),
-        ];
-        let mut labels = vec![-1i32; w * h];
-        for y in 0..h {
-            for x in 0..w {
-                let d = ((x as f64 + 0.5 - cx).powi(2) + (y as f64 + 0.5 - cy).powi(2)).sqrt();
-                if d <= radii[2] {
-                    labels[y * w + x] = 2;
-                } else if d <= radii[1] {
-                    labels[y * w + x] = 1;
-                } else if d <= radii[0] {
-                    labels[y * w + x] = 0;
+    /// A picture from a function, cut into `n` bands by its brightness.
+    fn bands(w: usize, h: usize, n: usize, of: impl Fn(f64, f64) -> Option<f64>) -> (Image, Vec<i32>, Vec<Rgba>) {
+        let colour = |t: f64| {
+            let mix = |a: f64, b: f64| (a + (b - a) * t).round() as u8;
+            Rgba::new(mix(250.0, 40.0), mix(90.0, 60.0), mix(60.0, 200.0), 255)
+        };
+        let mut img = Image::blank(w, h);
+        let mut labels = vec![0; w * h];
+        for i in 0..w * h {
+            match of((i % w) as f64 + 0.5, (i / w) as f64 + 0.5) {
+                Some(t) => {
+                    img.pixels[i] = colour(t);
+                    labels[i] = ((t * n as f64) as i32).min(n as i32 - 1);
+                }
+                None => {
+                    img.pixels[i] = Rgba::new(255, 255, 255, 255);
+                    labels[i] = n as i32;
                 }
             }
         }
-        (labels, palette)
+        let mut palette: Vec<Rgba> = (0..n).map(|i| colour((i as f64 + 0.5) / n as f64)).collect();
+        palette.push(Rgba::new(255, 255, 255, 255));
+        (img, labels, palette)
     }
 
-    /// Three vertical bands of one ramp, side by side.
-    fn stripes(w: usize, h: usize) -> (Vec<i32>, Vec<Rgba>) {
-        let palette = vec![
-            Rgba::new(60, 60, 60, 255),
-            Rgba::new(72, 72, 72, 255),
-            Rgba::new(84, 84, 84, 255),
-        ];
-        let mut labels = vec![-1i32; w * h];
-        for y in 0..h {
-            for x in 0..w {
-                labels[y * w + x] = (x * 3 / w) as i32;
-            }
+    #[test]
+    fn a_slanted_ramp_becomes_one_linear_gradient() {
+        let (img, labels, palette) = bands(120, 90, 5, |x, y| Some((x + y) / 210.0));
+        let s = shade(&labels, &palette, &img).expect("a ramp");
+        assert!(s.labels.iter().all(|&l| l == s.labels[0]), "one area");
+        assert!(s.gradients.len() == 1 && s.patch.iter().all(|&p| p == 1));
+        let g = &s.gradients[0];
+        let Shape::Linear { x1, y1, x2, y2 } = g.shape else { panic!("{g:?}") };
+        let (dx, dy) = (x2 - x1, y2 - y1);
+        assert!((dx / dy - 1.0).abs() < 0.02, "45 degrees: {dx} {dy}");
+        let off = |a: Rgba, b: Rgba| step(a, b);
+        for i in [0, 119, 5000, 120 * 90 - 1] {
+            let (x, y) = ((i % 120) as f64 + 0.5, (i / 120) as f64 + 0.5);
+            let t = ((x - x1) * dx + (y - y1) * dy) / (dx * dx + dy * dy);
+            assert!(off(g.at(t), img.pixels[i]) <= 3, "{:?} {:?}", g.at(t), img.pixels[i]);
         }
-        (labels, palette)
     }
 
     #[test]
-    fn three_nested_shades_become_one_radial_gradient() {
-        let (labels, palette) = ramp(64, 64, [30.0, 20.0, 10.0]);
-        let found = groups(&labels, &palette, 64, 64);
-        assert_eq!(found.len(), 1, "{found:?}");
-        let group = &found[0];
-        let g = &group.gradient;
-        match g.shape {
-            Shape::Radial { cx, cy, r } => {
-                assert!((cx - 32.0).abs() < 2.0 && (cy - 32.0).abs() < 2.0);
-                assert!(r > 10.0);
-            }
-            _ => panic!("nested bands are radial: {:?}", g.shape),
+    fn a_glow_on_white_becomes_a_radial_gradient_around_its_middle() {
+        let (img, labels, palette) = bands(120, 120, 4, |x, y| {
+            let r = (x - 70.0).hypot(y - 55.0);
+            (r < 45.0).then_some(r / 45.0)
+        });
+        let s = shade(&labels, &palette, &img).expect("a ramp");
+        assert_eq!(s.gradients.len(), 1);
+        let g = &s.gradients[0];
+        let Shape::Radial { cx, cy, r } = g.shape else { panic!("{g:?}") };
+        assert!((cx - 70.0).abs() < 1.0 && (cy - 55.0).abs() < 1.0 && (r - 45.0).abs() < 1.5, "{g:?}");
+        assert_eq!((s.labels[0], s.patch[0]), (4, 0), "the white stays");
+    }
+
+    #[test]
+    fn even_bands_stay_as_they_were_drawn() {
+        let (mut img, labels, palette) = bands(120, 90, 5, |x, _| Some(x / 120.0));
+        for (p, &l) in img.pixels.iter_mut().zip(&labels) {
+            *p = palette[l as usize];
         }
-        assert_eq!(g.stops.len(), 3);
-        assert_eq!(g.stops.first().unwrap().0, 0.0);
-        assert_eq!(g.stops.last().unwrap().0, 1.0);
-        // The middle is the innermost colour, the edge the outermost.
-        assert_eq!(g.at(0.0), palette[2]);
-        assert_eq!(g.at(1.0), palette[0]);
-        let mid = g.at(0.5);
-        assert!(mid.r > 60 && mid.r < 100, "a mix in the middle: {:?}", mid);
+        assert!(shade(&labels, &palette, &img).is_none());
     }
 
     #[test]
-    fn three_bands_in_a_row_become_one_linear_gradient() {
-        let (labels, palette) = stripes(96, 32);
-        let found = groups(&labels, &palette, 96, 32);
-        assert_eq!(found.len(), 1, "{found:?}");
-        let g = &found[0].gradient;
-        match g.shape {
-            Shape::Linear { x1, x2, .. } => {
-                assert!(x1 < x2, "the ramp runs left to right: {x1} -> {x2}");
-            }
-            _ => panic!("bands in a row are linear: {:?}", g.shape),
-        }
-        // Dark on the left, light on the right.
-        assert!(g.at(0.0).r < g.at(1.0).r, "{:?}", g.stops);
+    fn a_changed_colour_is_not_folded_back() {
+        let (img, labels, mut palette) = bands(120, 90, 2, |x, _| Some(x / 120.0));
+        assert!(shade(&labels, &palette, &img).is_some());
+        palette[0] = Rgba::new(0, 200, 0, 255);
+        let s = shade(&labels, &palette, &img).expect("the other half is still shaded");
+        assert_eq!((s.patch[0], s.patch[119]), (0, 1));
     }
 
     #[test]
-    fn two_shades_are_never_folded() {
-        let (mut labels, palette) = ramp(64, 64, [30.0, 20.0, 10.0]);
-        for l in labels.iter_mut() {
-            if *l == 2 {
-                *l = 1;
-            }
-        }
-        assert!(groups(&labels, &palette, 64, 64).is_empty());
-    }
-
-    #[test]
-    fn a_sharp_step_is_not_a_ramp() {
-        let (labels, mut palette) = ramp(64, 64, [30.0, 20.0, 10.0]);
-        palette[1] = Rgba::new(255, 0, 0, 255);
-        assert!(groups(&labels, &palette, 64, 64).is_empty());
-    }
-
-    #[test]
-    fn blocks_of_the_same_size_are_not_a_ramp() {
-        // A checkerboard of three shades: each touches the others, but no line
-        // through them describes the picture.
-        let (w, h) = (48, 48);
-        let palette = vec![
-            Rgba::new(60, 60, 60, 255),
-            Rgba::new(72, 72, 72, 255),
-            Rgba::new(84, 84, 84, 255),
-        ];
-        let mut labels = vec![-1i32; w * h];
-        for y in 0..h {
-            for x in 0..w {
-                labels[y * w + x] = ((x / 16) % 3) as i32;
-            }
-        }
-        // The three stripes here are equal in area, so the nesting test fails,
-        // but they do lie on a line - that one is a legitimate linear ramp.
-        let found = groups(&labels, &palette, w, h);
-        assert!(found.len() <= 1, "one ramp, not several: {found:?}");
-
-        // The same shades as a 2x2 arrangement are not a ramp.
-        let mut scattered = vec![-1i32; w * h];
-        for y in 0..h {
-            for x in 0..w {
-                scattered[y * w + x] = (((x / 16) + (y / 16) * 2) % 3) as i32;
-            }
-        }
-        assert!(
-            groups(&scattered, &palette, w, h).is_empty(),
-            "shades that are not in a row must not fold"
-        );
-    }
-
-    #[test]
-    fn folding_leaves_one_label_and_a_gradient() {
-        let (labels, palette) = ramp(64, 64, [30.0, 20.0, 10.0]);
-        let (folded, gradients) = fold(&labels, &palette, 64, 64);
-        assert_eq!(gradients.len(), 1);
-        assert!(gradients.contains_key(&0));
-        assert!(
-            folded.iter().all(|&l| l == 0 || l == -1),
-            "every band became the first one"
-        );
-        assert_eq!(
-            folded.iter().filter(|&&l| l == 0).count(),
-            labels.iter().filter(|&&l| l >= 0).count(),
-            "no pixel was lost"
-        );
-    }
-
-    #[test]
-    fn a_flat_map_changes_nothing() {
-        let (_, palette) = ramp(64, 64, [30.0, 20.0, 10.0]);
-        let flat = vec![0i32; 64 * 64];
-        let (folded, gradients) = fold(&flat, &palette, 64, 64);
-        assert!(gradients.is_empty());
-        assert_eq!(folded, flat);
+    fn two_ramps_get_two_gradients() {
+        let (img, labels, palette) = bands(200, 60, 4, |x, y| match x {
+            x if x < 90.0 => Some(x / 90.0),
+            x if x > 110.0 => Some(y / 60.0),
+            _ => None,
+        });
+        let s = shade(&labels, &palette, &img).expect("ramps");
+        assert_eq!(s.gradients.len(), 2);
+        assert_ne!(s.patch[0], s.patch[199]);
+        assert_eq!((s.labels[100], s.patch[100]), (4, 0));
     }
 }

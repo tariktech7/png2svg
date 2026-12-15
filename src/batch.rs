@@ -83,7 +83,7 @@ fn convert(job: &Job, cfg: &Config) -> Result<usize, String> {
     crate::pipeline::timing("decode", started);
     let r = crate::pipeline::reduce(&img, cfg);
     let title = format!("generated locally by png2svg {}", crate::cli::VERSION);
-    let (document, _layers) = crate::pipeline::render(&r.q, &r.cfg, Some(&title));
+    let (document, _layers) = crate::pipeline::render(&r, Some(&title));
     std::fs::write(&job.output, document.as_bytes())
         .map_err(|e| format!("Cannot write {}: {}", job.output.display(), e))?;
     Ok(document.len())

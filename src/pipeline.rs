@@ -1,14 +1,14 @@
 //! Shared conversion pipeline: quantised labels -> SVG layers -> document.
 //!
-//! Both the batch converter (`png2svg file.png`) and the interactive editor
-//! (`png2svg serve file.png`) go through here, so the editor's live preview
-//! can never drift from what the command line would write.
+//! The command line, the batch window and the editor all go through here, so
+//! what the editor shows can never drift from what the command line writes.
 
 use crate::cli::{Config, FitMode};
 use crate::curve;
-use crate::image::Rgba;
+use crate::image::{Image, Rgba};
+use crate::outline::{self, Graph};
 use crate::quantize::Quantized;
-use crate::svg::{self, Layer, Options as SvgOptions};
+use crate::svg::{self, Layer, Options as SvgOptions, Ring};
 
 /// Resample the source and rescale the pixel-based tolerances to match.
 ///
@@ -38,13 +38,13 @@ pub fn timing(label: &str, started: std::time::Instant) {
 /// coordinates in it.
 pub const TRACE_PIXEL_BUDGET: usize = 24_000_000;
 
-pub fn prepare(img: &crate::image::Image, cfg: &Config) -> (crate::image::Image, Config) {
+pub fn prepare(img: &Image, cfg: &Config) -> (Image, Config) {
     let mut out = img.clone();
 
-    // Denoise first: it works in source pixels, and doing it before the
-    // resample means the blur radius does not depend on the upscale factor.
+    // Smooth first: it works in source pixels, and doing it before the
+    // resample means the reach does not depend on the upscale factor.
     if cfg.denoise > 0.0 {
-        out = crate::resample::blur(&out, cfg.denoise);
+        out = crate::resample::smooth(&out, cfg.denoise);
     }
 
     // Fit the budget before anything is doubled: a big picture must not turn
@@ -65,6 +65,9 @@ pub struct Reduced {
     /// The settings, scaled to the size the picture is traced at.
     pub cfg: Config,
     pub q: Quantized,
+    /// The pixels the colours were reduced from. The borders are measured in
+    /// them.
+    pub source: Image,
     /// What `--auto` decided, when it was asked.
     pub plan: Option<crate::auto::Plan>,
     /// The settings in pixels of the picture that came in, for the report.
@@ -74,7 +77,7 @@ pub struct Reduced {
 /// Pick the settings, prepare the pixels, reduce the colours and drop the
 /// background. The command line, `--check` and the batch window all come
 /// through here, so they cannot disagree about what a setting does.
-pub fn reduce(img: &crate::image::Image, cfg: &Config) -> Reduced {
+pub fn reduce(img: &Image, cfg: &Config) -> Reduced {
     let (chosen, plan) = crate::auto::configure(img, cfg);
     let started = std::time::Instant::now();
     let (source, cfg) = prepare(img, &chosen);
@@ -87,7 +90,7 @@ pub fn reduce(img: &crate::image::Image, cfg: &Config) -> Reduced {
     if cfg.remove_background {
         crate::quantize::clear_border_components(&mut q.labels, q.width, q.height);
     }
-    Reduced { cfg, q, plan, chosen }
+    Reduced { cfg, q, source, plan, chosen }
 }
 
 /// How to get from a picture size to a trace size: the upscale factor that
@@ -127,10 +130,7 @@ pub fn scale_cfg_by(cfg: &Config, factor: f64) -> Config {
         // The viewBox grows by f; dividing the output scale keeps the physical
         // size (and the `width`/`height` attributes) exactly where they were.
         c.scale /= ff;
-        c.length_threshold *= ff;
         c.fit_error *= ff;
-        // The merge test runs in trace pixels, like the fit itself.
-        c.simplify *= ff;
         // `seam_cover` stays as it is: it is a width in the written document,
         // which keeps the source size whatever the trace factor is.
         c.tolerance *= ff;
@@ -164,108 +164,232 @@ pub struct Geometry {
     pub excluded: usize,
 }
 
-/// Trace one mask per palette entry into SVG layers, straight from a label map.
+/// The outlines of a label map, kept between renders.
 ///
-/// The editor edits the label map in place and renders through here, so it
-/// never has to clone it.
+/// Finding and measuring the borders is the part that looks at every pixel. It
+/// does not depend on the curve settings, so a drag on a slider only pays for
+/// the fit.
+#[derive(Default)]
+pub struct Outlines {
+    key: Option<(u64, bool, u64, usize)>,
+    graph: Option<Graph>,
+    gradients: Vec<crate::gradient::Gradient>,
+    /// The outlines of every colour, as arcs of the graph.
+    rings: Vec<Vec<Vec<(usize, bool)>>>,
+    /// The gradient that fills each of them, counted from 1. 0 is none.
+    patches: Vec<Vec<u32>>,
+    /// Which of them are holes that are painted over completely.
+    buried: Vec<Vec<usize>>,
+    builds: usize,
+}
+
+impl Outlines {
+    /// Forget everything, e.g. when the picture is replaced.
+    pub fn clear(&mut self) {
+        self.key = None;
+        self.graph = None;
+    }
+
+    #[cfg(test)]
+    fn builds(&self) -> usize {
+        self.builds
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn refresh(
+        &mut self,
+        labels: &[i32],
+        palette: &[Rgba],
+        w: usize,
+        h: usize,
+        source: Option<&Image>,
+        cfg: &Config,
+        version: u64,
+    ) {
+        let key = (version, cfg.gradients, cfg.min_area.to_bits(), palette.len());
+        if self.key == Some(key) && self.graph.is_some() {
+            return;
+        }
+        let started = std::time::Instant::now();
+        // A picture of another size cannot say anything about this map.
+        let source = source.filter(|s| (s.width, s.height) == (w, h));
+        let clean = outline::absorb_small(labels, palette, source, w, h, cfg.min_area);
+        let labels = clean.as_deref().unwrap_or(labels);
+        let shading = source.filter(|_| cfg.gradients).and_then(|s| crate::gradient::shade(labels, palette, s));
+        let labels = shading.as_ref().map_or(labels, |s| &s.labels);
+        let graph = Graph::new(labels, palette, w, h, source);
+        let rings = graph.rings(palette.len());
+        let solid = |l: i32| l >= 0 && palette.get(l as usize).map_or(false, |c| c.a == 255);
+        self.buried = rings
+            .iter()
+            .enumerate()
+            .map(|(colour, rings)| {
+                let hidden = |ring: &Vec<(usize, bool)>| {
+                    let [(arc, reversed)] = ring[..] else { return false };
+                    let (other, _) = graph.sides(arc, reversed);
+                    other > colour as i32
+                        && solid(other)
+                        && graph.lowest_inside(arc, labels).map_or(false, |l| l > colour as i32)
+                };
+                (0..rings.len()).filter(|&i| solid(colour as i32) && hidden(&rings[i])).collect()
+            })
+            .collect();
+        let patch = |ring: &Vec<(usize, bool)>| {
+            let spot = ring.first().and_then(|a| graph.beside(a.0, a.1));
+            shading.as_ref().zip(spot).map_or(0, |(s, i)| s.patch[i])
+        };
+        self.patches = rings.iter().map(|r| r.iter().map(patch).collect()).collect();
+        self.rings = rings;
+        self.graph = Some(graph);
+        self.gradients = shading.map_or(Vec::new(), |s| s.gradients);
+        self.key = Some(key);
+        self.builds += 1;
+        timing("outlines", started);
+    }
+
+    fn layers(&self, palette: &[Rgba], cfg: &Config) -> Vec<Layer> {
+        let Some(graph) = &self.graph else { return Vec::new() };
+        let started = std::time::Instant::now();
+        let fit = cfg.fit_params();
+        let layers = match cfg.fit {
+            FitMode::Spline => {
+                let arcs = graph.smooth(&fit);
+                self.assemble(graph, palette, |r| Ring::Cubic(outline::join_cubics(r, &arcs)))
+            }
+            FitMode::Polygon => {
+                let arcs = graph.polygons(cfg.tolerance, fit.corner);
+                self.assemble(graph, palette, |r| Ring::Polygon(outline::join_points(r, &arcs)))
+            }
+        };
+        timing("curves", started);
+        layers
+    }
+
+    fn assemble(
+        &self,
+        graph: &Graph,
+        palette: &[Rgba],
+        join: impl Fn(&[(usize, bool)]) -> Ring,
+    ) -> Vec<Layer> {
+        let usable = |r: &Ring| match r {
+            Ring::Cubic(c) => c.len() > 1,
+            Ring::Polygon(p) => p.len() > 2,
+        };
+        let solid = |l: i32| l >= 0 && palette[l as usize].a == 255;
+        let mut layers = Vec::new();
+        for (colour, rings) in self.rings.iter().enumerate() {
+            let mut layer = Layer {
+                color: palette[colour],
+                shades: Vec::new(),
+                rings: Vec::with_capacity(rings.len()),
+                seams: Vec::new(),
+                buried: Vec::new(),
+            };
+            let mut shade_of: std::collections::HashMap<u32, usize> = Default::default();
+            for (i, ring) in rings.iter().enumerate() {
+                let joined = join(ring);
+                if !usable(&joined) {
+                    continue;
+                }
+                let seams = layer.seams.len();
+                if self.buried[colour].binary_search(&i).is_ok() {
+                    layer.buried.push(layer.rings.len());
+                } else if solid(colour as i32) {
+                    // Every stretch along an area that is painted later.
+                    let later = |a: &(usize, bool)| {
+                        let (other, _) = graph.sides(a.0, a.1);
+                        other > colour as i32 && solid(other)
+                    };
+                    for stretch in ring.split(|a| !later(a)).filter(|s| !s.is_empty()) {
+                        layer.seams.push(open_ended(stretch, &join));
+                    }
+                }
+                let patch = self.patches[colour][i];
+                if patch > 0 {
+                    let shades = &mut layer.shades;
+                    let at = *shade_of.entry(patch).or_insert_with(|| {
+                        let gradient = self.gradients[patch as usize - 1].clone();
+                        shades.push(svg::Shade { gradient, rings: Vec::new(), seams: Vec::new() });
+                        shades.len() - 1
+                    });
+                    layer.shades[at].rings.push(layer.rings.len());
+                    layer.shades[at].seams.extend(seams..layer.seams.len());
+                }
+                layer.rings.push(joined);
+            }
+            if !layer.rings.is_empty() {
+                layers.push(layer);
+            }
+        }
+        layers
+    }
+}
+
+/// A stretch of border that is not closed.
+fn open_ended(stretch: &[(usize, bool)], join: impl Fn(&[(usize, bool)]) -> Ring) -> Ring {
+    match join(stretch) {
+        // A polygon ring leaves its last point out, because it is its first one
+        // again. The reversed stretch starts with it.
+        Ring::Polygon(mut p) => {
+            if let Some(&(arc, reversed)) = stretch.last() {
+                if let Ring::Polygon(back) = join(&[(arc, !reversed)]) {
+                    p.extend(back.first());
+                }
+            }
+            Ring::Polygon(p)
+        }
+        ring => ring,
+    }
+}
+
+/// The label map as SVG layers, in paint order.
+///
+/// `source` is the picture the labels came from, at the same size. With it the
+/// borders are placed to a fraction of a pixel; without it they follow the
+/// pixel grid.
 pub fn build_layers_from(
     labels: &[i32],
     palette: &[Rgba],
     w: usize,
     h: usize,
+    source: Option<&Image>,
     cfg: &Config,
 ) -> Vec<Layer> {
-    let (labels, gradients) = gradient_labels(labels, palette, w, h, cfg);
-    let mut buckets: Vec<Vec<u32>> = vec![Vec::new(); palette.len()];
-    for (i, &l) in labels.iter().enumerate() {
-        if l >= 0 && (l as usize) < buckets.len() {
-            buckets[l as usize].push(i as u32);
-        }
-    }
-
-    let fit = cfg.fit_params();
-    let started_trace = std::time::Instant::now();
-
-    // Every colour is its own mask, so every colour is its own thread: a photo
-    // has sixteen of them and the trace is the slowest step in the program.
-    // The results keep palette order, so the document is the same as the one a
-    // single thread produces.
-    let mut slots: Vec<Option<Layer>> = (0..palette.len()).map(|_| None).collect();
-    let threads = crate::parallel::threads().min(palette.len().max(1));
-    let band = (palette.len() + threads - 1) / threads.max(1);
-    std::thread::scope(|scope| {
-        for (band_index, part) in slots.chunks_mut(band.max(1)).enumerate() {
-            let buckets = &buckets;
-            let gradients = &gradients;
-            let fit = &fit;
-            let cfg = cfg;
-            scope.spawn(move || {
-                for (k, slot) in part.iter_mut().enumerate() {
-                    let pi = band_index * band + k;
-                    if buckets[pi].is_empty() {
-                        continue;
-                    }
-                    let mut mask = vec![false; w * h];
-                    for &i in &buckets[pi] {
-                        mask[i as usize] = true;
-                    }
-                    let rings: Vec<svg::Ring> = match cfg.fit {
-                        FitMode::Spline => {
-                            crate::trace::trace_mask_spline(&mask, w, h, fit, cfg.min_area)
-                                .into_iter()
-                                .map(svg::Ring::Cubic)
-                                .collect()
-                        }
-                        FitMode::Polygon => {
-                            crate::trace::trace_mask(&mask, w, h, cfg.tolerance, cfg.smooth, cfg.min_area)
-                                .into_iter()
-                                .map(svg::Ring::Polygon)
-                                .collect()
-                        }
-                    };
-                    if rings.is_empty() {
-                        continue;
-                    }
-                    *slot = Some(Layer {
-                        color: palette[pi],
-                        gradient: gradients.get(&pi).cloned(),
-                        rings,
-                    });
-                }
-            });
-        }
-    });
-    let mut layers: Vec<Layer> = slots.into_iter().flatten().collect();
-    timing("trace", started_trace);
-    let started = std::time::Instant::now();
-    simplify_layers(&mut layers, cfg.simplify);
-    timing("simplify", started);
-    layers
+    build_layers_cached(labels, palette, w, h, source, cfg, 0, &mut Outlines::default())
 }
 
-/// The label map to trace, and the gradient for each band the ramp fold
-/// created.
-///
-/// An unmodified map is borrowed, not copied: the fold only exists when the
-/// user asked for gradients and the picture actually has ramps.
-fn gradient_labels<'a>(
-    labels: &'a [i32],
+/// As [`build_layers_from`], with the outlines kept in `cache`. `version`
+/// identifies the label map and has to change whenever the labels do.
+#[allow(clippy::too_many_arguments)]
+pub fn build_layers_cached(
+    labels: &[i32],
     palette: &[Rgba],
     w: usize,
     h: usize,
+    source: Option<&Image>,
     cfg: &Config,
-) -> (
-    std::borrow::Cow<'a, [i32]>,
-    std::collections::HashMap<usize, crate::gradient::Gradient>,
-) {
-    if !cfg.gradients {
-        return (
-            std::borrow::Cow::Borrowed(labels),
-            std::collections::HashMap::new(),
-        );
-    }
-    let (folded, gradients) = crate::gradient::fold(labels, palette, w, h);
-    (std::borrow::Cow::Owned(folded), gradients)
+    version: u64,
+    cache: &mut Outlines,
+) -> Vec<Layer> {
+    cache.refresh(labels, palette, w, h, source, cfg, version);
+    cache.layers(palette, cfg)
+}
+
+/// The outline of everything that is not transparent. It shares its curves with
+/// the colour layers, so a wall of one lies exactly on a wall of the other.
+pub fn silhouette(
+    labels: &[i32],
+    palette: &[Rgba],
+    w: usize,
+    h: usize,
+    source: Option<&Image>,
+    cfg: &Config,
+) -> Vec<Ring> {
+    let mut cache = Outlines::default();
+    cache.refresh(labels, palette, w, h, source, cfg, 0);
+    let Some(graph) = &cache.graph else { return Vec::new() };
+    let arcs = graph.smooth(&cfg.fit_params());
+    graph.silhouette().iter().map(|r| Ring::Cubic(outline::join_cubics(r, &arcs))).collect()
 }
 
 /// Ring and segment counts for the report: `(rings, segments)` where a segment
@@ -404,24 +528,18 @@ pub fn analyse(layers: &[Layer], w: usize, h: usize) -> Geometry {
 }
 
 /// Render the whole document and return it together with its layers.
-pub fn render(q: &Quantized, cfg: &Config, title: Option<&str>) -> (String, Vec<Layer>) {
-    render_from(&q.labels, &q.palette, q.width, q.height, cfg, title)
+pub fn render(r: &Reduced, title: Option<&str>) -> (String, Vec<Layer>) {
+    let (q, cfg) = (&r.q, &r.cfg);
+    let layers = build_layers_from(&q.labels, &q.palette, q.width, q.height, Some(&r.source), cfg);
+    (document(&layers, q.width, q.height, cfg, title), layers)
 }
 
-/// As [`render`], but straight from a label map.
-pub fn render_from(
-    labels: &[i32],
-    palette: &[Rgba],
-    w: usize,
-    h: usize,
-    cfg: &Config,
-    title: Option<&str>,
-) -> (String, Vec<Layer>) {
-    let layers = build_layers_from(labels, palette, w, h, cfg);
+/// Write layers as an SVG document.
+pub fn document(layers: &[Layer], w: usize, h: usize, cfg: &Config, title: Option<&str>) -> String {
     let started = std::time::Instant::now();
-    let document = svg::render(&layers, &svg_options(cfg, w, h), title);
+    let document = svg::render(layers, &svg_options(cfg, w, h), title);
     timing("svg", started);
-    (document, layers)
+    document
 }
 
 /// The SVG writer options for a configuration. One place, so the cached and the
@@ -439,236 +557,11 @@ fn svg_options(cfg: &Config, w: usize, h: usize) -> SvgOptions {
     }
 }
 
-/// Drop curves a single one can replace, within `cfg.simplify`.
-///
-/// Both layer builders go through here, so the cached path and the plain one
-/// produce the same chain. Polygon rings are left alone: their simplification
-/// is `--tolerance`, and a Douglas-Peucker pass over a closed polygon is a
-/// different job.
-pub fn simplify_layers(layers: &mut [Layer], tolerance: f64) {
-    if tolerance <= 0.0 {
-        return;
-    }
-    for layer in layers.iter_mut() {
-        for ring in layer.rings.iter_mut() {
-            if let svg::Ring::Cubic(chain) = ring {
-                *chain = crate::curve::simplify_chain(chain, tolerance);
-            }
-        }
-    }
-}
-
-/// The staircase outlines of a label map, kept between renders.
-///
-/// `trace_rings` walks the whole image once per colour, and that is why a drag
-/// on a slider used to stutter: every frame paid colours × pixels again. The
-/// outlines do not depend on the curve settings at all, so they are cached, and
-/// a re-render only fits them again — a cost that follows the outline length,
-/// not the picture.
-#[derive(Default)]
-pub struct RingCache {
-    /// `(label-map version, palette length, gradients)`. The version comes from
-    /// the editor and moves whenever the label map is rebuilt; the flag is
-    /// there because folding a ramp changes the map the outlines come from.
-    key: Option<(u64, usize, bool)>,
-    rings: Vec<(usize, Vec<Vec<crate::trace::Point>>)>,
-    scans: usize,
-}
-
-impl RingCache {
-    /// How many full mask scans this cache has paid for. A re-render that only
-    /// changes the curves must not add any; the tests read this.
-    #[allow(dead_code)]
-    pub fn scans(&self) -> usize {
-        self.scans
-    }
-
-    /// Forget the outlines, e.g. when the picture is replaced.
-    pub fn clear(&mut self) {
-        self.key = None;
-        self.rings.clear();
-    }
-}
-
-/// As [`build_layers_from`], but the outlines are kept in `cache`.
-///
-/// `version` identifies the label map: pass a value that changes whenever the
-/// labels change (the editor's `version`), and keep it the same while only the
-/// curve settings move.
-pub fn build_layers_cached(
-    labels: &[i32],
-    palette: &[Rgba],
-    w: usize,
-    h: usize,
-    cfg: &Config,
-    version: u64,
-    cache: &mut RingCache,
-) -> Vec<Layer> {
-    let started = std::time::Instant::now();
-    let key = (version, palette.len(), cfg.gradients);
-    let (labels, gradients) = gradient_labels(labels, palette, w, h, cfg);
-    if cache.key != Some(key) {
-        cache.clear();
-        cache.scans = 0;
-        let mut buckets: Vec<Vec<u32>> = vec![Vec::new(); palette.len()];
-        for (i, &l) in labels.iter().enumerate() {
-            if l >= 0 && (l as usize) < buckets.len() {
-                buckets[l as usize].push(i as u32);
-            }
-        }
-        // One colour per thread, in palette order, so a photo does not walk
-        // sixteen full pictures one after the other on a single core.
-        let threads = crate::parallel::threads().min(buckets.len().max(1));
-        let band = (buckets.len() + threads - 1) / threads.max(1);
-        let mut slots: Vec<Option<(usize, Vec<Vec<crate::trace::Point>>)>> =
-            (0..buckets.len()).map(|_| None).collect();
-        cache.scans = buckets.iter().filter(|b| !b.is_empty()).count();
-        std::thread::scope(|scope| {
-            for (band_index, part) in slots.chunks_mut(band.max(1)).enumerate() {
-                let buckets = &buckets;
-                scope.spawn(move || {
-                    for (k, slot) in part.iter_mut().enumerate() {
-                        let pi = band_index * band + k;
-                        let pixels = &buckets[pi];
-                        if pixels.is_empty() {
-                            continue;
-                        }
-                        let mut mask = vec![false; w * h];
-                        for &i in pixels {
-                            mask[i as usize] = true;
-                        }
-                        // No `min_area` here: it is a slider, so the filter runs
-                        // on every render - over the rings, not over the picture.
-                        let rings = crate::trace::trace_rings(&mask, w, h, 0.0);
-                        if !rings.is_empty() {
-                            *slot = Some((pi, rings));
-                        }
-                    }
-                });
-            }
-        });
-        cache.rings = slots.into_iter().flatten().collect();
-        cache.key = Some(key);
-    }
-
-    let fit = cfg.fit_params();
-    // Fitting is per colour too, so it goes out to the cores in the same way.
-    let threads = crate::parallel::threads().min(cache.rings.len().max(1));
-    let band = (cache.rings.len() + threads - 1) / threads.max(1);
-    let mut slots: Vec<Option<Layer>> = (0..cache.rings.len()).map(|_| None).collect();
-    let cached = &cache.rings;
-    std::thread::scope(|scope| {
-        for (band_index, part) in slots.chunks_mut(band.max(1)).enumerate() {
-            let fit = &fit;
-            let gradients = &gradients;
-            scope.spawn(move || {
-                for (k, slot) in part.iter_mut().enumerate() {
-                    let (pi, rings) = &cached[band_index * band + k];
-                    let kept: Vec<Vec<crate::trace::Point>> = rings
-                        .iter()
-                        .filter(|r| crate::trace::keep_ring(r, cfg.min_area))
-                        .cloned()
-                        .collect();
-                    if kept.is_empty() {
-                        continue;
-                    }
-                    let out: Vec<svg::Ring> = match cfg.fit {
-                        FitMode::Spline => crate::trace::fit_rings_spline(kept, fit)
-                            .into_iter()
-                            .map(svg::Ring::Cubic)
-                            .collect(),
-                        FitMode::Polygon => {
-                            crate::trace::polygonize_rings(kept, cfg.tolerance, cfg.smooth)
-                                .into_iter()
-                                .map(svg::Ring::Polygon)
-                                .collect()
-                        }
-                    };
-                    if out.is_empty() {
-                        continue;
-                    }
-                    *slot = Some(Layer {
-                        color: palette[*pi],
-                        gradient: gradients.get(pi).cloned(),
-                        rings: out,
-                    });
-                }
-            });
-        }
-    });
-    let mut layers: Vec<Layer> = slots.into_iter().flatten().collect();
-    simplify_layers(&mut layers, cfg.simplify);
-    timing("layers", started);
-    layers
-}
-
-/// As [`render_from`], with the outlines kept in `cache`.
-pub fn render_from_cached(
-    labels: &[i32],
-    palette: &[Rgba],
-    w: usize,
-    h: usize,
-    cfg: &Config,
-    title: Option<&str>,
-    version: u64,
-    cache: &mut RingCache,
-) -> (String, Vec<Layer>) {
-    let layers = build_layers_cached(labels, palette, w, h, cfg, version, cache);
-    (svg::render(&layers, &svg_options(cfg, w, h), title), layers)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::image::{Image, Rgba};
     use crate::quantize::{self, Mode, Options as QOptions};
-    use crate::trace::Point;
-
-    /// Not a test: a measurement, so the speed claim can be checked.
-    ///
-    /// `cargo test --release -- --ignored drag_speed --nocapture`
-    #[test]
-    #[ignore]
-    fn drag_speed() {
-        let (w, h) = (900usize, 900usize);
-        let mut labels = vec![0i32; w * h];
-        for y in 0..h {
-            for x in 0..w {
-                labels[y * w + x] = (((x / 30) * 7 + (y / 30) * 3) % 24) as i32;
-            }
-        }
-        let palette: Vec<Rgba> = (0..24)
-            .map(|i| Rgba {
-                r: (i * 10) as u8,
-                g: (255 - i * 9) as u8,
-                b: (i * 5) as u8,
-                a: 255,
-            })
-            .collect();
-        let cfg = Config::default();
-        let mut cache = RingCache::default();
-
-        let t = std::time::Instant::now();
-        let _ = render_from(&labels, &palette, w, h, &cfg, None);
-        let cold = t.elapsed();
-
-        let t = std::time::Instant::now();
-        let _ = render_from_cached(&labels, &palette, w, h, &cfg, None, 3, &mut cache);
-        let first = t.elapsed();
-
-        let mut cfg2 = cfg.clone();
-        cfg2.corner_deg = 75.0;
-        let t = std::time::Instant::now();
-        let _ = render_from_cached(&labels, &palette, w, h, &cfg2, None, 3, &mut cache);
-        let warm = t.elapsed();
-
-        eprintln!(
-            "900x900, 24 colours: cold {} ms, first cached render {} ms, slider drag {} ms",
-            cold.as_millis(),
-            first.as_millis(),
-            warm.as_millis()
-        );
-    }
+    use crate::curve::Point;
 
     /// A small picture with three flat areas, for the cache tests.
     fn cached_fixture() -> (Vec<i32>, Vec<Rgba>, usize, usize) {
@@ -692,86 +585,50 @@ mod tests {
         (labels, palette, w, h)
     }
 
-    /// The cache must not change a byte of the output, and moving a curve
-    /// setting must not walk the picture again.
+    /// The cache must not change the result, and moving a curve setting must not
+    /// look at the picture again.
     #[test]
-    fn the_ring_cache_matches_a_cold_render_and_skips_the_scan() {
+    fn kept_outlines_give_the_same_layers() {
         let (labels, palette, w, h) = cached_fixture();
-        let mut cfg = Config::default();
-
-        let cold = render_from(&labels, &palette, w, h, &cfg, None);
-        let mut cache = RingCache::default();
-        let warm = render_from_cached(&labels, &palette, w, h, &cfg, None, 7, &mut cache);
-        assert_eq!(cold.0, warm.0, "the cache must not change the SVG");
-        assert_eq!(cache.scans(), 3, "one scan per colour");
-
-        cfg.corner_deg = 90.0;
-        cfg.fit_error = 5.0;
-        let again = render_from_cached(&labels, &palette, w, h, &cfg, None, 7, &mut cache);
-        assert_eq!(cache.scans(), 3, "a curve change must not rescan the picture");
-        let cold2 = render_from(&labels, &palette, w, h, &cfg, None);
-        assert_eq!(cold2.0, again.0, "and it must still equal a cold render");
-
-        // A new label map has to rescan; the counter starts over.
-        let replaced = render_from_cached(&labels, &palette, w, h, &cfg, None, 8, &mut cache);
-        assert_eq!(cache.scans(), 3);
-        assert_eq!(replaced.0, again.0);
-    }
-
-    /// Polygon mode and the minimum-area filter go through the same cache, and
-    /// must still produce exactly what a cold render produces.
-    #[test]
-    fn the_ring_cache_matches_a_cold_polygon_render() {
-        let (labels, palette, w, h) = cached_fixture();
-        let mut cfg = Config::default();
-        cfg.fit = FitMode::Polygon;
-        cfg.tolerance = 1.5;
-        cfg.smooth = 1;
-        cfg.min_area = 4.0;
-
-        let mut cache = RingCache::default();
-        let warm = render_from_cached(&labels, &palette, w, h, &cfg, None, 11, &mut cache);
-        assert_eq!(render_from(&labels, &palette, w, h, &cfg, None).0, warm.0);
-
-        // A bigger minimum area drops rings; that filter runs per render.
-        cfg.min_area = 40.0;
-        let filtered = render_from_cached(&labels, &palette, w, h, &cfg, None, 11, &mut cache);
-        assert_eq!(render_from(&labels, &palette, w, h, &cfg, None).0, filtered.0);
-        assert_eq!(cache.scans(), 3, "the filter is not a rescan");
-    }
-
-    /// `--simplify` must spend fewer curves on the same outline, and a value of
-    /// 0 must change nothing at all.
-    #[test]
-    fn simplify_needs_fewer_curves_for_the_same_blob() {
-        let (w, h) = (90usize, 90usize);
-        let mut labels = vec![-1i32; w * h];
-        for y in 0..h {
-            for x in 0..w {
-                let dx = x as f64 - 45.0;
-                let dy = y as f64 - 45.0;
-                if dx * dx + dy * dy <= 35.0 * 35.0 {
-                    labels[y * w + x] = 0;
-                }
-            }
+        for fit in [FitMode::Spline, FitMode::Polygon] {
+            let mut cfg = Config { fit, ..Config::default() };
+            let mut cache = Outlines::default();
+            let mut same = |cfg: &Config, version, builds| {
+                let kept = build_layers_cached(&labels, &palette, w, h, None, cfg, version, &mut cache);
+                let cold = build_layers_from(&labels, &palette, w, h, None, cfg);
+                let text = |l: &[Layer]| document(l, w, h, cfg, None);
+                assert_eq!(text(&kept), text(&cold));
+                assert_eq!(cache.builds(), builds);
+            };
+            same(&cfg, 7, 1);
+            cfg.corner_deg = 90.0;
+            cfg.fit_error = 1.0;
+            cfg.tolerance = 2.0;
+            same(&cfg, 7, 1);
+            // A setting that changes the areas, and a new map.
+            cfg.min_area = 2000.0;
+            same(&cfg, 7, 2);
+            same(&cfg, 8, 3);
         }
-        let palette = vec![Rgba::new(10, 20, 30, 255)];
+    }
+
+    /// With the seam cover a hole that is painted over is left out, and every
+    /// border is still there once.
+    #[test]
+    fn the_seam_cover_fills_holes_that_nobody_sees() {
+        let (labels, palette, w, h) = cached_fixture();
         let mut cfg = Config::default();
-        cfg.fit_error = 0.6; // tight: a disc becomes many short curves
-        let plain = build_layers_from(&labels, &palette, w, h, &cfg);
-        let (_, before) = geometry_counts(&plain);
-        assert!(before > 4, "the fixture needs several curves: {before}");
+        let layers = build_layers_from(&labels, &palette, w, h, None, &cfg);
+        assert_eq!(layers[0].rings.len(), 2, "the canvas and its hole");
+        assert_eq!(layers[0].buried, [1]);
+        assert_eq!(document(&layers, w, h, &cfg, None).matches('M').count(), 5);
+        cfg.seam_cover = 1.2;
+        assert_eq!(document(&layers, w, h, &cfg, None).matches('M').count(), 3);
 
-        cfg.simplify = 0.5;
-        let merged = build_layers_from(&labels, &palette, w, h, &cfg);
-        let (rings, after) = geometry_counts(&merged);
-        assert_eq!(rings, 1, "the disc is still one ring with no hole");
-        assert!(after < before, "{before} curves stayed {after}");
-
-        // A zero tolerance is the old behaviour, byte for byte.
-        cfg.simplify = 0.0;
-        let again = build_layers_from(&labels, &palette, w, h, &cfg);
-        assert_eq!(geometry_counts(&again), (1, before));
+        // Transparency in the middle has to stay visible.
+        let open: Vec<i32> = labels.iter().map(|&l| if l == 2 { -1 } else { l }).collect();
+        let layers = build_layers_from(&open, &palette, w, h, None, &cfg);
+        assert!(layers[0].buried.is_empty());
     }
 
     /// Colour reduction that keeps exact colours (small palettes, no k-means
@@ -794,7 +651,6 @@ mod tests {
         Config {
             fit: FitMode::Polygon,
             tolerance: 0.0,
-            smooth: 0,
             ..Config::default()
         }
     }
@@ -840,7 +696,8 @@ mod tests {
     /// Image -> labels -> SVG, the whole conversion path.
     fn convert(image: &Image, cfg: &Config) -> (String, Vec<Layer>) {
         let q = quantize::quantize(image, &qopts());
-        render(&q, cfg, None)
+        let layers = build_layers_from(&q.labels, &q.palette, q.width, q.height, Some(image), cfg);
+        (document(&layers, q.width, q.height, cfg, None), layers)
     }
 
     fn layer_of<'a>(layers: &'a [Layer], color: Rgba) -> Option<&'a Layer> {
@@ -1039,14 +896,12 @@ mod tests {
             .iter()
             .find(|r| !is_canvas_border(r, w, h))
             .expect("hole ring");
-        let island = white_layer
-            .rings
-            .iter()
-            .find(|r| !is_canvas_border(r, w, h))
-            .expect("island ring");
         // The two contours are exactly coincident across the region boundary...
         assert!(
-            coincide(poly_points(hole), poly_points(island)),
+            white_layer.rings.iter().any(|r| {
+                let back: Vec<Point> = poly_points(r).iter().rev().copied().collect();
+                coincide(poly_points(hole), &back)
+            }),
             "expected an exact cross-region coincidence (hole vs island)"
         );
         // ...and each colour still carries its own closed boundary, because
@@ -1073,14 +928,12 @@ mod tests {
         let mut cfg = Config::default();
         cfg.upscale = 3;
         cfg.min_area = 4.0;
-        cfg.length_threshold = 5.0;
         cfg.fit_error = 7.0;
         let (out, c) = prepare(&image, &cfg);
 
         assert_eq!((out.width, out.height), (18, 12), "traced at 3x");
         // viewBox grows by 3, scale shrinks by 3: the written size is unchanged.
         assert!((c.scale - 1.0 / 3.0).abs() < 1e-12);
-        assert_eq!(c.length_threshold, 15.0);
         assert_eq!(c.fit_error, 21.0);
         assert_eq!(c.min_area, 36.0, "area grows with the square");
         assert_eq!(c.upscale, 1, "prepare must be idempotent");

@@ -68,14 +68,14 @@ pub fn inspect(input: &Path, cfg: &Config) -> Result<Inspected, String> {
     let bytes = std::fs::read(input).map_err(|e| format!("cannot read file: {}", e))?;
     let img = crate::decode::decode_image(&bytes)?;
     let r = pipeline::reduce(&img, cfg);
-    let (q, cfg) = (r.q, &r.cfg);
+    let (q, cfg) = (&r.q, &r.cfg);
 
     let title = format!("generated locally by png2svg {}", crate::cli::VERSION);
     // Same routing as the converter: the 3D target validates and orients the
     // layers; the document itself is dropped, only the geometry matters here.
     let (layers, w, h) = if cfg.is_3d() {
         let mut layers =
-            pipeline::build_layers_from(&q.labels, &q.palette, q.width, q.height, cfg);
+            pipeline::build_layers_from(&q.labels, &q.palette, q.width, q.height, Some(&r.source), cfg);
         crate::threed::render_document(
             &mut layers,
             q.width,
@@ -86,7 +86,7 @@ pub fn inspect(input: &Path, cfg: &Config) -> Result<Inspected, String> {
         .map_err(|e| e.to_string())?;
         (layers, q.width, q.height)
     } else {
-        let (_document, layers) = pipeline::render(&q, cfg, Some(&title));
+        let (_document, layers) = pipeline::render(&r, Some(&title));
         (layers, q.width, q.height)
     };
 
@@ -223,7 +223,7 @@ fn planned_pairs(input: &Path, cfg: &Config) -> Vec<(&'static str, String)> {
 pub fn settings_json(cfg: &Config) -> String {
     format!(
         "{{\"colours\":{},\"denoise\":{},\"upscale\":{},\"minArea\":{},\"despeckle\":{},\
-\"fit\":\"{}\",\"corner\":{},\"splice\":{},\"fitError\":{},\"length\":{},\
+\"fit\":\"{}\",\"corner\":{},\"fitError\":{},\
 \"palette\":[{}],\"removeBackground\":{}}}",
         cfg.colors,
         fmt_num(cfg.denoise),
@@ -235,9 +235,7 @@ pub fn settings_json(cfg: &Config) -> String {
             crate::cli::FitMode::Polygon => "polygon",
         },
         fmt_num(cfg.corner_deg),
-        fmt_num(cfg.splice_deg),
         fmt_num(cfg.fit_error),
-        fmt_num(cfg.length_threshold),
         cfg.palette
             .iter()
             .map(|c| format!("\"{}\"", c.to_hex()))
@@ -315,13 +313,10 @@ fn summary_pairs(cfg: &Config) -> Vec<(&'static str, String)> {
     match cfg.fit {
         FitMode::Spline => {
             v.push(("corner", fmt_num(cfg.corner_deg)));
-            v.push(("splice", fmt_num(cfg.splice_deg)));
             v.push(("fit-error", fmt_num(cfg.fit_error)));
-            v.push(("length", fmt_num(cfg.length_threshold)));
         }
         FitMode::Polygon => {
             v.push(("tolerance", fmt_num(cfg.tolerance)));
-            v.push(("smooth", cfg.smooth.to_string()));
         }
     }
     if cfg.is_3d() {
@@ -405,11 +400,8 @@ fn resolved_fields(cfg: &Config) -> Vec<Resolved> {
         ),
         ("fit", fit_name(cfg.fit).to_string(), s.fit),
         ("corner", fmt_num(cfg.corner_deg), s.corner_deg),
-        ("length", fmt_num(cfg.length_threshold), s.length_threshold),
-        ("splice", fmt_num(cfg.splice_deg), s.splice_deg),
         ("fit_error", fmt_num(cfg.fit_error), s.fit_error),
         ("tolerance", fmt_num(cfg.tolerance), s.tolerance),
-        ("smooth", cfg.smooth.to_string(), s.smooth),
         ("min_area", fmt_num(cfg.min_area), s.min_area),
         ("precision", cfg.precision.to_string(), s.precision),
         ("scale", fmt_num(cfg.scale), s.scale),
@@ -888,10 +880,9 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert!(lines[0].starts_with("icons/a.png -> icons/a.svg"), "{}", lines[0]);
         assert!(lines[0].contains("preset=icon"), "{}", lines[0]);
-        // icon preset: colors=4 kmeans=4 corner=70 splice=40 fit-error=6 length=4
         assert!(lines[0].contains("colors=4"), "{}", lines[0]);
-        assert!(lines[0].contains("fit-error=6"), "{}", lines[0]);
-        assert!(lines[0].contains("corner=70"), "{}", lines[0]);
+        assert!(lines[0].contains("fit-error=0.4"), "{}", lines[0]);
+        assert!(lines[0].contains("corner=55"), "{}", lines[0]);
         // The same resolved settings apply to every input file.
         assert!(lines[1].contains("b.png -> b.svg  preset=icon"), "{}", lines[1]);
         assert!(lines[1].contains("colors=4"), "{}", lines[1]);
@@ -941,11 +932,8 @@ mod tests {
             "alpha_threshold",
             "fit",
             "corner",
-            "length",
-            "splice",
             "fit_error",
             "tolerance",
-            "smooth",
             "min_area",
             "precision",
             "scale",

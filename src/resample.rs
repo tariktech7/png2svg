@@ -18,74 +18,121 @@
 
 use crate::image::{Image, Rgba};
 
-/// Separable Gaussian blur, in source pixels.
+/// Differences up to about this many levels are noise and get evened out;
+/// anything clearly above is an edge and stays.
+const NOISE: f32 = 8.0;
+
+/// Even out noise and compression blocks without touching the edges.
 ///
-/// Quantising a *smooth gradient* is where the staircase really comes from: the
-/// boundary between two palette bands is the level set where the gradient
-/// crosses the midpoint, and JPEG noise makes that level set wobble by a few
-/// pixels. The tracer then follows the wobble faithfully, so the SVG shows
-/// steps that are not in the picture at all — the eye sees a clean gradient and
-/// the vector shows a jagged band edge.
+/// The border between two bands of a ramp is where the colour crosses the
+/// middle between them, and on a shallow ramp a single level of noise moves
+/// that place by many pixels. So the ramps have to be smooth before the bands
+/// are cut. A plain blur would take the edges along with the noise; this is a
+/// guided filter (He et al.): around every pixel it looks at how much the
+/// colours vary, and keeps the pixel where they vary a lot.
 ///
-/// A small blur removes the noise *before* the band edge is decided, so the
-/// contour becomes the smooth level set it should have been. `sigma` is in
-/// source pixels; 0 returns the image unchanged.
-pub fn blur(img: &Image, sigma: f64) -> Image {
-    if sigma <= 0.0 || img.width == 0 || img.height == 0 {
+/// `strength` sets the reach, 2.5 pixels each; 0 returns the image unchanged.
+pub fn smooth(img: &Image, strength: f64) -> Image {
+    let (w, h) = (img.width, img.height);
+    if strength <= 0.0 || w == 0 || h == 0 {
         return img.clone();
     }
-    let radius = (sigma * 3.0).ceil().max(1.0) as isize;
-    let mut kernel = Vec::with_capacity((radius * 2 + 1) as usize);
-    let denom = 2.0 * sigma * sigma;
-    let mut sum = 0.0;
-    for i in -radius..=radius {
-        let w = (-(i * i) as f64 / denom).exp();
-        kernel.push(w);
-        sum += w;
+    let reach = (strength * 2.5).round().max(1.0) as usize;
+    let plane = |of: fn(&Rgba) -> f32| -> Vec<f32> {
+        img.pixels.iter().map(|p| of(p) * p.a as f32 / 255.0).collect()
+    };
+    let rgb = [plane(|p| p.r as f32), plane(|p| p.g as f32), plane(|p| p.b as f32)];
+    // How much the colours around a pixel vary, over all three channels.
+    let mut means: Vec<Vec<f32>> = Vec::new();
+    let mut vary = vec![0f32; w * h];
+    for parts in in_threads(rgb.iter().map(|c| move || {
+        let squares: Vec<f32> = c.iter().map(|v| v * v).collect();
+        (box_mean(c, w, h, reach), box_mean(&squares, w, h, reach))
+    })) {
+        let (mean, squares) = parts;
+        for ((v, m), s) in vary.iter_mut().zip(&mean).zip(&squares) {
+            *v = v.max(s - m * m);
+        }
+        means.push(mean);
     }
-    for w in kernel.iter_mut() {
-        *w /= sum;
+    let keep: Vec<f32> = vary.iter().map(|v| v / (v + NOISE * NOISE)).collect();
+    let keep = &keep;
+    let mut jobs: Vec<Box<dyn FnOnce() -> Vec<f32> + Send + '_>> =
+        vec![Box::new(move || box_mean(keep, w, h, reach))];
+    for m in &means {
+        jobs.push(Box::new(move || {
+            let rest: Vec<f32> = m.iter().zip(keep).map(|(m, k)| m * (1.0 - k)).collect();
+            box_mean(&rest, w, h, reach)
+        }));
     }
-
-    let (w, h) = (img.width, img.height);
-
-    // Horizontal.
-    let mut tmp = vec![[0.0f64; 4]; w * h];
-    for y in 0..h {
-        for x in 0..w {
-            let mut acc = [0.0f64; 4];
-            for (k, &weight) in kernel.iter().enumerate() {
-                let sx = (x as isize + k as isize - radius).clamp(0, w as isize - 1) as usize;
-                let s = to_premul(img.pixels[y * w + sx]);
-                for c in 0..4 {
-                    acc[c] += s[c] * weight;
-                }
+    let done = in_threads(jobs);
+    let pixels = (0..w * h)
+        .map(|i| {
+            let p = img.pixels[i];
+            if p.a == 0 {
+                return p;
             }
-            tmp[y * w + x] = acc;
+            let k = done[0][i];
+            let one = |c: usize| {
+                let v = (k * rgb[c][i] + done[c + 1][i]) * 255.0 / p.a as f32;
+                v.round().clamp(0.0, 255.0) as u8
+            };
+            // Beside transparency the mean is too dark to be of any use.
+            if p.a < 255 { p } else { Rgba::new(one(0), one(1), one(2), p.a) }
+        })
+        .collect();
+    Image { width: w, height: h, pixels }
+}
+
+/// Run the jobs side by side and return what they made, in order.
+fn in_threads<T: Send, F: FnOnce() -> T + Send>(jobs: impl IntoIterator<Item = F>) -> Vec<T> {
+    std::thread::scope(|scope| {
+        let running: Vec<_> = jobs.into_iter().map(|job| scope.spawn(job)).collect();
+        running.into_iter().map(|t| t.join().expect("a filter thread")).collect()
+    })
+}
+
+/// The mean over a square of `reach` pixels to every side, cut off at the edge
+/// of the picture. The cost does not depend on the reach.
+fn box_mean(src: &[f32], w: usize, h: usize, reach: usize) -> Vec<f32> {
+    let mut rows = vec![0f32; w * h];
+    for (from, to) in src.chunks(w).zip(rows.chunks_mut(w)) {
+        let mut sum: f64 = from[..reach.min(w)].iter().map(|v| *v as f64).sum();
+        for x in 0..w {
+            if x + reach < w {
+                sum += from[x + reach] as f64;
+            }
+            if x > reach {
+                sum -= from[x - reach - 1] as f64;
+            }
+            let n = (x + reach).min(w - 1) - x.saturating_sub(reach) + 1;
+            to[x] = (sum / n as f64) as f32;
         }
     }
-
-    // Vertical.
-    let mut out = vec![Rgba::TRANSPARENT; w * h];
-    for y in 0..h {
-        for x in 0..w {
-            let mut acc = [0.0f64; 4];
-            for (k, &weight) in kernel.iter().enumerate() {
-                let sy = (y as isize + k as isize - radius).clamp(0, h as isize - 1) as usize;
-                let s = tmp[sy * w + x];
-                for c in 0..4 {
-                    acc[c] += s[c] * weight;
-                }
-            }
-            out[y * w + x] = from_premul(acc);
+    let mut out = vec![0f32; w * h];
+    let mut sums = vec![0f64; w];
+    for row in rows.chunks(w).take(reach.min(h)) {
+        for (s, v) in sums.iter_mut().zip(row) {
+            *s += *v as f64;
         }
     }
-
-    Image {
-        width: w,
-        height: h,
-        pixels: out,
+    for y in 0..h {
+        if y + reach < h {
+            for (s, v) in sums.iter_mut().zip(&rows[(y + reach) * w..]) {
+                *s += *v as f64;
+            }
+        }
+        if y > reach {
+            for (s, v) in sums.iter_mut().zip(&rows[(y - reach - 1) * w..]) {
+                *s -= *v as f64;
+            }
+        }
+        let n = ((y + reach).min(h - 1) - y.saturating_sub(reach) + 1) as f64;
+        for (o, s) in out[y * w..(y + 1) * w].iter_mut().zip(&sums) {
+            *o = (*s / n) as f32;
+        }
     }
+    out
 }
 
 /// Catmull-Rom kernel (a = -0.5), support ±2.
@@ -284,6 +331,28 @@ mod tests {
             height: h,
             pixels: vec![c; w * h],
         }
+    }
+
+    #[test]
+    fn noise_goes_and_edges_stay() {
+        let (w, h) = (40, 30);
+        let mut img = solid(w, h, Rgba::new(100, 100, 100, 255));
+        for (i, p) in img.pixels.iter_mut().enumerate() {
+            let noise = [0, 3, 1, 4, 2][(i * 7 + i / w * 3) % 5];
+            let v = if i % w < 20 { 60 } else { 200 } + noise;
+            *p = Rgba::new(v, v, v, 255);
+        }
+        let out = smooth(&img, 1.2);
+        let at = |x: usize| out.pixels[15 * w + x].r as i32;
+        assert!((at(8) - 62).abs() <= 1 && (at(32) - 202).abs() <= 1, "{} {}", at(8), at(32));
+        assert!((at(19) - 62).abs() <= 8 && (at(20) - 202).abs() <= 8, "the edge is soft now");
+        assert_eq!(smooth(&img, 0.0).pixels, img.pixels);
+    }
+
+    #[test]
+    fn a_smoothed_flat_picture_is_the_same() {
+        let img = solid(7, 5, Rgba::new(10, 200, 30, 255));
+        assert_eq!(smooth(&img, 3.0).pixels, img.pixels);
     }
 
     #[test]

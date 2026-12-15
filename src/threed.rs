@@ -942,7 +942,9 @@ mod tests {
     fn layer(rings: Vec<Ring>) -> Layer {
         Layer {
             color: crate::image::Rgba::new(0, 0, 0, 255),
-            gradient: None,
+            seams: Vec::new(),
+            buried: Vec::new(),
+            shades: Vec::new(),
             rings,
         }
     }
@@ -1185,6 +1187,14 @@ mod tests {
 
     // ------------------------------------------------------------- flatten ----
 
+    /// The outlines of one colour on nothing.
+    fn outlines(mask: &[bool], w: usize, h: usize) -> Vec<Vec<Cubic>> {
+        let labels: Vec<i32> = mask.iter().map(|&m| m as i32 - 1).collect();
+        let g = crate::outline::Graph::new(&labels, &[crate::image::Rgba::new(0, 0, 0, 255)], w, h, None);
+        let arcs = g.smooth(&crate::outline::Fit::default());
+        g.rings(1)[0].iter().map(|r| crate::outline::join_cubics(r, &arcs)).collect()
+    }
+
     #[test]
     fn flatten_stays_within_tolerance() {
         // A rasterised disc fitted with the real spline backend.
@@ -1199,7 +1209,7 @@ mod tests {
                 }
             }
         }
-        let chains = crate::trace::trace_mask_spline(&mask, w, h, &crate::curve::FitParams::default(), 0.0);
+        let chains = outlines(&mask, w, h);
         assert_eq!(chains.len(), 1);
         let mut ring = Ring::Cubic(chains[0].clone());
         let reference = ring_polyline(&ring, 64);
@@ -1247,13 +1257,13 @@ mod tests {
                 mask[y * w + x] = false;
             }
         }
-        let chains = crate::trace::trace_mask_spline(&mask, w, h, &crate::curve::FitParams::default(), 0.0);
+        let chains = outlines(&mask, w, h);
         assert_eq!(chains.len(), 2, "outer contour plus hole");
         let mut layers = vec![layer(chains.into_iter().map(Ring::Cubic).collect())];
 
         let (opts, style, report) = prepare(&mut layers, w, h, &opts_3d(Some(15.0), None)).unwrap();
         assert_eq!(report.rings, 2);
-        assert_eq!(report.holes_reversed, 1);
+        assert_eq!(report.holes_reversed, 0, "the outlines wind the right way from the start");
         assert!(report.thin_walls.is_empty(), "6 px gap at 0.5 mm/px = 3 mm");
         assert!((report.width_mm - 15.0).abs() < 1e-12);
         assert!((style.mm_per_px.unwrap() - 0.5).abs() < 1e-12);

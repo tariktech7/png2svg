@@ -26,13 +26,6 @@ impl Rgba {
         0.2126 * self.r as f64 + 0.7152 * self.g as f64 + 0.0722 * self.b as f64
     }
 
-    /// Squared distance in a lightly perceptual (luma weighted) RGB space.
-    pub fn dist2(self, o: Rgba) -> f64 {
-        let dr = (self.r as f64 - o.r as f64) * 0.30;
-        let dg = (self.g as f64 - o.g as f64) * 0.59;
-        let db = (self.b as f64 - o.b as f64) * 0.11;
-        dr * dr + dg * dg + db * db
-    }
 }
 
 /// One sRGB channel (0..=255) as a linear-light value in `0..=1`.

@@ -5,178 +5,298 @@
 //! without an SVG viewer - by a person in a hurry or by an AI client that can
 //! look at a PNG but not at path data.
 
-use crate::curve::Cubic;
+use crate::curve::cubic_at;
+use crate::gradient::{Gradient, Shape};
 use crate::image::{Image, Rgba};
 use crate::svg::{Layer, Ring};
 
-/// How much finer than the label map the vector preview is rasterised.
-///
-/// The preview is a raster of the traced paths, so at 1:1 a zoomed view shows
-/// the grid of that raster and the curves look like stairs even when the SVG is
-/// smooth. Three times the pixels keep the preview honest up to about 300 %,
-/// and the cap stops a large picture from eating memory.
-pub fn vector_scale(w: usize, h: usize) -> usize {
-    let px = (w * h).max(1);
-    if px * 9 <= 9_000_000 {
-        3
-    } else if px * 4 <= 9_000_000 {
-        2
-    } else {
-        1
-    }
+/// The part of the drawing to show, and how large.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct View {
+    /// Size of the output in pixels.
+    pub width: usize,
+    pub height: usize,
+    /// Output pixels per drawing unit.
+    pub scale: f64,
+    /// The drawing unit in the top left corner.
+    pub x: f64,
+    pub y: f64,
 }
 
-/// Rasterise the traced layers with the SVG's even-odd rule, `scale` times
-/// finer than the label map.
-pub fn rasterize_layers(layers: &[Layer], w: usize, h: usize, scale: usize) -> Vec<u8> {
-    let s = scale.max(1);
-    let (tw, th) = (w * s, h * s);
-    let mut buf = vec![0u8; tw * th * 4];
+/// A straight piece of an outline, in output pixels.
+struct Edge {
+    from: (f32, f32),
+    to: (f32, f32),
+    /// What it is filled with, as a position in the list of fills.
+    fill: u32,
+}
+
+/// A flat colour, or a gradient and the box it fills, in output pixels.
+enum Fill<'a> {
+    /// Premultiplied, 0..=255, alpha 0..=1.
+    Flat([f32; 4]),
+    Shaded(&'a Gradient, [f32; 4], std::ops::Range<usize>),
+}
+
+/// Draw the layers with smooth edges: straight RGBA, 4 bytes a pixel.
+///
+/// Every pixel gets the exact share of each area in it. The areas lie side by
+/// side and share their borders, so the shares add up to one and no seam can
+/// show, whatever order they are drawn in. The cost follows the length of the
+/// outlines and the size of the output, not the number of colours.
+pub fn draw(layers: &[Layer], view: &View) -> Vec<u8> {
+    let (w, h) = (view.width, view.height);
+    let mut out = vec![0u8; w * h * 4];
+    if w == 0 || h == 0 {
+        return out;
+    }
+    let mut edges: Vec<Edge> = Vec::new();
+    let mut fills: Vec<Fill> = Vec::new();
     for layer in layers {
-        let mut edges: Vec<(f64, f64, f64, f64)> = Vec::new();
-        for ring in &layer.rings {
-            let points = flatten_ring(ring);
-            if points.len() < 2 {
-                continue;
-            }
-            for i in 0..points.len() {
-                let a = points[i];
-                let b = points[(i + 1) % points.len()];
-                if (a.1 - b.1).abs() > f64::EPSILON {
-                    edges.push((a.0, a.1, b.0, b.1));
+        let c = layer.color;
+        let a = c.a as f32 / 255.0;
+        let mut plain = vec![true; layer.rings.len()];
+        for s in &layer.shades {
+            let start = edges.len();
+            let mut b = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+            for &i in &s.rings {
+                plain[i] = false;
+                let ring = &layer.rings[i];
+                flatten(ring, view, fills.len() as u32, &mut edges);
+                for (x, y) in outer_points(ring) {
+                    let (x, y) = ((x - view.x) * view.scale, (y - view.y) * view.scale);
+                    b = [b[0].min(x as f32), b[1].min(y as f32), b[2].max(x as f32), b[3].max(y as f32)];
                 }
             }
+            fills.push(Fill::Shaded(&s.gradient, b, start..edges.len()));
         }
-        if edges.is_empty() {
+        for (ring, _) in layer.rings.iter().zip(&plain).filter(|(_, plain)| **plain) {
+            flatten(ring, view, fills.len() as u32, &mut edges);
+        }
+        fills.push(Fill::Flat([c.r as f32 * a, c.g as f32 * a, c.b as f32 * a, a]));
+    }
+    let threads = crate::parallel::threads().min(h.div_ceil(32)).max(1);
+    let band = h.div_ceil(threads);
+    std::thread::scope(|scope| {
+        for (i, rows) in out.chunks_mut(band * w * 4).enumerate() {
+            let (edges, fills) = (&edges, &fills);
+            scope.spawn(move || draw_rows(fills, view, edges, i * band, rows));
+        }
+    });
+    out
+}
+
+fn draw_rows(fills: &[Fill], view: &View, edges: &[Edge], top: usize, out: &mut [u8]) {
+    let w = view.width;
+    let rows = out.len() / 4 / w;
+    // Premultiplied colour and alpha. What an edge adds to a pixel counts for
+    // every pixel to its right as well, so one running sum fills the row.
+    let stride = w + 2;
+    let mut sum = vec![[0f32; 4]; stride * rows];
+    for e in edges {
+        if let Fill::Flat(c) = &fills[e.fill as usize] {
+            add_edge(e, (0, top), (w, rows), |i, v| {
+                for k in 0..4 {
+                    sum[i][k] += c[k] * v;
+                }
+            });
+        }
+    }
+    for row in sum.chunks_mut(stride) {
+        let mut run = [0f32; 4];
+        for px in row.iter_mut() {
+            for k in 0..4 {
+                run[k] += px[k];
+                px[k] = run[k];
+            }
+        }
+    }
+    let mut cover: Vec<f32> = Vec::new();
+    for fill in fills {
+        let Fill::Shaded(g, [x0, y0, x1, y1], range) = fill else { continue };
+        // Only the box around the area is worked on.
+        let left = x0.max(0.0) as usize;
+        let right = (x1.max(0.0).ceil() as usize).min(w);
+        let first = (y0.max(0.0) as usize).max(top);
+        let last = (y1.max(0.0).ceil() as usize).min(top + rows);
+        if left >= right || first >= last {
             continue;
         }
-        // An edge is bucketed by the first row it touches and dropped after its
-        // last one, so a row only looks at the edges that reach it. The old
-        // sweep tested every edge of the layer on every row; a photo with
-        // 150 000 shapes made that billions of tests and froze the window.
-        let mut entering: Vec<Vec<u32>> = vec![Vec::new(); th];
-        for (i, &(_, y0, _, y1)) in edges.iter().enumerate() {
-            let first = (y0.min(y1) * s as f64 - 0.5).ceil().max(0.0) as usize;
-            if first < th {
-                entering[first].push(i as u32);
-            }
+        let (wide, high) = (right - left, last - first);
+        cover.clear();
+        cover.resize((wide + 2) * high, 0.0);
+        for e in &edges[range.clone()] {
+            add_edge(e, (left, first), (wide, high), |i, v| cover[i] += v);
         }
-        let mut active: Vec<u32> = Vec::with_capacity(64);
-        let mut xs: Vec<f64> = Vec::with_capacity(64);
-        for (y, starts) in entering.iter().enumerate() {
-            active.extend_from_slice(starts);
-            let sy = (y as f64 + 0.5) / s as f64;
-            xs.clear();
-            active.retain(|&i| {
-                let (x0, y0, x1, y1) = edges[i as usize];
-                if (y0 <= sy && y1 > sy) || (y1 <= sy && y0 > sy) {
-                    let t = (sy - y0) / (y1 - y0);
-                    xs.push(x0 + t * (x1 - x0));
-                }
-                // Still needed on a later row?
-                y0.max(y1) > sy
-            });
-            if xs.len() < 2 {
-                continue;
-            }
-            xs.sort_by(|a, b| a.total_cmp(b));
-            for pair in xs.chunks(2) {
-                if pair.len() < 2 {
-                    break;
-                }
-                let x_from = (pair[0] * s as f64).ceil().max(0.0) as usize;
-                let x_to = ((pair[1] * s as f64).floor() as isize).min(tw as isize - 1);
-                if x_to < 0 {
-                    continue;
-                }
-                for x in x_from..=(x_to as usize).min(tw - 1) {
-                    let o = (y * tw + x) * 4;
-                    // A gradient layer is the one place a fill is not one flat
-                    // colour, so the colour is read per pixel here. The preview
-                    // must show the ramp the file contains, not the band colour
-                    // behind it.
-                    let colour = match &layer.gradient {
-                        Some(g) => {
-                            let px = (x as f64 + 0.5) / s as f64;
-                            let py = (y as f64 + 0.5) / s as f64;
-                            let t = match &g.shape {
-                                crate::gradient::Shape::Radial { cx, cy, r } => {
-                                    ((px - cx).powi(2) + (py - cy).powi(2)).sqrt() / r.max(1e-9)
-                                }
-                                crate::gradient::Shape::Linear { x1, y1, x2, y2 } => {
-                                    let (dx, dy) = (x2 - x1, y2 - y1);
-                                    let len2 = dx * dx + dy * dy;
-                                    if len2 <= 1e-12 {
-                                        0.0
-                                    } else {
-                                        ((px - x1) * dx + (py - y1) * dy) / len2
-                                    }
-                                }
-                            };
-                            g.at(t)
-                        }
-                        None => layer.color,
-                    };
-                    if colour.a >= 255 {
-                        buf[o] = colour.r;
-                        buf[o + 1] = colour.g;
-                        buf[o + 2] = colour.b;
-                        buf[o + 3] = 255;
-                    } else {
-                        // Source-over on straight alpha, so a translucent layer
-                        // keeps its alpha and the checkerboard behind the pane
-                        // shows through, exactly as in the file. Painting it
-                        // opaque would show a solid picture that is not what
-                        // the SVG says.
-                        let a = colour.a as f64 / 255.0;
-                        let da = buf[o + 3] as f64 / 255.0;
-                        let out = a + da * (1.0 - a);
-                        if out > 0.0 {
-                            let src = [colour.r, colour.g, colour.b];
-                            for (k, s) in src.iter().enumerate() {
-                                let dst = buf[o + k] as f64;
-                                let v = (*s as f64 * a + dst * da * (1.0 - a)) / out;
-                                buf[o + k] = v.round().clamp(0.0, 255.0) as u8;
-                            }
-                            buf[o + 3] = (out * 255.0).round().clamp(0.0, 255.0) as u8;
-                        }
+        let ramp = Ramp::new(g);
+        for (y, row) in cover.chunks(wide + 2).enumerate() {
+            let mut run = 0f32;
+            let py = view.y + ((first + y) as f64 + 0.5) / view.scale;
+            let to = &mut sum[(first - top + y) * stride + left..];
+            for (x, (v, to)) in row.iter().zip(to).enumerate().take(wide) {
+                run += v;
+                if run > 0.002 {
+                    let px = view.x + ((left + x) as f64 + 0.5) / view.scale;
+                    let c = ramp.at(position(g, px, py));
+                    for k in 0..3 {
+                        to[k] += c[k] * run;
                     }
+                    to[3] += run;
                 }
             }
         }
     }
-    buf
+    for (row, to) in sum.chunks(stride).zip(out.chunks_mut(w * 4)) {
+        for (px, to) in row.iter().zip(to.chunks_exact_mut(4)) {
+            if px[3] > 0.002 {
+                for k in 0..3 {
+                    to[k] = (px[k] / px[3] + 0.5) as u8;
+                }
+                to[3] = (px[3] * 255.0 + 0.5) as u8;
+            }
+        }
+    }
 }
 
-pub fn flatten_ring(ring: &Ring) -> Vec<(f64, f64)> {
+/// Add the area an edge closes in to the pixels it crosses.
+///
+/// `at` is the top left corner of the part to draw, `size` its size. The buffer
+/// behind `add` has two more pixels in every row.
+fn add_edge(e: &Edge, at: (usize, usize), size: (usize, usize), mut add: impl FnMut(usize, f32)) {
+    let (w, rows) = size;
+    let stride = w + 2;
+    // Upwards means the area begins to the right of the edge.
+    let (sign, a, b) = if e.from.1 > e.to.1 { (1.0, e.to, e.from) } else { (-1.0, e.from, e.to) };
+    let (off, top, limit) = (at.0 as f32, at.1 as f32, w as f32);
+    let (y0, y1) = ((a.1 - top).max(0.0), (b.1 - top).min(rows as f32));
+    if y1 <= y0 {
+        return;
+    }
+    let slope = (b.0 - a.0) / (b.1 - a.1);
+    let mut y = y0;
+    let mut x = a.0 - off + (y0 + top - a.1) * slope;
+    let mut row = y0 as usize;
+    while y < y1 && row < rows {
+        let next = ((row + 1) as f32).min(y1);
+        let dy = next - y;
+        let to = x + dy * slope;
+        let d = sign * dy;
+        // Left of the picture it covers the whole row, right of it nothing.
+        let (l, r) = if x < to { (x, to) } else { (to, x) };
+        let (l, r) = (l.clamp(0.0, limit), r.clamp(0.0, limit));
+        let base = row * stride;
+        let first = l as usize;
+        if r <= (first + 1) as f32 {
+            let mid = (l + r) * 0.5 - first as f32;
+            add(base + first, d * (1.0 - mid));
+            add(base + first + 1, d * mid);
+        } else {
+            // Spread over several pixels: how much of the edge lies left of
+            // each pixel border, as an integral.
+            let inv = 1.0 / (r - l);
+            let last = r.ceil() as usize;
+            let mut before = 0.0;
+            for px in first..last {
+                let (from, till) = (l.max(px as f32), r.min((px + 1) as f32));
+                let part = (till - from) * inv;
+                let mid = (from + till) * 0.5 - px as f32;
+                let cover = part * (1.0 - mid);
+                add(base + px, d * (cover + before));
+                before = part * mid;
+            }
+            add(base + last, d * before);
+        }
+        x = to;
+        y = next;
+        row += 1;
+    }
+}
+
+/// A gradient as a table: looking a colour up for every pixel has to be quick.
+struct Ramp([[f32; 3]; 257]);
+
+impl Ramp {
+    fn new(g: &Gradient) -> Ramp {
+        Ramp(std::array::from_fn(|i| {
+            let c = g.at(i as f64 / 256.0);
+            [c.r as f32, c.g as f32, c.b as f32]
+        }))
+    }
+
+    fn at(&self, t: f64) -> [f32; 3] {
+        self.0[(t.clamp(0.0, 1.0) * 256.0 + 0.5) as usize]
+    }
+}
+
+/// How far a point lies along the gradient.
+fn position(g: &Gradient, x: f64, y: f64) -> f64 {
+    match &g.shape {
+        Shape::Radial { cx, cy, r } => (x - cx).hypot(y - cy) / r.max(1e-9),
+        Shape::Linear { x1, y1, x2, y2 } => {
+            let (dx, dy) = (x2 - x1, y2 - y1);
+            let len2 = dx * dx + dy * dy;
+            if len2 <= 1e-12 { 0.0 } else { ((x - x1) * dx + (y - y1) * dy) / len2 }
+        }
+    }
+}
+
+/// Points with the whole outline between them.
+fn outer_points(ring: &Ring) -> Box<dyn Iterator<Item = (f64, f64)> + '_> {
     match ring {
-        Ring::Polygon(points) => points.iter().map(|p| (p.0, p.1)).collect(),
+        Ring::Polygon(p) => Box::new(p.iter().map(|p| (p.0, p.1))),
+        Ring::Cubic(c) => Box::new(c.iter().flatten().map(|p| (p.x, p.y))),
+    }
+}
+
+fn flatten(ring: &Ring, view: &View, fill: u32, out: &mut Vec<Edge>) {
+    let (w, h) = (view.width as f64, view.height as f64);
+    let at = |x: f64, y: f64| ((x - view.x) * view.scale, (y - view.y) * view.scale);
+    let mut push = |a: (f64, f64), b: (f64, f64)| {
+        if (a.1 != b.1) && a.1.max(b.1) > 0.0 && a.1.min(b.1) < h && a.0.min(b.0) < w {
+            out.push(Edge { from: (a.0 as f32, a.1 as f32), to: (b.0 as f32, b.1 as f32), fill });
+        }
+    };
+    match ring {
+        Ring::Polygon(p) => {
+            for i in 0..p.len() {
+                let q = p[(i + 1) % p.len()];
+                push(at(p[i].0, p[i].1), at(q.0, q.1));
+            }
+        }
         Ring::Cubic(chain) => {
-            let mut out: Vec<(f64, f64)> = Vec::with_capacity(chain.len() * 8);
-            for cubic in chain {
-                let pts = flatten_cubic(cubic);
-                for p in pts.iter().take(8) {
-                    out.push(*p);
+            for c in chain {
+                let p = c.map(|p| at(p.x, p.y));
+                let hidden = p.iter().all(|p| p.0 < 0.0);
+                let n = if hidden { 1 } else { steps(&p) };
+                let mut last = p[0];
+                for i in 1..=n {
+                    let q = if i == n {
+                        p[3]
+                    } else {
+                        let q = cubic_at(c, i as f64 / n as f64);
+                        at(q.x, q.y)
+                    };
+                    push(last, q);
+                    last = q;
                 }
             }
-            out
         }
     }
 }
 
-pub fn flatten_cubic(c: &Cubic) -> [(f64, f64); 8] {
-    let [p0, p1, p2, p3] = *c;
-    let mut out = [(0.0, 0.0); 8];
-    // Seven steps plus both ends: the last sample must land on the end point,
-    // otherwise every curve stops one step short at each join.
-    for (i, slot) in out.iter_mut().enumerate() {
-        let t = i as f64 / 7.0;
-        let u = 1.0 - t;
-        let x = u * u * u * p0.x + 3.0 * u * u * t * p1.x + 3.0 * u * t * t * p2.x + t * t * t * p3.x;
-        let y = u * u * u * p0.y + 3.0 * u * u * t * p1.y + 3.0 * u * t * t * p2.y + t * t * t * p3.y;
-        *slot = (x, y);
-    }
-    out
+/// How many straight pieces a curve needs to look round at this size.
+fn steps(p: &[(f64, f64); 4]) -> usize {
+    let bend = |a: (f64, f64), b: (f64, f64), c: (f64, f64)| {
+        (a.0 - 2.0 * b.0 + c.0).hypot(a.1 - 2.0 * b.1 + c.1)
+    };
+    let d = bend(p[0], p[1], p[2]).max(bend(p[1], p[2], p[3]));
+    (d * 7.5).sqrt().ceil().clamp(1.0, 64.0) as usize
+}
+
+/// The whole drawing, `scale` output pixels per pixel of the picture.
+pub fn rasterize_layers(layers: &[Layer], w: usize, h: usize, scale: usize) -> Vec<u8> {
+    let s = scale.max(1);
+    draw(layers, &View { width: w * s, height: h * s, scale: s as f64, x: 0.0, y: 0.0 })
 }
 
 /// Shrink to at most `max` pixels on the longer side; never enlarges.
@@ -188,19 +308,17 @@ pub fn fit(img: Image, max: usize) -> Image {
     crate::resample::shrink(&img, side as f64 / max as f64)
 }
 
-/// The layers as a picture with smooth edges and real transparency.
+/// The layers as a picture, at most `max` pixels on the longer side. A small
+/// drawing is drawn larger, because it can be.
 pub fn picture(layers: &[Layer], w: usize, h: usize, max: usize) -> Image {
-    let s = vector_scale(w, h);
-    let buf = rasterize_layers(layers, w, h, s);
-    let img = Image {
-        width: w * s,
-        height: h * s,
-        pixels: buf
-            .chunks_exact(4)
-            .map(|p| Rgba::new(p[0], p[1], p[2], p[3]))
-            .collect(),
-    };
-    fit(img, max)
+    let scale = (max as f64 / w.max(h).max(1) as f64).min(3.0);
+    let size = |n: usize| ((n as f64 * scale).round() as usize).max(1);
+    let view = View { width: size(w), height: size(h), scale, x: 0.0, y: 0.0 };
+    Image {
+        width: view.width,
+        height: view.height,
+        pixels: draw(layers, &view).chunks_exact(4).map(|p| Rgba::new(p[0], p[1], p[2], p[3])).collect(),
+    }
 }
 
 /// Blow a small picture up by whole pixels, so it can be held next to a result
@@ -245,6 +363,52 @@ pub fn side_by_side(original: &Image, result: &Image, max: usize) -> Image {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn square(x0: f64, y0: f64, x1: f64, y1: f64, hole: bool) -> Ring {
+        let mut p = vec![(x0, y0), (x1, y0), (x1, y1), (x0, y1)];
+        if hole {
+            p.reverse();
+        }
+        Ring::Polygon(p)
+    }
+
+    fn layer(color: Rgba, rings: Vec<Ring>) -> Layer {
+        Layer { color, rings, seams: Vec::new(), buried: Vec::new(), shades: Vec::new() }
+    }
+
+    #[test]
+    fn a_pixel_gets_the_share_of_the_area_in_it() {
+        let black = layer(Rgba::new(0, 0, 0, 255), vec![square(1.25, 1.0, 3.5, 2.5, false)]);
+        let buf = rasterize_layers(&[black], 5, 4, 1);
+        let alpha = |x: usize, y: usize| buf[(y * 5 + x) * 4 + 3];
+        assert_eq!([alpha(0, 1), alpha(1, 1), alpha(2, 1), alpha(3, 1), alpha(4, 1)], [0, 191, 255, 128, 0]);
+        assert_eq!([alpha(1, 2), alpha(2, 2), alpha(3, 2)], [96, 128, 64]);
+        assert_eq!([alpha(2, 0), alpha(2, 3)], [0, 0]);
+    }
+
+    /// Two areas that share a slanted border cover it completely, and the part
+    /// of the drawing outside the view still counts.
+    #[test]
+    fn no_seam_shows_between_neighbours_at_any_zoom() {
+        let red = Rgba::new(200, 0, 0, 255);
+        let layers = [
+            layer(red, vec![Ring::Polygon(vec![(0.0, 0.0), (7.3, 0.0), (2.1, 10.0), (0.0, 10.0)])]),
+            layer(red, vec![Ring::Polygon(vec![(7.3, 0.0), (10.0, 0.0), (10.0, 10.0), (2.1, 10.0)])]),
+        ];
+        for (scale, x, y) in [(1.0, 0.0, 0.0), (7.7, 2.2, 3.1), (40.0, 4.0, 5.0)] {
+            let view = View { width: 37.min((10.0 * scale) as usize), height: 37.min((10.0 * scale) as usize), scale, x, y };
+            let buf = draw(&layers, &view);
+            assert!(buf.chunks(4).all(|p| p == [200, 0, 0, 255]), "a seam at {scale}x");
+        }
+    }
+
+    #[test]
+    fn holes_stay_open() {
+        let l = layer(Rgba::new(9, 9, 9, 255), vec![square(0.0, 0.0, 6.0, 6.0, false), square(2.0, 2.0, 4.0, 4.0, true)]);
+        let buf = rasterize_layers(&[l], 6, 6, 2);
+        assert_eq!(buf[(6 * 12 + 6) * 4 + 3], 0);
+        assert_eq!(buf[(12 + 1) * 4 + 3], 255);
+    }
 
     #[test]
     fn the_comparison_holds_both_pictures_on_a_visible_background() {

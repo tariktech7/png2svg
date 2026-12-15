@@ -10,9 +10,8 @@
 //! hole orientation fixed up by `crate::threed` beforehand). Both shapes go
 //! through [`render_styled`]; [`render`] is the unchanged screen path.
 
-use crate::curve::Cubic;
+use crate::curve::{Cubic, Point};
 use crate::image::Rgba;
-use crate::trace::Point;
 
 /// How the subpaths of one `<path>` combine into a filled region.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -49,14 +48,56 @@ pub enum Ring {
     Cubic(Vec<Cubic>),
 }
 
+impl Ring {
+    /// The area inside, positive for an outline and negative for a hole.
+    fn area(&self) -> f64 {
+        let cross = |a: Point, b: Point| (a.0 * b.1 - b.0 * a.1) / 2.0;
+        match self {
+            Ring::Polygon(p) => (0..p.len()).map(|i| cross(p[i], p[(i + 1) % p.len()])).sum(),
+            Ring::Cubic(chain) => chain
+                .iter()
+                .map(|c| {
+                    let [a, b, c, d] = c.map(|p| (p.x, p.y));
+                    (cross(a, b) * 6.0 + cross(a, c) * 3.0 + cross(a, d) + cross(b, c) * 3.0
+                        + cross(b, d) * 3.0 + cross(c, d) * 6.0) / 10.0
+                })
+                .sum(),
+        }
+    }
+
+    /// The number of points or curves.
+    pub fn len(&self) -> usize {
+        match self {
+            Ring::Polygon(p) => p.len(),
+            Ring::Cubic(c) => c.len(),
+        }
+    }
+}
+
+/// More covered borders than this get the cheap seam cover.
+const SIMPLE_COVER: usize = 6000;
+
+/// Areas of a layer that are filled with a gradient instead of its colour.
+#[derive(Clone, Debug)]
+pub struct Shade {
+    pub gradient: crate::gradient::Gradient,
+    /// The outlines it fills, as positions in [`Layer::rings`].
+    pub rings: Vec<usize>,
+    /// The same for [`Layer::seams`].
+    pub seams: Vec<usize>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Layer {
     pub color: Rgba,
     pub rings: Vec<Ring>,
-    /// Fill this layer with a gradient instead of the flat `color`. The colour
-    /// stays as the base: it is what a renderer without gradient support shows,
-    /// and what the quality report compares against.
-    pub gradient: Option<crate::gradient::Gradient>,
+    /// Open borders with areas that are painted later, for the seam cover.
+    pub seams: Vec<Ring>,
+    /// Holes that are painted over completely: `rings` with these indices can
+    /// be left out when the areas may lie on top of each other.
+    pub buried: Vec<usize>,
+    /// What is shaded. The colour is for everything else.
+    pub shades: Vec<Shade>,
 }
 
 #[derive(Clone, Debug)]
@@ -70,11 +111,18 @@ pub struct Options {
     /// Output compactness, 0..=2 (see [`Optimize`]). `0` is the historical
     /// byte-identical output.
     pub optimize: u8,
-    /// Width of a same-colour stroke along every path, in user units. `0` keeps
-    /// the historical output. Two neighbouring layers meet along a shared edge,
-    /// and an anti-aliased renderer leaves a light hairline in that seam; a
-    /// stroke of this colour, half the width on each side, closes it.
+    /// Two neighbouring areas meet along a shared edge, and an anti-aliased
+    /// renderer lets a hairline of the background through it. With a width here
+    /// the lower area reaches that far under the upper one. `0` keeps the areas
+    /// strictly side by side.
     pub stroke: f64,
+}
+
+/// Do the areas fill the whole canvas, without a hole or a translucent spot?
+fn paints_all(layers: &[Layer], w: usize, h: usize) -> bool {
+    let canvas = (w * h) as f64;
+    let area: f64 = layers.iter().flat_map(|l| &l.rings).map(Ring::area).sum();
+    layers.iter().all(|l| l.color.a == 255) && (area.abs() - canvas).abs() < canvas * 1e-4
 }
 
 fn fmt_num(v: f64, precision: usize) -> String {
@@ -195,12 +243,16 @@ fn polygon_path(d: &mut String, poly: &[Point], precision: usize, mode: Optimize
     *pen = poly[0];
 }
 
-fn cubic_path(d: &mut String, chain: &[Cubic], precision: usize, mode: Optimize, pen: &mut Pen) {
+fn cubic_path(d: &mut String, chain: &[Cubic], precision: usize, mode: Optimize, pen: &mut Pen, close: bool) {
     if chain.is_empty() {
         return;
     }
     let relative = mode != Optimize::Absolute;
-    let start = (chain[0][0].x, chain[0][0].y);
+    // Deltas are measured from the rounded position, or the rounding errors of
+    // a long outline would add up.
+    let grid = 10f64.powi(precision as i32);
+    let round = |p: crate::curve::Pt| ((p.x * grid).round() / grid, (p.y * grid).round() / grid);
+    let start = round(chain[0][0]);
     if relative {
         d.push('m');
         push_point(d, (start.0 - pen.0, start.1 - pen.1), precision);
@@ -209,36 +261,76 @@ fn cubic_path(d: &mut String, chain: &[Cubic], precision: usize, mode: Optimize,
         push_point(d, start, precision);
     }
 
-    // The point the deltas inside this ring are measured from.
-    let mut cursor = chain[0][0];
+    let mut cursor = start;
     let mut last_cmd = ' ';
-    for c in chain {
-        let pts = if relative {
-            let p1 = (c[1].x - cursor.x, c[1].y - cursor.y);
-            let p2 = (c[2].x - cursor.x, c[2].y - cursor.y);
-            let p3 = (c[3].x - cursor.x, c[3].y - cursor.y);
-            [p1, p2, p3]
-        } else {
-            [(c[1].x, c[1].y), (c[2].x, c[2].y), (c[3].x, c[3].y)]
-        };
-        // `c` is the only command here, so in shorthand mode it is written once.
-        let cmd = if relative { 'c' } else { 'C' };
-        if cmd != last_cmd {
-            d.push(cmd);
-            last_cmd = cmd;
-        } else {
-            d.push(' ');
+    for (i, c) in chain.iter().enumerate() {
+        let straight = crate::outline::is_straight(c);
+        let end = round(c[3]);
+        // `Z` draws the last side by itself.
+        if close && straight && i + 1 == chain.len() && end == start {
+            break;
         }
-        push_point(d, pts[0], precision);
-        d.push(' ');
-        push_point(d, pts[1], precision);
-        d.push(' ');
-        push_point(d, pts[2], precision);
-        cursor = c[3];
+        let from = if relative { cursor } else { (0.0, 0.0) };
+        let mut command = |d: &mut String, cmd: char| {
+            let cmd = if relative { cmd.to_ascii_lowercase() } else { cmd };
+            if cmd != last_cmd {
+                d.push(cmd);
+                last_cmd = cmd;
+            } else {
+                d.push(' ');
+            }
+        };
+        if straight {
+            if end == cursor {
+                continue;
+            }
+            if end.1 == cursor.1 {
+                command(d, 'H');
+                d.push_str(&fmt_num(end.0 - from.0, precision));
+            } else if end.0 == cursor.0 {
+                command(d, 'V');
+                d.push_str(&fmt_num(end.1 - from.1, precision));
+            } else {
+                command(d, 'L');
+                push_point(d, (end.0 - from.0, end.1 - from.1), precision);
+            }
+        } else {
+            command(d, 'C');
+            for (k, p) in [round(c[1]), round(c[2]), end].into_iter().enumerate() {
+                if k > 0 {
+                    d.push(' ');
+                }
+                push_point(d, (p.0 - from.0, p.1 - from.1), precision);
+            }
+        }
+        cursor = end;
     }
-    d.push(if relative { 'z' } else { 'Z' });
-    // `z` puts the pen back on the first point of this ring.
-    *pen = start;
+    if close {
+        d.push(if relative { 'z' } else { 'Z' });
+        cursor = start;
+    }
+    *pen = cursor;
+}
+
+/// A border that does not close.
+fn open_path(d: &mut String, border: &Ring, precision: usize, mode: Optimize, pen: &mut Pen) {
+    match border {
+        Ring::Cubic(chain) => cubic_path(d, chain, precision, mode, pen, false),
+        Ring::Polygon(p) => {
+            for (i, q) in p.iter().enumerate() {
+                let relative = mode != Optimize::Absolute;
+                d.push(match (i, relative) {
+                    (0, false) => 'M',
+                    (0, true) => 'm',
+                    (_, false) => 'L',
+                    (_, true) => 'l',
+                });
+                let from = if relative { *pen } else { (0.0, 0.0) };
+                push_point(d, (q.0 - from.0, q.1 - from.1), precision);
+                *pen = *q;
+            }
+        }
+    }
 }
 
 /// Builds a complete SVG document from colour layers (screen output).
@@ -295,105 +387,111 @@ pub fn render_styled(
     let mode = Optimize::from_level(opts.optimize);
 
     // Gradients are defined once, before the paths that use them.
-    let mut defs = String::new();
-    let mut fills: Vec<Option<String>> = Vec::with_capacity(layers.len());
-    for (i, layer) in layers.iter().enumerate() {
-        match &layer.gradient {
-            Some(g) if g.stops.len() >= 2 => {
-                use crate::gradient::Shape;
-                let id = format!("g{i}");
-                let (open, close) = match &g.shape {
-                    Shape::Radial { cx, cy, r } => (
-                        format!(
-                            "    <radialGradient id=\"{}\" gradientUnits=\"userSpaceOnUse\" cx=\"{}\" cy=\"{}\" r=\"{}\">\n",
-                            id,
-                            fmt_num(*cx, opts.precision),
-                            fmt_num(*cy, opts.precision),
-                            fmt_num(*r, opts.precision)
-                        ),
-                        "    </radialGradient>\n",
-                    ),
-                    Shape::Linear { x1, y1, x2, y2 } => (
-                        format!(
-                            "    <linearGradient id=\"{}\" gradientUnits=\"userSpaceOnUse\" x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\">\n",
-                            id,
-                            fmt_num(*x1, opts.precision),
-                            fmt_num(*y1, opts.precision),
-                            fmt_num(*x2, opts.precision),
-                            fmt_num(*y2, opts.precision)
-                        ),
-                        "    </linearGradient>\n",
-                    ),
-                };
-                defs.push_str(&open);
-                for (offset, stop) in &g.stops {
-                    defs.push_str(&format!(
-                        "      <stop offset=\"{}\" stop-color=\"{}\"/>\n",
-                        fmt_num(*offset, 3),
-                        stop.to_hex()
-                    ));
-                }
-                defs.push_str(close);
-                fills.push(Some(format!("url(#{})", id)));
-            }
-            _ => fills.push(None),
-        }
-    }
-    if !defs.is_empty() {
+    let shades: Vec<&Shade> = layers.iter().flat_map(|l| &l.shades).collect();
+    if !shades.is_empty() {
         out.push_str("  <defs>\n");
-        out.push_str(&defs);
+        for (i, shade) in shades.iter().enumerate() {
+            define(&mut out, i, &shade.gradient, opts.precision);
+        }
         out.push_str("  </defs>\n");
     }
+    let mut number = 0;
+
+    // Writing the covered borders a second time is worth it for artwork. In a
+    // photo every area borders on dozens of similar ones: there a thin outline
+    // of its own colour does the job at no cost.
+    let cover = opts.stroke > 0.0;
+    let borders: usize = layers.iter().flat_map(|l| &l.seams).map(Ring::len).sum();
+    let simple = cover && borders > SIMPLE_COVER;
+    let covered = simple && paints_all(layers, opts.width, opts.height);
 
     for (index, layer) in layers.iter().enumerate() {
-        let mut d = String::new();
-        let mut pen: Pen = (0.0, 0.0);
-        for ring in &layer.rings {
-            match ring {
-                Ring::Polygon(poly) => polygon_path(&mut d, poly, opts.precision, mode, &mut pen),
-                Ring::Cubic(chain) => cubic_path(&mut d, chain, opts.precision, mode, &mut pen),
-            }
-        }
-        if d.is_empty() {
-            continue;
-        }
-        let hex = layer.color.to_hex();
         // A palette colour can be translucent when the picture is; `#rrggbb`
         // has no alpha channel, so it travels as `fill-opacity`.
         let alpha = if layer.color.a < 255 {
-            format!(
-                " fill-opacity=\"{}\"",
-                fmt_num(layer.color.a as f64 / 255.0, 3)
-            )
+            format!(" fill-opacity=\"{}\"", fmt_num(layer.color.a as f64 / 255.0, 3))
         } else {
             String::new()
         };
-        let fill = fills[index].clone().unwrap_or_else(|| hex.clone());
-        if opts.stroke > 0.0 {
-            // The stroke is the fill colour, so it only covers the seam the
-            // renderer leaves between two neighbouring paths.
+        // The plain part first, then one path for each gradient.
+        let mut shaded = [vec![false; layer.rings.len()], vec![false; layer.seams.len()]];
+        for s in &layer.shades {
+            s.rings.iter().for_each(|&i| shaded[0][i] = true);
+            s.seams.iter().for_each(|&i| shaded[1][i] = true);
+        }
+        let rest = |of: &[bool]| (0..of.len()).filter(|&i| !of[i]).collect::<Vec<_>>();
+        let mut parts = vec![(layer.color.to_hex(), rest(&shaded[0]), rest(&shaded[1]))];
+        for s in &layer.shades {
+            parts.push((format!("url(#g{number})"), s.rings.clone(), s.seams.clone()));
+            number += 1;
+        }
+        for (part, (fill, rings, seams)) in parts.into_iter().enumerate() {
+            let mut d = String::new();
+            let mut pen: Pen = (0.0, 0.0);
+            // The thin outline still lets a trace of the ground through. So
+            // when the whole canvas is painted, the first colour becomes the
+            // ground.
+            let ground = part == 0 && index == 0 && covered;
+            if ground {
+                let (w, h) = (opts.width as f64, opts.height as f64);
+                let canvas = [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)];
+                polygon_path(&mut d, &canvas, opts.precision, mode, &mut pen);
+            }
+            for i in rings {
+                if ground || cover && layer.buried.contains(&i) {
+                    continue;
+                }
+                match &layer.rings[i] {
+                    Ring::Polygon(p) => polygon_path(&mut d, p, opts.precision, mode, &mut pen),
+                    Ring::Cubic(c) => cubic_path(&mut d, c, opts.precision, mode, &mut pen, true),
+                }
+            }
+            if d.is_empty() {
+                continue;
+            }
+            let outline = if simple {
+                format!(" stroke=\"{fill}\" stroke-width=\"{}\" stroke-linejoin=\"round\"", fmt_num(opts.stroke.min(0.6), 2))
+            } else {
+                String::new()
+            };
             out.push_str(&format!(
-                "  <path fill=\"{}\"{} stroke=\"{}\" stroke-width=\"{}\" stroke-linejoin=\"round\" fill-rule=\"{}\" d=\"{}\"/>\n",
-                fill,
-                alpha,
-                hex,
-                fmt_num(opts.stroke, opts.precision),
+                "  <path fill=\"{fill}\"{alpha}{outline} fill-rule=\"{}\" d=\"{d}\"/>\n",
                 fill_rule.as_str(),
-                d
             ));
-        } else {
-            out.push_str(&format!(
-                "  <path fill=\"{}\"{} fill-rule=\"{}\" d=\"{}\"/>\n",
-                fill,
-                alpha,
-                fill_rule.as_str(),
-                d
-            ));
+            if cover && !simple && !seams.is_empty() {
+                let mut d = String::new();
+                let mut pen: Pen = (0.0, 0.0);
+                for i in seams {
+                    open_path(&mut d, &layer.seams[i], opts.precision, mode, &mut pen);
+                }
+                out.push_str(&format!(
+                    "  <path fill=\"none\" stroke=\"{fill}\" stroke-width=\"{}\" stroke-linejoin=\"round\" vector-effect=\"non-scaling-stroke\" d=\"{d}\"/>\n",
+                    fmt_num(opts.stroke, 2),
+                ));
+            }
         }
     }
 
     out.push_str("</svg>\n");
     out
+}
+
+fn define(out: &mut String, number: usize, g: &crate::gradient::Gradient, precision: usize) {
+    use crate::gradient::Shape;
+    let n = |v: f64| fmt_num(v, precision);
+    let (kind, place) = match &g.shape {
+        Shape::Radial { cx, cy, r } => {
+            ("radial", format!("cx=\"{}\" cy=\"{}\" r=\"{}\"", n(*cx), n(*cy), n(*r)))
+        }
+        Shape::Linear { x1, y1, x2, y2 } => {
+            ("linear", format!("x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\"", n(*x1), n(*y1), n(*x2), n(*y2)))
+        }
+    };
+    out.push_str(&format!("    <{kind}Gradient id=\"g{number}\" gradientUnits=\"userSpaceOnUse\" {place}>"));
+    for (offset, stop) in &g.stops {
+        out.push_str(&format!("<stop offset=\"{}\" stop-color=\"{}\"/>", fmt_num(*offset, 3), stop.to_hex()));
+    }
+    out.push_str(&format!("</{kind}Gradient>\n"));
 }
 
 #[cfg(test)]
@@ -404,7 +502,9 @@ mod tests {
     fn sample() -> (Vec<Layer>, Options) {
         let layers = vec![Layer {
             color: Rgba::new(255, 0, 0, 255),
-            gradient: None,
+            seams: Vec::new(),
+            buried: Vec::new(),
+            shades: Vec::new(),
             rings: vec![Ring::Polygon(vec![
                 (0.0, 0.0),
                 (10.0, 0.0),
@@ -440,7 +540,10 @@ mod tests {
     #[test]
     fn a_gradient_layer_is_written_as_a_radial_gradient() {
         let (mut layers, opts) = sample();
-        layers[0].gradient = Some(crate::gradient::Gradient {
+        layers[0].shades = vec![Shade {
+            rings: (0..layers[0].rings.len()).collect(),
+            seams: Vec::new(),
+            gradient: crate::gradient::Gradient {
             shape: crate::gradient::Shape::Radial {
                 cx: 5.0,
                 cy: 5.0,
@@ -450,7 +553,8 @@ mod tests {
                 (0.0, Rgba::new(255, 0, 0, 255)),
                 (1.0, Rgba::new(0, 0, 255, 255)),
             ],
-        });
+        },
+        }];
         let doc = render(&layers, &opts, None);
         assert!(doc.contains("<defs>"), "{doc}");
         assert!(doc.contains("<radialGradient id=\"g0\""), "{doc}");
@@ -461,7 +565,10 @@ mod tests {
         assert_eq!(d_of(&doc), d_of(&render(&sample().0, &opts, None)));
 
         // A linear ramp is written as a line between two points.
-        layers[0].gradient = Some(crate::gradient::Gradient {
+        layers[0].shades = vec![Shade {
+            rings: (0..layers[0].rings.len()).collect(),
+            seams: Vec::new(),
+            gradient: crate::gradient::Gradient {
             shape: crate::gradient::Shape::Linear {
                 x1: 0.0,
                 y1: 2.0,
@@ -472,7 +579,8 @@ mod tests {
                 (0.0, Rgba::new(0, 0, 0, 255)),
                 (1.0, Rgba::new(255, 255, 255, 255)),
             ],
-        });
+        },
+        }];
         let line = render(&layers, &opts, None);
         assert!(line.contains("<linearGradient id=\"g0\""), "{line}");
         assert!(line.contains("x1=\"0\" y1=\"2\" x2=\"8\" y2=\"2\""), "{line}");
@@ -480,18 +588,15 @@ mod tests {
     }
 
     #[test]
-    fn a_stroke_closes_the_seam_and_zero_keeps_the_old_output() {
-        let (layers, mut opts) = sample();
+    fn the_seam_cover_runs_along_the_shared_borders_only() {
+        let (mut layers, mut opts) = sample();
+        layers[0].seams = vec![Ring::Polygon(vec![(10.0, 0.0), (10.0, 10.0)])];
         let plain = render(&layers, &opts, None);
         assert!(!plain.contains("stroke"), "no stroke by default");
-
         opts.stroke = 0.4;
         let covered = render(&layers, &opts, None);
-        assert!(covered.contains("stroke=\"#ff0000\""), "{covered}");
-        assert!(covered.contains("stroke-width=\"0.4\""), "{covered}");
-        assert!(covered.contains("stroke-linejoin=\"round\""), "{covered}");
-        // The geometry is untouched: the same path data on both sides.
-        assert_eq!(d_of(&plain), d_of(&covered));
+        assert!(covered.contains("fill=\"none\" stroke=\"#ff0000\" stroke-width=\"0.4\" stroke-linejoin=\"round\""), "{covered}");
+        assert!(covered.starts_with(plain.trim_end().trim_end_matches("</svg>")), "the areas are untouched");
     }
 
     #[test]
@@ -659,7 +764,9 @@ mod tests {
         // `h`/`v` nor plain relative `l` alone can encode everything
         vec![Layer {
             color: Rgba::new(0, 0, 0, 255),
-            gradient: None,
+            seams: Vec::new(),
+            buried: Vec::new(),
+            shades: Vec::new(),
             rings: vec![
                 Ring::Polygon(vec![
                     (0.0, 0.0),
@@ -751,7 +858,9 @@ mod tests {
         // ring somewhere else - a traced logo kept only its first shape.
         let poly_layer = Layer {
             color: Rgba::new(0, 0, 0, 255),
-            gradient: None,
+            seams: Vec::new(),
+            buried: Vec::new(),
+            shades: Vec::new(),
             rings: vec![
                 Ring::Polygon(vec![
                     (100.0, 50.0),
@@ -772,7 +881,9 @@ mod tests {
         };
         let cubic_layer = Layer {
             color: Rgba::new(255, 0, 0, 255),
-            gradient: None,
+            seams: Vec::new(),
+            buried: Vec::new(),
+            shades: Vec::new(),
             rings: vec![chain(120.0, 80.0), chain(400.0, 300.0)],
         };
         for layer in [poly_layer, cubic_layer] {
@@ -872,7 +983,9 @@ mod tests {
         }
         let layers = vec![Layer {
             color: Rgba::new(0, 0, 0, 255),
-            gradient: None,
+            seams: Vec::new(),
+            buried: Vec::new(),
+            shades: Vec::new(),
             rings: vec![Ring::Cubic(chain)],
         }];
         let mut sizes = Vec::new();

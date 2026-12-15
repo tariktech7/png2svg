@@ -1,13 +1,13 @@
-//! Colour reduction: exact palettes, median cut, k-means refinement and a
+//! Colour reduction: every pixel gets one entry of a small palette. Plus a
 //! single-colour black & white mode.
 
-use std::collections::HashMap;
-
+use crate::edges::{self, Pixel};
 use crate::image::{Image, Rgba};
+use crate::palette::{self, seen, ByColour, Seen};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
-    /// Keep up to `colors` distinct colours (median cut + k-means).
+    /// Keep up to `colors` distinct colours.
     Color,
     /// Threshold to a single ink colour (classic "black & white" tracing).
     Bw,
@@ -72,24 +72,6 @@ pub struct Quantized {
     pub height: usize,
 }
 
-struct Entry {
-    r: u8,
-    g: u8,
-    b: u8,
-    count: u64,
-}
-
-struct VBox {
-    idx: Vec<usize>,
-    rmin: u8,
-    rmax: u8,
-    gmin: u8,
-    gmax: u8,
-    bmin: u8,
-    bmax: u8,
-    count: u64,
-}
-
 /// Histogram key at reduced colour precision: the low `8 - bits` bits of every
 /// channel are cleared, so colours that differ only in noise land in the same
 /// bucket and become one region. `bits == 8` is the identity.
@@ -97,7 +79,7 @@ struct VBox {
 /// This only affects *region forming*. The bucket still averages the real pixel
 /// values, so the palette keeps full precision — reducing precision must not
 /// wash out the output colour, only merge near-identical ones.
-fn region_key(p: &Rgba, bits: u8) -> u32 {
+pub fn region_key(p: &Rgba, bits: u8) -> u32 {
     let shift = 8 - bits.clamp(1, 8) as u32;
     let q = |c: u8| ((c as u32) >> shift) << shift;
     (q(p.r) << 16) | (q(p.g) << 8) | q(p.b)
@@ -110,7 +92,7 @@ fn region_key(p: &Rgba, bits: u8) -> u32 {
 /// and the extra resolution changes nothing: the bucket still averages real
 /// pixel values, so the palette keeps full precision. Only very large pictures
 /// are coarsened, and only down to five bits.
-fn region_precision(bits: u8, pixels: usize) -> u8 {
+pub fn region_precision(bits: u8, pixels: usize) -> u8 {
     let need = match pixels {
         n if n > 16_000_000 => 5,
         n if n > 4_000_000 => 6,
@@ -180,28 +162,10 @@ pub fn quantize(img: &Image, opts: &Options) -> Quantized {
     let mut labels = vec![-1i32; n];
     let visible: Vec<bool> = img.pixels.iter().map(|p| p.a >= opts.alpha_threshold).collect();
 
-    // Composite semi-transparent edge pixels (alpha in `(threshold, 255)`) onto
-    // the opaque neighbourhood before colour reduction.  A renderer leaves a
-    // 1-2 px soft edge at every alpha boundary; without this, that band is
-    // hard-quantised into a spurious third colour and shows up as a fringe.
-    // Blending it onto the opaque neighbours lets it resolve to whichever side
-    // it mostly covers, so the soft edge collapses into the region instead of
-    // becoming a speckled seam.  See docs/CONVERTER-ISSUES.md §5.  Fully
-    // opaque (255) and already-transparent pixels are left untouched, so images
-    // without a soft alpha edge pay nothing but a cheap scan.
-    let has_semi = img
-        .pixels
-        .iter()
-        .any(|p| p.a > opts.alpha_threshold as u8 && p.a < 255);
-    let mut pix = img.pixels.clone();
-    if has_semi {
-        composite_semitransparent(&mut pix, img.width, img.height, opts.alpha_threshold);
-    }
-
     if opts.mode == Mode::Bw {
         // Which pixels count as ink. `None` means "decide per pixel below".
         let adaptive = if opts.bw_adaptive {
-            Some(adaptive_ink(&pix, &visible, img.width, img.height, opts))
+            Some(adaptive_ink(&img.pixels, &visible, img.width, img.height, opts))
         } else {
             None
         };
@@ -214,7 +178,7 @@ pub fn quantize(img: &Image, opts: &Options) -> Quantized {
 
         let mut sum = [0u64; 3];
         let mut count = 0u64;
-        for (i, p) in pix.iter().enumerate() {
+        for (i, p) in img.pixels.iter().enumerate() {
             if !visible[i] || !is_ink(i, p) {
                 continue;
             }
@@ -236,14 +200,14 @@ pub fn quantize(img: &Image, opts: &Options) -> Quantized {
             }
         });
         let mut any = false;
-        for (i, p) in pix.iter().enumerate() {
+        for (i, p) in img.pixels.iter().enumerate() {
             if visible[i] && is_ink(i, p) {
                 labels[i] = 0;
                 any = true;
             }
         }
         let mut palette = if any { vec![fg] } else { Vec::new() };
-        remove_speckles(&mut labels, img.width, img.height, opts.despeckle);
+        remove_speckles(&mut labels, img, &palette, opts.despeckle);
         if let Some(alphas) = median_alphas(img, &labels, palette.len()) {
             palette[0].a = alphas[0];
         }
@@ -255,125 +219,27 @@ pub fn quantize(img: &Image, opts: &Options) -> Quantized {
         };
     }
 
-    // --- histogram over unique visible RGB values -------------------------
     let precision = region_precision(opts.color_precision, n);
-    let mut hist: HashMap<u32, (u64, u64, u64, u64)> = HashMap::new();
-    for (i, p) in pix.iter().enumerate() {
-        if !visible[i] {
-            continue;
-        }
-        let e = hist.entry(region_key(p, precision)).or_insert((0, 0, 0, 0));
-        e.0 += 1;
-        e.1 += p.r as u64;
-        e.2 += p.g as u64;
-        e.3 += p.b as u64;
-    }
-
-    let mut entries: Vec<Entry> = hist
-        .into_iter()
-        .map(|(_, (c, r, g, b))| Entry {
-            r: (r / c) as u8,
-            g: (g / c) as u8,
-            b: (b / c) as u8,
-            count: c,
-        })
-        .collect();
-    // Sort by frequency, breaking ties on the RGB value itself.  The
-    // histogram above is a HashMap, whose iteration order is seeded randomly
-    // per process; without a total order here, images with many equally
-    // frequent colours (e.g. smooth gradients) would produce a different
-    // palette on every run.
-    entries.sort_by(|a, b| {
-        b.count
-            .cmp(&a.count)
-            .then(a.r.cmp(&b.r))
-            .then(a.g.cmp(&b.g))
-            .then(a.b.cmp(&b.b))
-    });
-
-    if entries.is_empty() {
-        return Quantized {
-            palette: Vec::new(),
-            labels,
-            width: img.width,
-            height: img.height,
-        };
-    }
-
-    let target = opts.colors.max(1).min(256);
-    let mut palette: Vec<Rgba> = if !opts.palette.is_empty() {
+    let kinds = edges::classify(img, opts.alpha_threshold);
+    let mut palette: Vec<Rgba> = if opts.palette.is_empty() {
+        let entries = palette::colours(img, &kinds, |p| region_key(p, precision));
+        palette::choose(&entries, opts.colors.clamp(1, 256), opts.kmeans_iterations)
+    } else {
         // A caller-supplied palette is authoritative: every pixel is snapped to
         // the nearest entry, and entries that end up with no pixels are dropped
         // by the area pass below. This is the only way to guarantee an exact
         // swatch in the output, which is what brand colours need.
         opts.palette.iter().copied().take(256).collect()
-    } else if entries.len() <= target {
-        entries
-            .iter()
-            .map(|e| Rgba::new(e.r, e.g, e.b, 255))
-            .collect()
-    } else {
-        let boxes = median_cut(&entries, target);
-        let mut pal: Vec<Rgba> = boxes.iter().map(|b| average_color(&entries, b)).collect();
-        if opts.kmeans_iterations > 0 {
-            refine(&entries, &mut pal, opts.kmeans_iterations);
-        }
-        pal
     };
     dedupe(&mut palette);
+    if palette.is_empty() {
+        return Quantized { palette, labels, width: img.width, height: img.height };
+    }
+    label(img, &kinds, &palette, precision, &mut labels);
 
-    // --- assign every pixel to its nearest palette colour -----------------
-    //
-    // The lookup is cached per region, not per exact colour, so a photo cannot
-    // grow a cache of millions of entries. Rows are independent, so the pass
-    // goes out to the cores.
-    let threads = crate::parallel::threads().min(img.height).max(1);
-    let band = (img.height + threads - 1) / threads;
-    let row_len = img.width.max(1);
-    std::thread::scope(|scope| {
-        for (band_index, (lab_chunk, pix_chunk)) in labels
-            .chunks_mut(band * row_len)
-            .zip(pix.chunks(band * row_len))
-            .enumerate()
-        {
-            let palette = &palette;
-            let visible = &visible;
-            scope.spawn(move || {
-                let mut cache: HashMap<u32, i32> = HashMap::new();
-                let base = band_index * band * row_len;
-                for (k, p) in pix_chunk.iter().enumerate() {
-                    if !visible[base + k] {
-                        continue;
-                    }
-                    let key = region_key(p, precision);
-                    let label = match cache.get(&key) {
-                        Some(&l) => l,
-                        None => {
-                            let mut best = 0i32;
-                            let mut best_d = f64::MAX;
-                            for (k, c) in palette.iter().enumerate() {
-                                let d = p.dist2(*c);
-                                if d < best_d {
-                                    best_d = d;
-                                    best = k as i32;
-                                }
-                            }
-                            cache.insert(key, best);
-                            best
-                        }
-                    };
-                    lab_chunk[k] = label;
-                }
-            });
-        }
-    });
-
-    // Remove isolated 1-px specks (salt-and-pepper noise) from the label map.
-    // A speck is a pixel whose every 8-neighbour shares the *same* other label
-    // (including the background label `-1`); such a pixel is flipped to that
-    // label.  A genuine 1-px line survives because its along-line neighbours
-    // carry its own label.  See docs/CONVERTER-ISSUES.md §7.
-    despeckle_labels(&mut labels, img.width, img.height);
+    // Specks go before the colours are counted, so a stray colour cannot
+    // survive as a tiny island.
+    remove_speckles(&mut labels, img, &palette, opts.despeckle);
 
     // --- order layers by descending area so large shapes paint first ------
     let mut counts = vec![0u64; palette.len()];
@@ -396,14 +262,9 @@ pub fn quantize(img: &Image, opts: &Options) -> Quantized {
         }
     }
 
-    // Drop noise specks before tracing so a stray colour cannot survive as a
-    // tiny inland island (see `remove_speckles`).
-    remove_speckles(&mut labels, img.width, img.height, opts.despeckle);
-
     // A translucent picture keeps its translucency: the palette colour itself
-    // is opaque (the semi-transparent edges were composited onto their
-    // neighbours before reduction), so the alpha of the area is read back from
-    // the picture. Without this a 50 % disc came out solid.
+    // is opaque, so the alpha of the area is read back from the picture.
+    // Without this a 50 % disc came out solid.
     if let Some(alphas) = median_alphas(img, &labels, new_palette.len()) {
         for (colour, a) in new_palette.iter_mut().zip(alphas) {
             colour.a = a;
@@ -418,104 +279,72 @@ pub fn quantize(img: &Image, opts: &Options) -> Quantized {
     }
 }
 
-/// Largest connected component (4-connectivity) of a label that is still
-/// removed as speckle. Mirrors VTracer's `filter_speckle`: an island of at most
-/// this many pixels is noise, not a shape, so it is merged into its surroundings
-/// before tracing. Set to 0 to disable.
-///
-/// Solid shapes are a single large component, so nothing they contain is ever
-/// removed — only genuine specks (isolated or perimeter-2 pixels) go. The smooth
-/// baselines (`disc`, `rings`, `rounded`) therefore keep a byte-identical mask.
-const SPECKLE_MAX_AREA: usize = 2;
+/// Further from every palette colour than this (squared), a pixel outside the
+/// even areas does not get to pick among all of them, only among its
+/// neighbours'. It is compression noise or the crossing of several edges.
+const STRAY: f32 = 0.06 * 0.06;
 
-/// Remove small connected components from the label map.
-///
-/// Every 4-connected component of a foreground label (`>= 0`) whose pixel count
-/// is `<= max_area` is reassigned to the most frequent neighbouring label (or to
-/// background `-1` when the neighbours are background). This is a deterministic
-/// BFS over a fixed neighbour order, so it does not affect reproducibility.
-///
-/// Runs *before* tracing, which complements `min_area`: `min_area` only drops
-/// rings below a threshold, but a stray colour whose nearest palette entry
-/// differs from its surroundings can form a small ring that clears `min_area`
-/// and survives as a real inland island. Cleaning the label map first kills
-/// those.
-fn remove_speckles(labels: &mut [i32], w: usize, h: usize, max_area: usize) {
-    if max_area == 0 || w == 0 || h == 0 {
-        return;
-    }
-    let n = w * h;
-    let mut visited = vec![false; n];
-    let mut stack: Vec<usize> = Vec::with_capacity(64);
-    let mut comp: Vec<usize> = Vec::with_capacity(max_area + 1);
-    const NEIGH: [(i64, i64); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
-
-    for start in 0..n {
-        if visited[start] || labels[start] < 0 {
-            continue;
-        }
-        let label = labels[start];
-        comp.clear();
-        stack.clear();
-        stack.push(start);
-        visited[start] = true;
-        while let Some(p) = stack.pop() {
-            comp.push(p);
-            let x = (p % w) as i64;
-            let y = (p / w) as i64;
-            for &(dx, dy) in NEIGH.iter() {
-                let (nx, ny) = (x + dx, y + dy);
-                if nx < 0 || ny < 0 || nx >= w as i64 || ny >= h as i64 {
-                    continue;
-                }
-                let ni = ny as usize * w + nx as usize;
-                if visited[ni] || labels[ni] != label {
-                    continue;
-                }
-                visited[ni] = true;
-                stack.push(ni);
-            }
-        }
-        if comp.len() <= max_area {
-            // Adopt the most frequent neighbouring label (background counts).
-            let mut nbrs: Vec<i32> = Vec::with_capacity(comp.len() * 4);
-            for &p in comp.iter() {
-                let x = (p % w) as i64;
-                let y = (p / w) as i64;
-                for &(dx, dy) in NEIGH.iter() {
-                    let (nx, ny) = (x + dx, y + dy);
-                    if nx < 0 || ny < 0 || nx >= w as i64 || ny >= h as i64 {
+/// Give every visible pixel its palette entry.
+fn label(img: &Image, kinds: &[Pixel], palette: &[Rgba], precision: u8, labels: &mut [i32]) {
+    let (w, h) = (img.width, img.height);
+    let colours: Vec<Seen> = palette.iter().map(|c| seen(*c)).collect();
+    let mut open = vec![false; w * h];
+    // With this many shades the steps of an edge are colours of the palette
+    // too, and a fine line keeps its soft sides.
+    let shaded = palette.len() > 32;
+    let band = h.div_ceil(crate::parallel::threads()).max(1) * w;
+    // The lookup is kept per group of nearly equal colours, so a photo cannot
+    // grow a cache of millions of entries.
+    std::thread::scope(|scope| {
+        for (i, (labels, open)) in labels.chunks_mut(band).zip(open.chunks_mut(band)).enumerate() {
+            let colours = &colours;
+            scope.spawn(move || {
+                let mut known: ByColour<(i32, bool)> = ByColour::default();
+                for (k, (label, open)) in labels.iter_mut().zip(open).enumerate() {
+                    let kind = kinds[i * band + k];
+                    if !(kind.has_colour() || shaded && matches!(kind, Pixel::Soft(_))) {
                         continue;
                     }
-                    let nl = labels[ny as usize * w + nx as usize];
-                    if nl != label {
-                        nbrs.push(nl);
-                    }
+                    let p = &img.pixels[i * band + k];
+                    let (near, stray) = *known.entry(region_key(p, precision)).or_insert_with(|| {
+                        let (near, far) = palette::closest(&seen(*p), colours);
+                        (near as i32, far > STRAY)
+                    });
+                    *label = near;
+                    *open = !shaded && stray && kind == Pixel::Busy;
                 }
-            }
-            let mut best = -1i32;
-            let mut best_c = 0usize;
-            if !nbrs.is_empty() {
-                nbrs.sort_unstable();
-                let mut cur = nbrs[0];
-                let mut cur_c = 0usize;
-                for &v in nbrs.iter() {
-                    if v == cur {
-                        cur_c += 1;
-                    } else {
-                        cur = v;
-                        cur_c = 1;
-                    }
-                    if cur_c > best_c {
-                        best_c = cur_c;
-                        best = cur;
-                    }
-                }
-            }
-            for &p in comp.iter() {
-                labels[p] = best;
-            }
+            });
         }
+    });
+    if shaded {
+        let kinds: Vec<Pixel> =
+            kinds.iter().map(|k| if matches!(k, Pixel::Soft(_)) { Pixel::Busy } else { *k }).collect();
+        edges::assign(labels, &kinds, open, img, palette);
+    } else {
+        edges::assign(labels, kinds, open, img, palette);
+    }
+    // Nothing around it to go by: the closest colour of all.
+    for (i, l) in labels.iter_mut().enumerate() {
+        if *l < 0 && matches!(kinds[i], Pixel::Soft(_) | Pixel::Rim(true) | Pixel::Busy) {
+            *l = palette::closest(&seen(img.pixels[i]), &colours).0 as i32;
+        }
+    }
+}
+
+/// The default for [`Options::despeckle`].
+const SPECKLE_MAX_AREA: usize = 2;
+
+/// Dissolve areas of at most `max_area` pixels into what surrounds them. Each
+/// pixel takes the neighbouring colour that is closest to its own, so a thin
+/// step of a ramp goes to the steps beside it and not to whatever is largest.
+fn remove_speckles(labels: &mut [i32], img: &Image, palette: &[Rgba], max_area: usize) {
+    let (w, h) = (img.width, img.height);
+    if max_area == 0 {
+        return;
+    }
+    if let Some(open) = edges::small_areas(labels, w, h, |l, size, _, _| l >= 0 && size <= max_area) {
+        let colours: Vec<Seen> = palette.iter().map(|c| seen(*c)).collect();
+        edges::grow(labels, open, (w, h), 1, &colours, |i| seen(img.pixels[i]));
     }
 }
 
@@ -564,255 +393,6 @@ fn dedupe(palette: &mut Vec<Rgba>) {
         }
     }
     *palette = seen;
-}
-
-fn make_box(entries: &[Entry], idx: Vec<usize>) -> VBox {
-    let (mut rmin, mut rmax) = (255u8, 0u8);
-    let (mut gmin, mut gmax) = (255u8, 0u8);
-    let (mut bmin, mut bmax) = (255u8, 0u8);
-    let mut count = 0u64;
-    for &i in &idx {
-        let e = &entries[i];
-        rmin = rmin.min(e.r);
-        rmax = rmax.max(e.r);
-        gmin = gmin.min(e.g);
-        gmax = gmax.max(e.g);
-        bmin = bmin.min(e.b);
-        bmax = bmax.max(e.b);
-        count += e.count;
-    }
-    VBox {
-        idx,
-        rmin,
-        rmax,
-        gmin,
-        gmax,
-        bmin,
-        bmax,
-        count,
-    }
-}
-
-fn median_cut(entries: &[Entry], target: usize) -> Vec<VBox> {
-    let mut boxes = vec![make_box(entries, (0..entries.len()).collect())];
-    while boxes.len() < target {
-        let mut best: Option<usize> = None;
-        let mut best_score = 0u64;
-        for (i, b) in boxes.iter().enumerate() {
-            if b.idx.len() < 2 {
-                continue;
-            }
-            let range = (b.rmax - b.rmin)
-                .max(b.gmax - b.gmin)
-                .max(b.bmax - b.bmin) as u64;
-            let score = range * b.count.max(1);
-            if score > best_score {
-                best_score = score;
-                best = Some(i);
-            }
-        }
-        let bi = match best {
-            Some(i) => i,
-            None => break,
-        };
-        let b = boxes.swap_remove(bi);
-
-        let rr = b.rmax - b.rmin;
-        let gr = b.gmax - b.gmin;
-        let br = b.bmax - b.bmin;
-        let channel = if rr >= gr && rr >= br {
-            0
-        } else if gr >= br {
-            1
-        } else {
-            2
-        };
-
-        let mut idx = b.idx.clone();
-        idx.sort_by_key(|&i| match channel {
-            0 => entries[i].r,
-            1 => entries[i].g,
-            _ => entries[i].b,
-        });
-
-        let half = b.count / 2;
-        let mut acc = 0u64;
-        let mut split = 0usize;
-        for (k, &i) in idx.iter().enumerate() {
-            acc += entries[i].count;
-            if acc > half {
-                split = k + 1;
-                break;
-            }
-        }
-        if split == 0 || split >= idx.len() {
-            split = idx.len() / 2;
-            if split == 0 {
-                split = 1;
-            }
-        }
-
-        let right = idx.split_off(split);
-        boxes.push(make_box(entries, idx));
-        boxes.push(make_box(entries, right));
-    }
-    boxes
-}
-
-fn average_color(entries: &[Entry], b: &VBox) -> Rgba {
-    let (mut sr, mut sg, mut sb, mut c) = (0u64, 0u64, 0u64, 0u64);
-    for &i in &b.idx {
-        let e = &entries[i];
-        sr += e.r as u64 * e.count;
-        sg += e.g as u64 * e.count;
-        sb += e.b as u64 * e.count;
-        c += e.count;
-    }
-    if c == 0 {
-        return Rgba::new(0, 0, 0, 255);
-    }
-    Rgba::new((sr / c) as u8, (sg / c) as u8, (sb / c) as u8, 255)
-}
-
-fn refine(entries: &[Entry], palette: &mut [Rgba], iterations: u32) {
-    if palette.len() < 2 {
-        return;
-    }
-    for _ in 0..iterations {
-        let mut sums = vec![[0f64; 3]; palette.len()];
-        let mut weights = vec![0f64; palette.len()];
-        for e in entries {
-            let px = Rgba::new(e.r, e.g, e.b, 255);
-            let mut best = 0usize;
-            let mut best_d = f64::MAX;
-            for (k, c) in palette.iter().enumerate() {
-                let d = px.dist2(*c);
-                if d < best_d {
-                    best_d = d;
-                    best = k;
-                }
-            }
-            let w = e.count as f64;
-            sums[best][0] += e.r as f64 * w;
-            sums[best][1] += e.g as f64 * w;
-            sums[best][2] += e.b as f64 * w;
-            weights[best] += w;
-        }
-        for k in 0..palette.len() {
-            if weights[k] > 0.0 {
-                palette[k] = Rgba::new(
-                    (sums[k][0] / weights[k]).round().clamp(0.0, 255.0) as u8,
-                    (sums[k][1] / weights[k]).round().clamp(0.0, 255.0) as u8,
-                    (sums[k][2] / weights[k]).round().clamp(0.0, 255.0) as u8,
-                    255,
-                );
-            }
-        }
-    }
-}
-
-/// Collapses the soft alpha edge of an image onto the opaque neighbourhood.
-///
-/// Every pixel with `threshold < a < 255` is blended (by its own coverage `a`)
-/// over the average of its fully-opaque 4/8-neighbours and then made fully
-/// opaque.  A pixel that has no opaque neighbour is left alone.  The result is
-/// that a 1-2 px anti-aliased alpha boundary resolves to whichever side it
-/// mostly covers instead of being quantised into a third colour.  Pixels that
-/// are already fully opaque or already transparent are never touched, so images
-/// without a soft edge are unchanged.
-fn composite_semitransparent(pixels: &mut [Rgba], w: usize, h: usize, threshold: u8) {
-    for y in 0..h {
-        for x in 0..w {
-            let i = y * w + x;
-            let p = pixels[i];
-            if p.a <= threshold || p.a >= 255 {
-                continue;
-            }
-            let mut r = 0u32;
-            let mut g = 0u32;
-            let mut b = 0u32;
-            let mut n = 0u32;
-            for dy in -1i64..=1 {
-                for dx in -1i64..=1 {
-                    if dx == 0 && dy == 0 {
-                        continue;
-                    }
-                    let nx = x as i64 + dx;
-                    let ny = y as i64 + dy;
-                    if nx < 0 || ny < 0 || nx >= w as i64 || ny >= h as i64 {
-                        continue;
-                    }
-                    let q = pixels[ny as usize * w + nx as usize];
-                    if q.a >= 255 {
-                        r += q.r as u32;
-                        g += q.g as u32;
-                        b += q.b as u32;
-                        n += 1;
-                    }
-                }
-            }
-            if n == 0 {
-                continue;
-            }
-            let ar = p.a as f64 / 255.0;
-            let inv = 1.0 - ar;
-            pixels[i] = Rgba::new(
-                (p.r as f64 * ar + (r / n) as f64 * inv).round().clamp(0.0, 255.0) as u8,
-                (p.g as f64 * ar + (g / n) as f64 * inv).round().clamp(0.0, 255.0) as u8,
-                (p.b as f64 * ar + (b / n) as f64 * inv).round().clamp(0.0, 255.0) as u8,
-                255,
-            );
-        }
-    }
-}
-
-/// Removes isolated 1-px specks from a label map.
-///
-/// A pixel is a speck when *every* one of its 8-neighbours that exists carries
-/// the *same* label and that label differs from the pixel's own.  Such a pixel
-/// is snapped to the neighbour label (the background label `-1` counts as a
-/// valid target).  A genuine 1-px line survives because at least one neighbour
-/// along the line shares its own label, so the "all neighbours identical and
-/// different" test fails.
-fn despeckle_labels(labels: &mut [i32], w: usize, h: usize) {
-    let src = labels.to_vec();
-    for y in 0..h {
-        for x in 0..w {
-            let idx = y * w + x;
-            let self_l = src[idx];
-            let mut neighbour: Option<i32> = None;
-            let mut isolated = true;
-            'outer: for dy in -1i64..=1 {
-                for dx in -1i64..=1 {
-                    if dx == 0 && dy == 0 {
-                        continue;
-                    }
-                    let nx = x as i64 + dx;
-                    let ny = y as i64 + dy;
-                    if nx < 0 || ny < 0 || nx >= w as i64 || ny >= h as i64 {
-                        continue;
-                    }
-                    let nl = src[ny as usize * w + nx as usize];
-                    if nl == self_l {
-                        isolated = false;
-                        break 'outer;
-                    }
-                    match neighbour {
-                        None => neighbour = Some(nl),
-                        Some(v) => {
-                            if v != nl {
-                                isolated = false;
-                                break 'outer;
-                            }
-                        }
-                    }
-                }
-            }
-            if isolated && neighbour.is_some() {
-                labels[idx] = neighbour.unwrap();
-            }
-        }
-    }
 }
 
 /// Is this edge area a frame around the picture rather than a background?
@@ -1025,70 +605,39 @@ mod tests {
         assert_eq!(clear_border_components(&mut labels, w, h), 0);
     }
 
-    #[test]
-    fn despeckle_removes_isolated_specks() {
-        // 5x5 field of label 0 (red) with a single green speck in the middle
-        // and a single speck of background (-1) in a far corner.  The two specks
-        // must not be neighbours of each other (that would make their own
-        // neighbourhoods non-uniform and they would correctly survive).
-        let w = 5;
-        let h = 5;
-        let mut labels = vec![0i32; w * h];
-        labels[12] = 3; // isolated green speck at (2,2), all neighbours are 0
-        labels[24] = -1; // isolated background speck at (4,4), all neighbours are 0
-        despeckle_labels(&mut labels, w, h);
-        assert_eq!(labels[12], 0, "green speck should be absorbed");
-        assert_eq!(labels[24], 0, "background speck should be absorbed");
-        assert!(labels.iter().all(|&l| l == 0));
+    const FIELD: [Rgba; 2] = [Rgba::new(250, 250, 250, 255), Rgba::new(200, 30, 30, 255)];
+
+    fn drawn(labels: &[i32], w: usize) -> Image {
+        let pixels = labels.iter().map(|&l| FIELD[l.max(0) as usize]).collect();
+        Image { width: w, height: labels.len() / w, pixels }
     }
 
     #[test]
-    fn a_sliver_goes_when_the_speckle_limit_covers_it() {
-        // A 2x2 island of its own colour inside a solid field. This is the
-        // microscopic area that forms between two regions or on a curve; the
-        // old limit of 2 keeps it, the cleanup the MCP asks for removes it.
+    fn an_island_goes_when_the_limit_covers_it() {
         let (w, h) = (12usize, 12usize);
         let mut labels = vec![0i32; w * h];
-        for y in 5..7 {
-            for x in 5..7 {
-                labels[y * w + x] = 1;
-            }
+        for i in [5, 6, 17, 18] {
+            labels[4 * w + i] = 1;
         }
-        let mut untouched = labels.clone();
-        remove_speckles(&mut untouched, w, h, 2);
-        assert!(untouched.contains(&1), "a 4 px island survives a limit of 2");
-
-        let mut cleaned = labels.clone();
-        remove_speckles(&mut cleaned, w, h, 6);
-        assert!(!cleaned.contains(&1), "a 4 px island is absorbed at a limit of 6");
-        assert!(cleaned.iter().all(|&l| l == 0), "it takes the colour around it");
+        let img = drawn(&labels, w);
+        let mut kept = labels.clone();
+        remove_speckles(&mut kept, &img, &FIELD, 3);
+        assert_eq!(kept, labels, "four pixels survive a limit of three");
+        remove_speckles(&mut labels, &img, &FIELD, 4);
+        assert!(labels.iter().all(|&l| l == 0), "they take the colour around them");
     }
 
     #[test]
-    fn despeckle_keeps_a_one_pixel_line() {
-        // A horizontal 1-px line of label 1 across a label-0 field.  Every line
-        // pixel has a same-label neighbour along the line, so it must survive.
-        let w = 7;
-        let h = 3;
-        let mut labels = vec![0i32; w * h];
+    fn a_one_pixel_line_is_no_speck_even_on_the_diagonal() {
+        let w = 9;
+        let mut labels = vec![0i32; w * w];
         for x in 0..w {
-            labels[1 * w + x] = 1;
+            labels[x * w + x] = 1;
         }
-        despeckle_labels(&mut labels, w, h);
-        for x in 0..w {
-            assert_eq!(labels[1 * w + x], 1, "line pixel {x} must survive");
-        }
-    }
-
-    #[test]
-    fn despeckle_is_a_noop_on_clean_images() {
-        // A solid field has no isolated pixel; despeckle must change nothing.
-        let img = solid(20, 20, Rgba::new(10, 20, 30, 255));
-        let q = quantize(&img, &opts());
-        let before = q.labels.clone();
-        let mut after = before.clone();
-        despeckle_labels(&mut after, q.width, q.height);
-        assert_eq!(before, after, "clean image must be untouched");
+        let img = drawn(&labels, w);
+        let before = labels.clone();
+        remove_speckles(&mut labels, &img, &FIELD, 6);
+        assert_eq!(labels, before);
     }
 
     #[test]

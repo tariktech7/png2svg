@@ -19,7 +19,7 @@ use crate::preset::PresetKind;
 use crate::editor::{Editor, Expand};
 use crate::image::Image;
 use crate::pipeline::Geometry;
-use crate::preview::{rasterize_layers, vector_scale};
+use crate::preview::rasterize_layers;
 use crate::svg::Layer;
 
 // ------------------------------------------------------------------ palette ----
@@ -155,7 +155,7 @@ struct Built {
     vector_buf: Vec<u8>,
     vector_size: (usize, usize),
     quality: crate::quality::Report,
-    ring_cache: crate::pipeline::RingCache,
+    ring_cache: crate::pipeline::Outlines,
     /// The vector layers themselves, in the pixel size of `editor`.
     layers: Vec<Layer>,
     ms: u128,
@@ -196,7 +196,7 @@ pub struct EditorApp {
     editor: Option<Editor>,
     /// Outline cache for the render path: dragging a curve slider only fits the
     /// outlines again instead of walking the picture per colour.
-    ring_cache: crate::pipeline::RingCache,
+    ring_cache: crate::pipeline::Outlines,
     svg: String,
     geometry: Geometry,
 
@@ -365,7 +365,7 @@ impl EditorApp {
             cfg: tuned_cfg(),
             trace_cfg: Config::default(),
             editor: None,
-            ring_cache: crate::pipeline::RingCache::default(),
+            ring_cache: crate::pipeline::Outlines::default(),
             svg: String::new(),
             geometry: Geometry::default(),
             view: ViewMode::Vector,
@@ -724,16 +724,17 @@ impl EditorApp {
             .and_then(|p| p.file_name())
             .map(|n| n.to_string_lossy().into_owned());
         let t = std::time::Instant::now();
-        let (svg, layers) = crate::pipeline::render_from_cached(
+        let layers = crate::pipeline::build_layers_cached(
             &ed.labels,
             &ed.palette,
             ed.width,
             ed.height,
+            self.source.as_ref(),
             &self.trace_cfg,
-            title.as_deref(),
             ed.version(),
             &mut self.ring_cache,
         );
+        let svg = crate::pipeline::document(&layers, ed.width, ed.height, &self.trace_cfg, title.as_deref());
         crate::pipeline::timing("gui svg", t);
         let t = std::time::Instant::now();
         self.geometry = crate::pipeline::analyse(&layers, ed.width, ed.height);
@@ -742,7 +743,7 @@ impl EditorApp {
         let t = std::time::Instant::now();
         self.raster_buf = raster_from(ed);
         crate::pipeline::timing("gui raster", t);
-        let vs = vector_scale(ed.width, ed.height);
+        let vs = 1;
         let t = std::time::Instant::now();
         self.vector_buf = rasterize_layers(&layers, ed.width, ed.height, vs);
         crate::pipeline::timing("gui vector", t);
@@ -3253,19 +3254,11 @@ impl EditorApp {
             }
             ui.add_space(4.0);
             changed |= slider_row(ui, "corner", &mut self.cfg.corner_deg, 10.0, 120.0, 0, "\u{00b0}");
-            changed |= slider_row(ui, "detail", &mut self.cfg.length_threshold, 1.0, 12.0, 1, "px");
-            changed |= slider_row(ui, "splice", &mut self.cfg.splice_deg, 10.0, 90.0, 0, "\u{00b0}");
-            changed |= slider_row(ui, "fit error", &mut self.cfg.fit_error, 1.0, 20.0, 1, "px");
-            changed |= slider_row(ui, "simplify", &mut self.cfg.simplify, 0.0, 2.0, 2, "");
-            changed |= slider_row(ui, "drop areas", &mut self.cfg.min_area, 1.0, 200.0, 0, "px");
+                    changed |= slider_row(ui, "fit error", &mut self.cfg.fit_error, 0.1, 3.0, 2, "px");
+                changed |= slider_row(ui, "drop areas", &mut self.cfg.min_area, 1.0, 200.0, 0, "px");
             changed |= slider_row(ui, "seam cover", &mut self.cfg.seam_cover, 0.0, 1.5, 2, "");
             if matches!(self.cfg.fit, crate::cli::FitMode::Polygon) {
                 changed |= slider_row(ui, "tolerance", &mut self.cfg.tolerance, 0.0, 6.0, 2, "px");
-                let mut smooth = self.cfg.smooth as f64;
-                if slider_row(ui, "smooth", &mut smooth, 0.0, 5.0, 0, "") {
-                    self.cfg.smooth = smooth.round() as u32;
-                    changed = true;
-                }
             }
             if ui
                 .checkbox(&mut self.cfg.gradients, egui::RichText::new("Gradients").size(12.0))
@@ -3509,13 +3502,14 @@ impl EditorApp {
         };
         // A picture with a removed background prints as its own outline.
         let base = if ed.labels.iter().any(|&l| l < 0) {
-            Some(crate::stl::silhouette_rings(
+            Some(crate::stl::silhouette_rings(&crate::pipeline::silhouette(
                 &ed.labels,
+                &ed.palette,
                 w,
                 h,
-                &self.trace_cfg.fit_params(),
-                self.trace_cfg.min_area,
-            ))
+                self.source.as_ref(),
+                &self.trace_cfg,
+            )))
         } else {
             None
         };
@@ -3584,7 +3578,7 @@ impl EditorApp {
             layer.color.g.hash(&mut h);
             layer.color.b.hash(&mut h);
             layer.color.a.hash(&mut h);
-            layer.gradient.is_some().hash(&mut h);
+            layer.shades.len().hash(&mut h);
             layer.rings.len().hash(&mut h);
             for ring in &layer.rings {
                 match ring {
@@ -3644,13 +3638,14 @@ impl EditorApp {
         };
         let key = self.preview_mesh_key();
         let base = if ed.labels.iter().any(|&l| l < 0) {
-            Some(crate::stl::silhouette_rings(
+            Some(crate::stl::silhouette_rings(&crate::pipeline::silhouette(
                 &ed.labels,
+                &ed.palette,
                 w,
                 h,
-                &self.trace_cfg.fit_params(),
-                self.trace_cfg.min_area,
-            ))
+                self.source.as_ref(),
+                &self.trace_cfg,
+            )))
         } else {
             None
         };
@@ -5185,20 +5180,11 @@ fn title_case(s: &str) -> String {
     }
 }
 
+/// The settings of a window that has not seen a picture yet.
 fn tuned_cfg() -> Config {
     let mut cfg = Config::default();
-    cfg.fit_error = 3.0;
-    // Two neighbouring layers meet along a shared edge, and the renderer leaves
-    // a light hairline there; a same-colour stroke of under a pixel closes it.
-    cfg.seam_cover = 0.4;
-    // A tight fit error cuts a smooth arc into short curves. This puts the ones
-    // back together that one curve can hold to within a fifth of a pixel.
-    cfg.simplify = 0.2;
-    cfg.corner_deg = 55.0;
-    cfg.splice_deg = 35.0;
-    cfg.length_threshold = 2.5;
-    cfg.min_area = 6.0;
-    cfg.despeckle = 6;
+    crate::auto::Plan { kind: crate::auto::Kind::Flat, colors: 16, upscale: 1, denoise: 0.0 }
+        .apply(&mut cfg);
     cfg
 }
 
@@ -5297,24 +5283,25 @@ fn build_document(
     let q = crate::quantize::quantize(&source, &prepared_cfg.qopts(colors));
     crate::pipeline::timing("quantise", t);
     let editor = Editor::new(&q);
-    let mut ring_cache = crate::pipeline::RingCache::default();
+    let mut ring_cache = crate::pipeline::Outlines::default();
     let t = std::time::Instant::now();
-    let (svg, layers) = crate::pipeline::render_from_cached(
+    let layers = crate::pipeline::build_layers_cached(
         &editor.labels,
         &editor.palette,
         editor.width,
         editor.height,
+        Some(&source),
         &prepared_cfg,
-        title,
         editor.version(),
         &mut ring_cache,
     );
+    let svg = crate::pipeline::document(&layers, editor.width, editor.height, &prepared_cfg, title);
     crate::pipeline::timing("svg", t);
     let t = std::time::Instant::now();
     let geometry = crate::pipeline::analyse(&layers, editor.width, editor.height);
     crate::pipeline::timing("analyse", t);
     let raster_buf = raster_from(&editor);
-    let vs = vector_scale(editor.width, editor.height);
+    let vs = 1;
     let t = std::time::Instant::now();
     let vector_buf = rasterize_layers(&layers, editor.width, editor.height, vs);
     crate::pipeline::timing("vector", t);
@@ -5942,7 +5929,6 @@ pub fn run(input: Option<PathBuf>) -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::curve::Cubic;
-    use crate::preview::flatten_ring;
     use crate::svg::Ring;
     use crate::curve::Pt;
     use crate::image::Rgba;
@@ -5950,14 +5936,16 @@ mod tests {
     #[test]
     fn a_polygon_ring_is_rasterised_with_the_even_odd_rule() {
         let ring = Ring::Polygon(vec![
-            crate::trace::Point::from((1.0, 1.0)),
-            crate::trace::Point::from((5.0, 1.0)),
-            crate::trace::Point::from((5.0, 5.0)),
-            crate::trace::Point::from((1.0, 5.0)),
+            crate::curve::Point::from((1.0, 1.0)),
+            crate::curve::Point::from((5.0, 1.0)),
+            crate::curve::Point::from((5.0, 5.0)),
+            crate::curve::Point::from((1.0, 5.0)),
         ]);
         let layers = vec![Layer {
             color: Rgba::new(255, 0, 0, 255),
-            gradient: None,
+            seams: Vec::new(),
+            buried: Vec::new(),
+            shades: Vec::new(),
             rings: vec![ring],
         }];
         let buf = rasterize_layers(&layers, 8, 8, 1);
@@ -5966,64 +5954,21 @@ mod tests {
         assert_eq!(at(3, 3), 255, "inside is filled");
     }
 
-    #[test]
-    fn a_finer_raster_keeps_the_shape_and_the_edges_sharper() {
-        // A 45 degree edge: at 1:1 it is one stair per pixel, at 3:1 the same
-        // edge has three times as many, smaller stairs.
-        let ring = Ring::Polygon(vec![
-            crate::trace::Point::from((0.0, 0.0)),
-            crate::trace::Point::from((8.0, 8.0)),
-            crate::trace::Point::from((0.0, 8.0)),
-        ]);
-        let layers = vec![Layer {
-            color: Rgba::new(0, 0, 255, 255),
-            gradient: None,
-            rings: vec![ring],
-        }];
-        let coarse = rasterize_layers(&layers, 8, 8, 1);
-        let fine = rasterize_layers(&layers, 8, 8, 3);
-        assert_eq!(coarse.len(), 8 * 8 * 4);
-        assert_eq!(fine.len(), 24 * 24 * 4, "the buffer grows with the scale");
-        let filled = |buf: &[u8], w: usize| {
-            (0..w * w).filter(|i| buf[i * 4 + 3] == 255).count()
-        };
-        let c = filled(&coarse, 8) as f64;
-        let f = filled(&fine, 24) as f64;
-        // Same triangle, nine times the pixels.
-        assert!(
-            (f / c - 9.0).abs() < 1.5,
-            "area should scale with the square: {c} -> {f}"
-        );
-    }
-
-    #[test]
-    fn a_cubic_chain_is_flattened_into_points() {
-        let chain: Vec<Cubic> = vec![[
-            Pt::new(0.0, 0.0),
-            Pt::new(1.0, 0.0),
-            Pt::new(2.0, 1.0),
-            Pt::new(2.0, 2.0),
-        ]];
-        let points = flatten_ring(&Ring::Cubic(chain));
-        assert_eq!(points.len(), 8);
-        assert!((points[0].0).abs() < 1e-9);
-        assert!((points[7].0 - 2.0).abs() < 1e-9);
-        assert!((points[7].1 - 2.0).abs() < 1e-9);
-    }
-
     /// The preview must show the ramp the SVG contains, not the flat colour
     /// behind it.
     #[test]
     fn the_preview_paints_a_gradient() {
         let ring = Ring::Polygon(vec![
-            crate::trace::Point::from((0.0, 0.0)),
-            crate::trace::Point::from((8.0, 0.0)),
-            crate::trace::Point::from((8.0, 8.0)),
-            crate::trace::Point::from((0.0, 8.0)),
+            crate::curve::Point::from((0.0, 0.0)),
+            crate::curve::Point::from((8.0, 0.0)),
+            crate::curve::Point::from((8.0, 8.0)),
+            crate::curve::Point::from((0.0, 8.0)),
         ]);
         let layers = vec![Layer {
             color: Rgba::new(0, 0, 0, 255),
-            gradient: Some(crate::gradient::Gradient {
+            seams: Vec::new(),
+            buried: Vec::new(),
+            shades: vec![crate::svg::Shade { rings: vec![0], seams: Vec::new(), gradient: crate::gradient::Gradient {
                 shape: crate::gradient::Shape::Linear {
                     x1: 0.0,
                     y1: 0.0,
@@ -6034,7 +5979,7 @@ mod tests {
                     (0.0, Rgba::new(0, 0, 0, 255)),
                     (1.0, Rgba::new(255, 255, 255, 255)),
                 ],
-            }),
+            } }],
             rings: vec![ring],
         }];
         let buf = rasterize_layers(&layers, 8, 8, 1);
@@ -6049,14 +5994,16 @@ mod tests {
     #[test]
     fn the_preview_keeps_transparency() {
         let ring = Ring::Polygon(vec![
-            crate::trace::Point::from((2.0, 2.0)),
-            crate::trace::Point::from((6.0, 2.0)),
-            crate::trace::Point::from((6.0, 6.0)),
-            crate::trace::Point::from((2.0, 6.0)),
+            crate::curve::Point::from((2.0, 2.0)),
+            crate::curve::Point::from((6.0, 2.0)),
+            crate::curve::Point::from((6.0, 6.0)),
+            crate::curve::Point::from((2.0, 6.0)),
         ]);
         let layers = vec![Layer {
             color: Rgba::new(200, 30, 30, 128),
-            gradient: None,
+            seams: Vec::new(),
+            buried: Vec::new(),
+            shades: Vec::new(),
             rings: vec![ring],
         }];
         let buf = rasterize_layers(&layers, 8, 8, 1);
@@ -6977,7 +6924,7 @@ mod tests {
         let before = quantise_key(&cfg);
         cfg.apply_overlay(&PresetKind::Logo.bundle(), Source::Preset);
         assert_eq!(quantise_key(&cfg), before, "logo on 8 colours keeps the label map");
-        assert_eq!(cfg.corner_deg, 80.0, "the curves still change");
+        assert_eq!(cfg.corner_deg, 50.0, "the curves still change");
     }
 
     /// A preset that changes the palette size does need one, and the window has

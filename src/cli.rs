@@ -95,15 +95,11 @@ pub struct FieldSources {
     pub alpha_threshold: Source,
     pub fit: Source,
     pub tolerance: Source,
-    pub smooth: Source,
     pub corner_deg: Source,
-    pub length_threshold: Source,
-    pub splice_deg: Source,
     pub fit_error: Source,
     pub min_area: Source,
     pub precision: Source,
     pub seam_cover: Source,
-    pub simplify: Source,
     pub gradients: Source,
     pub background: Source,
     pub include_size: Source,
@@ -116,9 +112,7 @@ pub struct FieldSources {
     pub fill_rule: Source,
     pub json: Source,
     pub quiet: Source,
-    pub blank: Source,
     pub report: Source,
-    pub selected_color_count: Source,
     pub upscale: Source,
     pub denoise: Source,
     pub despeckle: Source,
@@ -128,45 +122,10 @@ pub struct FieldSources {
     pub auto: Source,
 }
 
-/// How the editor is presented once the server is listening.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum OpenMode {
-    /// Do not open anything (`--no-open`).
-    None,
-    /// A standalone app window: no address bar, no tabs, own taskbar entry.
-    /// This is the default, because png2svg should feel like a program rather
-    /// than a local web page.
-    Window,
-    /// An ordinary browser tab (`--browser`).
-    Tab,
-    /// Open an image chosen *now* with the system file dialog (`--open`).
-    ///
-    /// This exists so the program is usable with no arguments at all and with
-    /// no file association: `png2svg --open` asks Windows for a picture and
-    /// then behaves like `png2svg serve <that picture>`. Nothing about the
-    /// editor changes - it is the same session, just chosen by a dialog
-    /// instead of by a command-line argument.
-    Pick,
-}
-
-/// What the program should do.
-#[derive(Clone, Debug)]
-pub enum Command {
-    /// Convert files and exit.
-    Convert,
-    /// Start the local editor/preview server for one image.
-    Serve {
-        input: PathBuf,
-        port: u16,
-        open: OpenMode,
-    },
-}
-
 /// Parsed command line. `Clone` because the editor keeps its own copy and
 /// mutates it as sliders move.
 #[derive(Clone, Debug)]
 pub struct Config {
-    pub command: Command,
     pub inputs: Vec<PathBuf>,
     pub output: Option<PathBuf>,
     pub mode: Mode,
@@ -176,10 +135,7 @@ pub struct Config {
     pub alpha_threshold: u8,
     pub fit: FitMode,
     pub tolerance: f64,
-    pub smooth: u32,
     pub corner_deg: f64,
-    pub length_threshold: f64,
-    pub splice_deg: f64,
     pub fit_error: f64,
     pub min_area: f64,
     /// Absorb colour islands of up to this many pixels into their neighbours
@@ -195,9 +151,6 @@ pub struct Config {
     /// light hairline in that seam; the stroke covers it without moving a
     /// single coordinate.
     pub seam_cover: f64,
-    /// Merge two neighbouring curves into one when a single curve stays within
-    /// this many px (0 = off). Fewer segments, same outline.
-    pub simplify: f64,
     /// Fold a ramp of colour bands into one path with a smooth gradient (radial
     /// for nested bands, linear for a row of them).
     /// Off by default: a flat palette is the honest description of a picture,
@@ -269,18 +222,6 @@ pub struct Config {
     /// `--stats`: print one JSON object describing the image and suggested
     /// settings, convert nothing. This is what an agent calls first.
     pub stats: bool,
-    /// `--blank`: start with a blank/empty image instead of requiring input file.
-    pub blank: bool,
-    /// `--once`: quit when the editor window is closed instead of serving
-    /// forever. This is what a desktop shortcut or a file association wants -
-    /// no console window left behind after the editor is gone.
-    pub once: bool,
-    /// `--pick`: ask for the picture in a file dialog. Normally resolved into a
-    /// plain `serve <file>` before parsing, but recorded so the parser accepts a
-    /// file-less start.
-    pub pick: bool,
-    /// `--selected-colors`: number of palette colours to show in the editor (0 = show all).
-    pub selected_color_count: usize,
     /// `--auto`: look at each picture and pick the settings for it. Whatever
     /// was set by hand stays.
     pub auto: bool,
@@ -308,7 +249,6 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Config {
-            command: Command::Convert,
             inputs: Vec::new(),
             output: None,
             mode: Mode::Color,
@@ -318,17 +258,13 @@ impl Default for Config {
             alpha_threshold: 8,
             fit: FitMode::Spline,
             tolerance: 1.0,
-            smooth: 0,
             corner_deg: 60.0,
-            length_threshold: 4.0,
-            splice_deg: 45.0,
-            fit_error: 10.0,
+            fit_error: 0.3,
             min_area: 2.0,
             despeckle: 2,
             precision: 2,
             optimize: 0,
             seam_cover: 0.0,
-            simplify: 0.0,
             gradients: false,
             background: None,
             include_size: true,
@@ -358,9 +294,6 @@ impl Default for Config {
             json: false,
             quiet: false,
             report: false,
-            blank: false,
-            once: false,
-            pick: false,
             preset: None,
             check: false,
             dry_run: false,
@@ -375,24 +308,11 @@ impl Default for Config {
             roots: Vec::new(),
             print_config: false,
             sources: FieldSources::default(),
-            selected_color_count: 0, // 0 = show all colors
         }
     }
 }
 
 impl Config {
-    /// Whether the chosen command should try to launch a browser.
-    ///
-    /// Kept here rather than in the server so that `--no-open` stays a pure
-    /// parsing concern: the server only asks the question, it never has to
-    /// reach back into the argument vector.
-    pub fn open_mode(&self) -> OpenMode {
-        match self.command {
-            Command::Serve { open, .. } => open,
-            Command::Convert => OpenMode::None,
-        }
-    }
-
     /// Quantiser options for this configuration.
     ///
     /// One constructor instead of a struct literal at every call site: the
@@ -416,16 +336,9 @@ impl Config {
         }
     }
 
-    /// Assemble the curve-fitting parameters from the CLI values.
-    pub fn fit_params(&self) -> crate::curve::FitParams {
-        crate::curve::FitParams {
-            corner_threshold: self.corner_deg.to_radians(),
-            length_threshold: self.length_threshold,
-            max_iterations: 10,
-            splice_threshold: self.splice_deg.to_radians(),
-            outset_ratio: 8.0,
-            fit_error: self.fit_error,
-        }
+    /// How closely outlines are followed.
+    pub fn fit_params(&self) -> crate::outline::Fit {
+        crate::outline::Fit { corner: self.corner_deg.to_radians(), error: self.fit_error }
     }
 
     /// Layer an overlay (a preset bundle or the config file) over the current
@@ -447,15 +360,11 @@ impl Config {
             alpha_threshold,
             fit,
             tolerance,
-            smooth,
             corner_deg,
-            length_threshold,
-            splice_deg,
             fit_error,
             min_area,
             precision,
             seam_cover,
-            simplify,
             gradients,
             include_size,
             scale,
@@ -524,17 +433,11 @@ impl Config {
             "--geometry" => fit,
             "--corner" => corner_deg,
             "--corner-threshold" => corner_deg,
-            "--length" => length_threshold,
-            "--length-threshold" => length_threshold,
-            "--splice" => splice_deg,
-            "--splice-threshold" => splice_deg,
             "--fit-error" => fit_error,
             "--tolerance" => tolerance,
-            "--smooth" => smooth,
             "--min-area" => min_area,
             "--precision" => precision,
             "--seam-cover" => seam_cover,
-            "--simplify" => simplify,
             "--gradients" => gradients,
             "--background" => background,
             "--bg" => background,
@@ -553,8 +456,6 @@ impl Config {
             "--preset" => preset,
             "-o" => output,
             "--output" => output,
-            "--blank" => blank,
-            "--selected-colors" => selected_color_count,
             "--upscale" => upscale,
             "--denoise" => denoise,
             "--despeckle" => despeckle,
@@ -617,7 +518,6 @@ USAGE:
     png2svg                                  open the editor
     png2svg <PICTURE>                        open the editor with a picture
     png2svg convert [OPTIONS] <INPUT> [...]  convert and exit
-    png2svg serve [OPTIONS] <INPUT>          the older editor in a browser
     png2svg completions <powershell|bash>    print a tab completion script
 
     Any option makes it a conversion, with or without the word 'convert'.
@@ -632,8 +532,8 @@ INPUT:
 START HERE:
         --auto               look at each picture and pick the settings for it:
                              flat artwork gets exactly the colours it has and
-                             sharp corners, a photo a small palette and a strong
-                             cleanup. Every option set by hand still wins.
+                             sharp corners, a photo enough colours to look like
+                             one. Every option set by hand still wins.
 
 OUTPUT:
     -o, --output <FILE>      output path (default: input with a .svg extension)
@@ -660,16 +560,12 @@ OUTPUT:
                                  repeated command letter is written once)
                              Geometry is identical at all three levels; only
                              the text differs. 2 is typically 20-40 % smaller.
-        --seam-cover <PX>    give every path a stroke of its own colour, PX wide,
-                             0..=2 (default 0). Two neighbouring layers share an
-                             edge, and a renderer that anti-aliases leaves a
-                             light hairline in that seam; the same-colour stroke
-                             covers it and moves no coordinate.
-        --simplify <PX>      merge two neighbouring curves into one when a single
-                             curve stays within PX of both, 0..=4 (default 0).
-                             Fewer segments in the file, same outline: a tight
-                             splice threshold cuts a smooth arc into many short
-                             curves, and this puts them back together.
+        --seam-cover <PX>    0..=2 (default 0, --auto uses 1.2). Where two areas
+                             meet, a renderer that smooths edges lets a hairline
+                             of the background through. This puts a little of
+                             the lower colour under the upper one, so nothing
+                             shines through and no outline moves. 0 keeps the
+                             areas strictly side by side, for cutting machines.
         --gradients          fold a ramp of colour bands into one path with a
                              smooth gradient (default off). Needs three bands
                              that touch, sit inside each other (radial) or in a
@@ -707,21 +603,12 @@ COLOUR REDUCTION:
                              output, which is what brand colours need.
         --palette-file <F>   same, one colour per line (or comma separated)
 
-TRACE QUALITY (the anti-staircase knobs):
-        --upscale <N>        trace at N times the resolution, 1..=4 (default 1)
-                             and write the original size back out. A shallow
-                             diagonal is a 1-px staircase at 1:1 and no curve
-                             fitter can smooth a 90-degree step; at 2x the
-                             boundary falls between the old pixel edges and the
-                             spline has something to work with. Pixel-based
-                             tolerances are scaled with it, so the look of the
-                             result does not change - only its smoothness.
-        --denoise <F>        Gaussian radius in source pixels, 0..=4 (default 0)
-                             applied before quantising. A smooth gradient that
-                             is quantised has a band edge, and JPEG blocking
-                             makes that edge jump in 8-px steps. Blurring first
-                             turns it into the clean contour it should be.
-                             Try 1.5-2 for JPEG sources, 0 for flat art.
+BEFORE TRACING:
+        --denoise <F>        blur radius in source pixels, 0..=4 (default 0).
+                             For grainy photos; flat artwork does not need it.
+        --upscale <N>        trace at N times the resolution, 1..=4 (default 1).
+                             Rarely useful: borders are measured to a fraction
+                             of a pixel anyway, from the soft edge pixels.
 
 GEOMETRY:
         --fit <spline|polygon>
@@ -730,19 +617,10 @@ GEOMETRY:
                              polygon = straight edges, smaller files
         --corner <DEG>       turn angle at which a vertex counts as a corner and
                              is never smoothed across (default 60)
-        --length <F>         subdivision segment length in pixels; smaller =
-                             more faithful, more curves (default 4.0)
-        --splice <DEG>       accumulated turn that starts a new curve slice;
-                             smaller = more, shorter curves (default 45)
-        --fit-error <F>      max distance a fitted curve may stray, in pixels
-                             (default 10.0)
-
-  The next two only affect --fit polygon:
-        --tolerance <F>      Douglas-Peucker tolerance in pixels (default 1.0)
-        --smooth <N>         Chaikin corner smoothing passes, 0..=5 (default 0)
-
-PALETTE SELECTION:
-        --selected-colors <N>  number of palette colours to show in the editor (0 = show all, default 0)
+        --fit-error <F>      how far a curve may stray from the measured border,
+                             in pixels (default 0.3). Larger = fewer points.
+        --tolerance <F>      the same for --fit polygon (default 1.0); 0 writes
+                             the exact outline of the pixels
 
 3D TARGET (output meant for a slicer, not a screen):
         --target <screen|3d>
@@ -781,24 +659,24 @@ PRESETS (named bundles of the flags above; every flag set explicitly wins):
         --preset <logo|icon|photo|scan|lineart>
                              logo    sharp corners, small palette:
                                      --mode color --colors 8 --kmeans 8 --fit spline
-                                     --corner 80 --splice 45 --fit-error 4 --length 3
-                                     --min-area 1 --alpha-threshold 4
+                                     --corner 50 --fit-error 0.25 --min-area 1
+                                     --alpha-threshold 4 --seam-cover 1.2
                              icon    tiny palette, noise filter high:
                                      --mode color --colors 4 --kmeans 4 --fit spline
-                                     --corner 70 --splice 40 --fit-error 6 --length 4
-                                     --min-area 6 --alpha-threshold 16
+                                     --corner 55 --fit-error 0.4 --min-area 6
+                                     --alpha-threshold 16 --seam-cover 1.2
                              photo   many colours, highest fidelity:
                                      --mode color --colors 64 --kmeans 16 --fit spline
-                                     --corner 45 --splice 30 --fit-error 3 --length 2.5
-                                     --min-area 2 --alpha-threshold 8
+                                     --corner 60 --fit-error 0.5 --min-area 4
+                                     --alpha-threshold 8 --seam-cover 1.2
                              scan    one ink, clear threshold, polygon:
                                      --mode bw --threshold 140 --fg auto
-                                     --alpha-threshold 8 --fit polygon --tolerance 1.0
-                                     --smooth 1 --min-area 4
+                                     --alpha-threshold 8 --fit polygon --tolerance 0.6
+                                     --min-area 4
                              lineart faithful stroke, transparent:
                                      --mode bw --threshold 128 --fg auto
-                                     --alpha-threshold 8 --fit spline --corner 70
-                                     --splice 30 --fit-error 2 --length 2 --min-area 2
+                                     --alpha-threshold 8 --fit spline --corner 60
+                                     --fit-error 0.3 --min-area 2
                                      --background none
 
 PROJECT CONFIG (png2svg.toml in the working directory, or --config <FILE>):
@@ -811,7 +689,7 @@ PROJECT CONFIG (png2svg.toml in the working directory, or --config <FILE>):
         [output]
         background    = \"none\"
     Precedence, weakest first: built-in default -> --preset -> png2svg.toml
-    -> command line flags. Serve-only and path flags are not accepted there.
+    -> command line flags. Path flags are not accepted there.
 
 INSPECTION (nothing is written, the exit code is the signal):
         --check              convert in memory and check the geometry quality;
@@ -854,35 +732,6 @@ MISC:
         --help               this help
     -V, --version            show the version
 
-SERVE (interactive editor + live preview):
-    png2svg serve [photo.png | --blank] [--port 8756] [--no-open | --browser]
-    Opens a local, fully offline editor in its own app window (no address bar,
-    no tabs, its own taskbar entry) using the Edge or Chrome already installed
-    on the machine. Nothing is downloaded or bundled. Running png2svg.exe with
-    no arguments also opens this editor on a blank canvas. Use --blank to start
-    with an empty canvas and add an image by dropping or opening a PNG or JPEG.
-      --pick             ask for the picture in a file dialog first
-                         (`png2svg serve --pick` needs no file argument)
-      --browser          open an ordinary browser tab instead of an app window
-      --no-open          start the server without opening anything
-      --optimize <N>     SVG compactness for the files the editor saves, 0..=2
-                         (default 0); 2 writes relative coords plus h/v shorthand
-      click an area      select it
-      scroll             grow the selection; scroll back to undo the growth
-      Shift+scroll       grow the other way, by default into the small
-                         leftover fragments only
-      Shift/Alt+click    add / remove one area
-      drag or space+drag pan, Ctrl+scroll zoom
-      M                  merge the selection into one colour
-      Ctrl+Z             undo
-    A click on a palette swatch marks that colour; 'Merge away...' then offers
-    the colour that shares the longest edge with it, the most similar colour
-    (CIE76 dE), or a target you pick yourself. Merging relabels real pixels, so
-    the colour leaves the palette and the SVG instead of being painted grey.
-    A live SVG preview sits beside the raster; Overlay mode lays the SVG over
-    the pixels at adjustable opacity, which is the clearest way to judge
-    whether a curve actually follows the edge.
-
 EXIT CODE:
     0 everything was converted, 1 at least one picture failed, 2 a wrong
     option (or a quality violation with --check)
@@ -896,13 +745,12 @@ EXAMPLES:
     png2svg convert pictures -r --auto --out-dir svg --skip-existing
     png2svg convert - < logo.png > logo.svg
     png2svg logo.png -o logo.svg --colors 8 --fit spline --corner 70
-    png2svg circle.png --colors 4 --splice 30 --fit-error 4
+    png2svg circle.png --colors 4 --fit-error 0.2
     png2svg scan.png --mode bw --threshold 140 --fg '#1b1b1b'
     png2svg icons/*.png --colors 4 --min-area 6 --json
     png2svg logo.png --target 3d --width-mm 60 -o logo-3d.svg
     png2svg logo.png --stl --width-mm 80 --thickness-mm 3 -o logo.stl
     png2svg logo.png --3mf --width-mm 80 -o logo.3mf
-    png2svg serve logo.png
 ",
         version = VERSION
     )
@@ -923,7 +771,7 @@ pub fn short_help() -> String {
     --palette <LIST>      exactly these colours: '#112233,#ffffff'
     --remove-background   make what touches the image edge transparent
     --preset <NAME>       {}
-    --upscale <1-4>       finer tracing, smoother curves
+    --fit-error <PX>      how closely curves follow the picture
     --despeckle <N>       swallow colour islands of up to N pixels
     -o, --output <FILE>   one result            --out-dir <DIR>  many results
     -r, --recursive       subfolders too        --skip-existing  only new ones
@@ -966,17 +814,13 @@ pub const OPTIONS: &[(&str, &str)] = &[
     ("--alpha-threshold", "N"),
     ("--fit", "spline polygon"),
     ("--corner", "N"),
-    ("--length", "N"),
-    ("--splice", "N"),
     ("--fit-error", "N"),
     ("--tolerance", "N"),
-    ("--smooth", "N"),
     ("--min-area", "N"),
     ("--despeckle", "N"),
     ("--precision", "N"),
     ("--optimize", "0 1 2"),
     ("--seam-cover", "N"),
-    ("--simplify", "N"),
     ("--gradients", ""),
     ("--background", "COLOR"),
     ("--scale", "N"),
@@ -1066,7 +910,7 @@ pub fn completions(shell: &str) -> Result<String, String> {
                  $last = if ($before.Count) {{ $before[-1] }} else {{ '' }}\n    \
                  $offer = if ($png2svgOptions.Contains($last) -and $png2svgOptions[$last].Count) {{ $png2svgOptions[$last] }}\n        \
                  elseif ($word.StartsWith('-')) {{ $png2svgOptions.Keys }}\n        \
-                 elseif ($before.Count -le 1) {{ 'convert', 'serve', 'completions' }}\n    \
+                 elseif ($before.Count -le 1) {{ 'convert', 'completions' }}\n    \
                  $offer | Where-Object {{ $_ -like \"$word*\" }} | ForEach-Object {{\n        \
                  [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)\n    }}\n}}\n"
             ))
@@ -1088,7 +932,7 @@ pub fn completions(shell: &str) -> Result<String, String> {
                  if [[ \"$word\" == -* ]]; then\n    \
                  COMPREPLY=($(compgen -W '{}' -- \"$word\"))\n  \
                  elif [[ $COMP_CWORD -eq 1 ]]; then\n    \
-                 COMPREPLY=($(compgen -W 'convert serve completions' -- \"$word\") $(compgen -f -- \"$word\"))\n  fi\n}}\n\
+                 COMPREPLY=($(compgen -W 'convert completions' -- \"$word\") $(compgen -f -- \"$word\"))\n  fi\n}}\n\
                  complete -o default -F _png2svg png2svg png2svg.exe\n",
                 names.join(" ")
             ))
@@ -1147,158 +991,6 @@ pub fn read_palette_file(path: &std::path::Path) -> Result<Vec<Rgba>, String> {
         Err(CliError::Message(m)) => Err(m),
         Err(_) => Err("That file holds no colours.".to_string()),
     }
-}
-
-fn parse_serve(args: Vec<String>) -> Result<Config, CliError> {
-    let mut cfg = Config::default();
-    let mut input: Option<PathBuf> = None;
-    let mut port: u16 = 8756;
-    let mut open = OpenMode::Window;
-    let mut it = args.into_iter();
-
-    while let Some(arg) = it.next() {
-        let (name, inline) = match arg.split_once('=') {
-            Some((n, v)) if n.starts_with("--") => (n.to_string(), Some(v.to_string())),
-            _ => (arg.clone(), None),
-        };
-        let take = |inline: Option<String>, it: &mut std::vec::IntoIter<String>| match inline {
-            Some(v) => Ok(v),
-            None => it
-                .next()
-                .ok_or_else(|| CliError::Message(format!("option {} requires a value", name))),
-        };
-
-        match name.as_str() {
-            "-h" | "--help" => return Err(CliError::Help(help_text())),
-            "-V" | "--version" => return Err(CliError::Version(VERSION.to_string())),
-            "-p" | "--port" => {
-                let v = take(inline.clone(), &mut it)?;
-                port = v
-                    .parse::<u16>()
-                    .map_err(|_| CliError::Message("--port expects a number 0..65535".into()))?;
-            }
-            // `--no-open` only controls whether a window is opened after the
-            // server starts; it must not cancel `--pick`, which is a separate
-            // decision taken before parsing and is restored after the loop.
-            "--no-open" => open = OpenMode::None,
-            // `--open` is also how a file-less start asks for a picture: with
-            // no input argument the editor comes up empty and the server pops
-            // the system open dialog. So a bare `--open` must not be treated as
-            // "this option needs a value" - it only takes a value when one was
-            // actually written as `--open=...`, and that value is an image.
-            "--open" => {
-                if let Some(v) = inline.clone() {
-                    if !v.is_empty() {
-                        if input.is_some() {
-                            return Err(CliError::Message(
-                                "serve takes exactly one input file".into(),
-                            ));
-                        }
-                        input = Some(PathBuf::from(v));
-                    }
-                }
-                open = OpenMode::Window;
-            }
-            "--pick" => {
-                // The dialog is normally resolved before parsing; keeping the
-                // flag parseable here means `--print-config` and a bad-port
-                // error still make sense for `serve --pick --port 99999`.
-                cfg.pick = true;
-                open = OpenMode::Pick;
-            }
-            "--browser" => open = OpenMode::Tab,
-            // `--optimize` is an output-encoding choice, not a tracing one, so
-            // it belongs to the editor too: the SVG the editor hands out is the
-            // same one the CLI would write.
-            "--optimize" => {
-                let v = take(inline.clone(), &mut it)?;
-                let n: u8 = v
-                    .parse()
-                    .map_err(|_| CliError::Message("--optimize expects 0, 1 or 2".into()))?;
-                if n > 2 {
-                    return Err(CliError::Message("--optimize must be 0, 1 or 2".into()));
-                }
-                cfg.optimize = n;
-            }
-            "--seam-cover" | "--seam" => {
-                let v = take(inline.clone(), &mut it)?;
-                let n: f64 = v
-                    .parse()
-                    .map_err(|_| CliError::Message("--seam-cover expects a number".into()))?;
-                if !(0.0..=2.0).contains(&n) {
-                    return Err(CliError::Message("--seam-cover must be 0..2 px".into()));
-                }
-                cfg.seam_cover = n;
-            }
-            "--simplify" => {
-                let v = take(inline.clone(), &mut it)?;
-                let n: f64 = v
-                    .parse()
-                    .map_err(|_| CliError::Message("--simplify expects a number".into()))?;
-                if !(0.0..=4.0).contains(&n) {
-                    return Err(CliError::Message("--simplify must be 0..4 px".into()));
-                }
-                cfg.simplify = n;
-            }
-            "--gradients" => cfg.gradients = true,
-            "--blank" => {
-                input = Some(PathBuf::from(""));
-                cfg.blank = true;
-                cfg.sources.blank = Source::Cli;
-            }
-            "--once" => cfg.once = true,
-            "--selected-colors" => {
-                let v = take(inline.clone(), &mut it)?;
-                let n: i64 = v
-                    .parse()
-                    .map_err(|_| CliError::Message("--selected-colors expects a number".into()))?;
-                if n < 0 {
-                    return Err(CliError::Message("--selected-colors must be non-negative".into()));
-                }
-                cfg.selected_color_count = n as usize;
-            }
-            other => {
-                if other.starts_with('-') && other.len() > 1 {
-                    return Err(CliError::Message(format!("unknown option '{}'", other)));
-                }
-                if input.is_some() {
-                    return Err(CliError::Message(
-                        "serve takes exactly one input file".into(),
-                    ));
-                }
-                input = Some(PathBuf::from(arg));
-            }
-        }
-    }
-
-    // The dialog is a launch step, the window is a display choice. A bare
-    // `--pick` therefore survives `--no-open`; only an explicit file or an
-    // explicit window choice wins over it.
-    if cfg.pick && input.is_none() && matches!(open, OpenMode::None) {
-        open = OpenMode::Pick;
-    }
-
-    // No input file is fine when the user asked for the file dialog (`--pick`)
-    // or for the blank editor (`--blank`): both start a session with no image
-    // and let the user open one from inside the editor.
-    let input = match input {
-        Some(p) => p,
-        None if open == OpenMode::Pick || cfg.pick => PathBuf::new(),
-        None => {
-            return Err(CliError::Message(
-                "serve needs an input image, e.g. `png2svg serve logo.png` (or `--pick` to \
-                 choose one in a dialog)"
-                    .into(),
-            ))
-        }
-    };
-    cfg.inputs.push(input.clone());
-    cfg.command = Command::Serve {
-        input,
-        port,
-        open,
-    };
-    Ok(cfg)
 }
 
 /// First pass over the argument vector: everything that must be known before
@@ -1375,10 +1067,6 @@ fn load_config_layer(path: Option<&str>) -> Result<Option<config::FileConfig>, C
 }
 
 pub fn parse(args: Vec<String>) -> Result<Config, CliError> {
-    if args.first().map(|s| s.as_str()) == Some("serve") {
-        return parse_serve(args.into_iter().skip(1).collect());
-    }
-
     let pre = prescan(&args)?;
     let file = load_config_layer(pre.config.as_deref())?;
 
@@ -1567,19 +1255,12 @@ pub fn parse(args: Vec<String>) -> Result<Config, CliError> {
                 }
                 cfg.corner_deg = v;
             }
-            "--length" | "--length-threshold" => {
-                let v: f64 = number!(f64);
-                if v <= 0.0 {
-                    return Err(CliError::Message("--length must be positive".into()));
-                }
-                cfg.length_threshold = v;
-            }
-            "--splice" | "--splice-threshold" => {
-                let v: f64 = number!(f64);
-                if !(0.0..=180.0).contains(&v) {
-                    return Err(CliError::Message("--splice must be 0..180 degrees".into()));
-                }
-                cfg.splice_deg = v;
+            // Options of the old tracer. A script that still passes them gets a
+            // better result than before and not an error.
+            "--length" | "--length-threshold" | "--splice" | "--splice-threshold"
+            | "--simplify" | "--smooth" => {
+                let _ = value!();
+                eprintln!("note: {name} has no effect any more, outlines are measured now");
             }
             "--fit-error" => {
                 let v: f64 = number!(f64);
@@ -1594,13 +1275,6 @@ pub fn parse(args: Vec<String>) -> Result<Config, CliError> {
                     return Err(CliError::Message("--tolerance cannot be negative".into()));
                 }
                 cfg.tolerance = v;
-            }
-            "--smooth" => {
-                let v: u32 = number!(u32);
-                if v > 5 {
-                    return Err(CliError::Message("--smooth must be 0..5".into()));
-                }
-                cfg.smooth = v;
             }
             "--min-area" => {
                 let v: f64 = number!(f64);
@@ -1636,13 +1310,6 @@ pub fn parse(args: Vec<String>) -> Result<Config, CliError> {
                     return Err(CliError::Message("--seam-cover must be 0..2 px".into()));
                 }
                 cfg.seam_cover = v;
-            }
-            "--simplify" => {
-                let v: f64 = number!(f64);
-                if !(0.0..=4.0).contains(&v) {
-                    return Err(CliError::Message("--simplify must be 0..4 px".into()));
-                }
-                cfg.simplify = v;
             }
             "--gradients" => cfg.gradients = true,
             "--background" | "--bg" => {
@@ -1902,7 +1569,7 @@ mod tests {
         let (out, plan) = crate::auto::configure(&img, &cfg);
         assert!(plan.is_some());
         assert_eq!(out.colors, 7, "typed on the command line");
-        assert_eq!(out.kmeans, 4, "picked");
+        assert_eq!(out.kmeans, 8, "picked");
         assert!(err_of(&["--auto", "--preset", "logo", "a.png"]).contains("use one"));
     }
 
@@ -1951,74 +1618,10 @@ mod tests {
     }
 
     #[test]
-    fn serve_pick_starts_without_an_input_file() {
-        // `--pick` is normally resolved before parsing, but `--print-config`
-        // and error reporting still parse it directly, so the file-less start
-        // has to be legal here too. `--no-open` must not undo the pick: the
-        // dialog is part of the launch, not of the window opening.
-        let cfg = cfg_of(&["serve", "--pick"]);
-        assert!(cfg.pick);
-        assert_eq!(cfg.inputs, vec![PathBuf::from("")]);
-        match cfg.command {
-            Command::Serve { open, .. } => assert_eq!(open, OpenMode::Pick),
-            Command::Convert => panic!("expected serve command"),
-        }
-    }
-
-    #[test]
-    fn serve_pick_with_no_open_still_takes_a_file_less_start() {
-        // `--no-open` means "do not open a window"; it must not turn the pick
-        // into "no input file given", which would make the combination fail
-        // with a usage error instead of opening the dialog.
-        let cfg = cfg_of(&["serve", "--pick", "--no-open"]);
-        assert!(cfg.pick);
-        assert_eq!(cfg.inputs, vec![PathBuf::from("")]);
-    }
-
-    #[test]
-    fn serve_without_a_file_or_a_pick_is_an_error() {
-        let msg = err_of(&["serve"]);
-        assert!(
-            msg.contains("--pick") && msg.contains("input image"),
-            "the error must point at both ways out: {}",
-            msg
-        );
-    }
-
-    #[test]
-    fn serve_blank_starts_without_an_input_file() {
-        let cfg = cfg_of(&["serve", "--blank", "--port", "8757", "--no-open"]);
-        assert!(cfg.blank);
-        assert_eq!(cfg.sources.blank, Source::Cli);
-        assert_eq!(cfg.inputs, vec![PathBuf::from("")]);
-        match cfg.command {
-            Command::Serve {
-                input,
-                port,
-                open,
-            } => {
-                assert_eq!(input, PathBuf::from(""));
-                assert_eq!(port, 8757);
-                assert_eq!(open, OpenMode::None);
-            }
-            Command::Convert => panic!("expected serve command"),
-        }
-    }
-
-    #[test]
-    fn serve_accepts_optimize_but_rejects_a_bad_level() {
-        // The editor hands out the same SVG the CLI would write, so the
-        // encoding flag has to be reachable there too.
-        let cfg = cfg_of(&["serve", "logo.png", "--no-open", "--optimize", "2"]);
-        assert_eq!(cfg.optimize, 2, "serve must accept --optimize");
-
-        let err = parse(vec![
-            "serve".to_string(),
-            "logo.png".to_string(),
-            "--optimize".to_string(),
-            "3".to_string(),
-        ]);
-        assert!(err.is_err(), "--optimize 3 must be rejected");
+    fn options_of_the_old_tracer_are_accepted_and_ignored() {
+        let cfg = cfg_of(&["--splice", "30", "--length=2", "--simplify", "0.5", "--smooth", "1", "a.png"]);
+        assert_eq!(cfg.inputs.len(), 1);
+        assert_eq!(cfg.fit_error, Config::default().fit_error);
     }
 
     /// A unique temp file per call (tests run in parallel threads).
@@ -2144,7 +1747,7 @@ mod tests {
     fn preset_beats_default_without_a_file() {
         let cfg = cfg_of(&["--preset", "logo", "a.png"]);
         assert_eq!(cfg.colors, 8);
-        assert_eq!(cfg.corner_deg, 80.0);
+        assert_eq!(cfg.corner_deg, 50.0);
         assert_eq!(cfg.sources.colors, Source::Preset);
         assert_eq!(cfg.sources.preset, Source::Cli);
         assert_eq!(cfg.preset, Some(PresetKind::Logo));
@@ -2158,7 +1761,7 @@ mod tests {
         let toml = toml_file("preset = \"icon\"\ncolors = 6\n");
         let cfg = cfg_of(&["--config", toml.to_str().unwrap(), "a.png"]);
         // The file's preset brings the icon bundle ...
-        assert_eq!(cfg.corner_deg, 70.0);
+        assert_eq!(cfg.corner_deg, 55.0);
         // ... the file's own key overrides the preset it names ...
         assert_eq!(cfg.colors, 6);
         assert_eq!(cfg.sources.colors, Source::File);
@@ -2248,8 +1851,6 @@ mod tests {
             "--stats",
             "--dry-run",
             "--print-config",
-            "--blank",
-            "--selected-colors",
         ] {
             assert!(help.contains(flag), "help is missing {}", flag);
         }
@@ -2259,8 +1860,6 @@ mod tests {
         // The pre-existing sections stay intact.
         assert!(help.contains("3D TARGET"), "the 3D section must stay");
         assert!(help.contains("GEOMETRY:"));
-        assert!(help.contains("PALETTE SELECTION:"));
-        assert!(help.contains("SERVE (interactive editor + live preview):"));
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! A dependency-free PNG codec.
+﻿//! A dependency-free PNG codec.
 //!
 //! The decoder is implemented from the specification: container parsing,
 //! zlib/DEFLATE decompression, scanline un-filtering, all colour types, bit
@@ -10,4 +10,4 @@ mod encode;
 mod inflate;
 
 pub use decoder::decode_png;
-pub use encode::{encode_rgba, encode_small};
+pub use encode::encode_small;

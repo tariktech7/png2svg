@@ -50,7 +50,7 @@ mod tests {
     #[test]
     fn png_is_dispatched_to_the_png_decoder() {
         let px = [crate::image::Rgba::new(10, 20, 30, 255)];
-        let png = crate::png::encode_rgba(1, 1, &px);
+        let png = crate::png::encode_small(1, 1, &px);
         let img = decode_image(&png).expect("png decode");
         assert_eq!((img.width, img.height), (1, 1));
         assert_eq!(img.pixels[0], px[0]);

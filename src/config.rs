@@ -219,7 +219,7 @@ fn apply_key(
     // Keys that only make sense as command line arguments.
     if matches!(
         key,
-        "output" | "input" | "inputs" | "serve" | "port" | "open" | "no-open" | "open-browser"
+        "output" | "input" | "inputs"
     ) {
         return Err(format!(
             "'{}' cannot be set in {} (it comes from the command line)",
@@ -280,19 +280,9 @@ fn apply_key(
             }
             ov.corner_deg = Some(v);
         }
-        "length" | "length-threshold" => {
-            let v = as_f64(value)?;
-            if v <= 0.0 {
-                return Err("length must be positive".into());
-            }
-            ov.length_threshold = Some(v);
-        }
-        "splice" | "splice-threshold" => {
-            let v = as_f64(value)?;
-            if !(0.0..=180.0).contains(&v) {
-                return Err("splice must be 0..180 degrees".into());
-            }
-            ov.splice_deg = Some(v);
+        // Settings of the old tracer, so files that name them still load.
+        "length" | "length-threshold" | "splice" | "splice-threshold" | "simplify" | "smooth" => {
+            as_f64(value)?;
         }
         "fit-error" => {
             let v = as_f64(value)?;
@@ -308,26 +298,12 @@ fn apply_key(
             }
             ov.tolerance = Some(v);
         }
-        "smooth" => {
-            let v = as_i64(value)?;
-            if !(0..=5).contains(&v) {
-                return Err("smooth must be 0..5".into());
-            }
-            ov.smooth = Some(v as u32);
-        }
         "seam-cover" | "seam" => {
             let v = as_f64(value)?;
             if !(0.0..=2.0).contains(&v) {
                 return Err("seam-cover must be 0..2 px".into());
             }
             ov.seam_cover = Some(v);
-        }
-        "simplify" => {
-            let v = as_f64(value)?;
-            if !(0.0..=4.0).contains(&v) {
-                return Err("simplify must be 0..4 px".into());
-            }
-            ov.simplify = Some(v);
         }
         "gradients" => ov.gradients = Some(as_bool(value)?),
         "min-area" => {
@@ -556,11 +532,8 @@ scale = 1.5
         assert_eq!(ov.kmeans, Some(8));
         assert_eq!(ov.alpha_threshold, Some(16));
         assert_eq!(ov.corner_deg, Some(55.5));
-        assert_eq!(ov.length_threshold, Some(3.5));
-        assert_eq!(ov.splice_deg, Some(40.0));
         assert_eq!(ov.fit_error, Some(5.0));
         assert_eq!(ov.tolerance, Some(0.5));
-        assert_eq!(ov.smooth, Some(2));
         assert_eq!(ov.min_area, Some(3.5));
         assert_eq!(ov.json, Some(true));
         assert_eq!(ov.quiet, Some(false));
@@ -593,7 +566,7 @@ scale = 1.5
 
     #[test]
     fn rejects_command_line_only_keys() {
-        for key in ["output", "inputs", "port", "open", "no-open"] {
+        for key in ["output", "inputs"] {
             let e = err(&format!("{} = 1", key));
             assert!(e.contains("cannot be set in png2svg.toml"), "{}", e);
         }
@@ -605,8 +578,6 @@ scale = 1.5
         assert!(err("colors = 999").contains("between 2 and 256"));
         assert!(err("alpha_threshold = 300").contains("0..255"));
         assert!(err("corner = 200").contains("0..180"));
-        assert!(err("length = 0").contains("positive"));
-        assert!(err("smooth = 9").contains("0..5"));
         assert!(err("precision = 9").contains("0..6"));
         assert!(err("scale = 0").contains("positive"));
         assert!(err("width_mm = -5").contains("positive"));

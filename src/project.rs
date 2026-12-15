@@ -34,9 +34,10 @@ use crate::quantize::Mode;
 
 const MAGIC: &[u8; 4] = b"PSPJ";
 /// 2 added the seam cover and the simplify tolerance to the settings block,
-/// 3 added the gradient switch. Older files still load, with the values they
-/// do not have at their defaults.
-const VERSION: u16 = 3;
+/// 3 added the gradient switch, 4 measures the curve error against the real
+/// border. Older files still load, with the values they do not have at their
+/// defaults.
+const VERSION: u16 = 4;
 
 /// One saved session.
 #[derive(Clone)]
@@ -232,8 +233,8 @@ pub fn drop_autosave() {
 fn write_settings(out: &mut Vec<u8>, cfg: &Config, upscale: u32, denoise: f64) {
     for v in [
         cfg.corner_deg,
-        cfg.length_threshold,
-        cfg.splice_deg,
+        0.0, // two settings of the old tracer
+        0.0,
         cfg.fit_error,
         cfg.min_area,
         cfg.tolerance,
@@ -243,7 +244,7 @@ fn write_settings(out: &mut Vec<u8>, cfg: &Config, upscale: u32, denoise: f64) {
     }
     for v in [
         cfg.colors as u32,
-        cfg.smooth,
+        0, // a setting of the old tracer
         upscale,
         cfg.despeckle as u32,
     ] {
@@ -274,20 +275,19 @@ fn write_settings(out: &mut Vec<u8>, cfg: &Config, upscale: u32, denoise: f64) {
     // Version 2 ends the block with these two, so a version 1 file is just
     // sixteen bytes shorter and loads unchanged.
     out.extend_from_slice(&cfg.seam_cover.to_le_bytes());
-    out.extend_from_slice(&cfg.simplify.to_le_bytes());
+    out.extend_from_slice(&0f64.to_le_bytes()); // a setting of the old tracer
     out.push(if cfg.gradients { 1 } else { 0 });
 }
 
 fn read_settings(r: &mut Reader<'_>, version: u16) -> Result<(Config, u32, f64), String> {
     let corner_deg = r.f64()?;
-    let length_threshold = r.f64()?;
-    let splice_deg = r.f64()?;
+    let _ = (r.f64()?, r.f64()?);
     let fit_error = r.f64()?;
     let min_area = r.f64()?;
     let tolerance = r.f64()?;
     let denoise = r.f64()?;
     let colors = r.u32()? as usize;
-    let smooth = r.u32()?;
+    let _ = r.u32()?;
     let upscale = r.u32()?;
     let despeckle = r.u32()? as usize;
     let fit = match r.u8()? {
@@ -316,7 +316,7 @@ fn read_settings(r: &mut Reader<'_>, version: u16) -> Result<(Config, u32, f64),
         _ => None,
     };
     // Version 1 ends here, so its files simply have no values for these two.
-    let (seam_cover, simplify) = if version >= 2 {
+    let (seam_cover, _) = if version >= 2 {
         (r.f64()?, r.f64()?)
     } else {
         (0.0, 0.0)
@@ -325,16 +325,16 @@ fn read_settings(r: &mut Reader<'_>, version: u16) -> Result<(Config, u32, f64),
 
     let mut cfg = Config::default();
     cfg.corner_deg = corner_deg;
-    cfg.length_threshold = length_threshold;
-    cfg.splice_deg = splice_deg;
-    cfg.fit_error = fit_error;
+    // Up to version 3 this was the distance to a pixel staircase, ten times the
+    // numbers of today.
+    if version >= 4 {
+        cfg.fit_error = fit_error;
+    }
     cfg.min_area = min_area;
     cfg.tolerance = tolerance;
     cfg.seam_cover = seam_cover;
-    cfg.simplify = simplify;
     cfg.gradients = gradients;
     cfg.colors = colors.clamp(2, 254);
-    cfg.smooth = smooth;
     cfg.despeckle = despeckle;
     cfg.fit = fit;
     cfg.mode = mode;
@@ -414,7 +414,6 @@ mod tests {
         cfg.colors = 8;
         cfg.corner_deg = 80.0;
         cfg.seam_cover = 0.4;
-        cfg.simplify = 0.25;
         cfg.gradients = true;
         cfg.fit = FitMode::Polygon;
         cfg.palette = vec![Rgba { r: 9, g: 8, b: 7, a: 255 }];
@@ -452,7 +451,6 @@ mod tests {
         assert_eq!(back.upscale, 2);
         assert!((back.denoise - 0.75).abs() < 1e-9);
         assert!((back.cfg.seam_cover - 0.4).abs() < 1e-9);
-        assert!((back.cfg.simplify - 0.25).abs() < 1e-9);
         assert!(back.cfg.gradients, "the gradient switch survives");
     }
 
@@ -467,7 +465,6 @@ mod tests {
         old[5] = 0;
         let back = Project::decode(&old).expect("version 1 must load");
         assert_eq!(back.cfg.seam_cover, 0.0, "an old file has no seam cover");
-        assert_eq!(back.cfg.simplify, 0.0, "and no simplify tolerance");
         assert!(!back.cfg.gradients, "and no gradient switch");
         assert_eq!(back.labels.len(), 24);
         assert_eq!(back.cfg.corner_deg, 80.0, "the rest is intact");
@@ -482,7 +479,6 @@ mod tests {
         old[5] = 0;
         let back = Project::decode(&old).expect("version 2 must load");
         assert!((back.cfg.seam_cover - 0.4).abs() < 1e-9);
-        assert!((back.cfg.simplify - 0.25).abs() < 1e-9);
         assert!(!back.cfg.gradients);
     }
 
