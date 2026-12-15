@@ -1,12 +1,31 @@
 # png2svg
 
-**Turn a PNG or JPEG into clean, editable SVG — in a normal Windows window, on your own machine.**
+**From PNG or JPG to editable SVG, printable STL and multicolour 3MF.**
 
-No server, no browser, no account, no upload, no credits. The program decodes the
-image itself, reduces it to a palette you control, traces every area into cubic
-Bézier curves, and lets you clean up the result before you export.
+A native Windows editor and Rust CLI for logos, badges and line art. Edit curves and colours visually, or automate the same conversion from the command line. Image processing runs locally.
 
-![The png2svg editor](docs/screenshot.png)
+**[Windows releases](https://github.com/tariktech7/png2svg/releases)** · **[Build from source](#install)** · [CLI examples](#command-line) · [MCP guide](docs/MCP.md) · [MIT license](LICENSE)
+
+![png2svg desktop editor with the image preview, tracing tools and settings](docs/screenshot.png)
+
+| Editable SVG | 3D printing | Automation |
+| --- | --- | --- |
+| Bézier curves, fixed palettes and background removal | Printable STL and colour-separated 3MF for your slicer | CLI for batch conversion and a documented local MCP workflow |
+
+## AI-assisted conversion via MCP
+
+With the local MCP server configured in a compatible AI client, you can ask for the finished file instead of choosing conversion settings yourself:
+
+> Convert this JPG into an editable SVG and remove the background.
+>
+> Turn this badge PNG into an 80 mm wide, multicolour 3MF for Bambu Studio.
+>
+> Make a printable STL from this logo with a 3 mm base.
+
+See the [MCP workflow and tool reference](docs/MCP.md). The public v1.11.0 download does not include the MCP server.
+
+<details>
+<summary>Desktop editor reference</summary>
 
 ## The window
 
@@ -81,7 +100,11 @@ tools, and the menu names the step (*Undo Merge*, *Undo Remove background*).
 over — when edits are on the stack they ask first, with the count of what would
 be lost.
 
+</details>
+
 ## Install
+
+> The published v1.11.0 Windows files do not match the listed release. Use the source build below rather than installing those files.
 
 **Installer (recommended)** — [`png2svg-setup.exe`](https://github.com/tariktech7/png2svg/releases/latest/download/png2svg-setup.exe).
 Per-user, no administrator rights, no console window. The setup opens a small
