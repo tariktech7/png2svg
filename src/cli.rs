@@ -230,6 +230,10 @@ pub struct Config {
     pub jobs: usize,
     /// The folders the inputs were found under (see `files::expand`).
     pub roots: Vec<PathBuf>,
+    /// The most pixels the trace works on; a larger picture is traced smaller
+    /// (see `pipeline::TRACE_PIXEL_BUDGET`). The automatic settings lower it
+    /// for photos, whose soft areas gain nothing from more.
+    pub trace_budget: usize,
     /// `--print-config`: print the resolved configuration with per-field
     /// source tags, write nothing.
     pub print_config: bool,
@@ -295,6 +299,7 @@ impl Default for Config {
             skip_existing: false,
             jobs: 0,
             roots: Vec::new(),
+            trace_budget: crate::pipeline::TRACE_PIXEL_BUDGET,
             print_config: false,
             sources: FieldSources::default(),
         }

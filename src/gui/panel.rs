@@ -190,7 +190,7 @@ impl EditorApp {
             if changed {
                 // The sliders hold pixels of the picture; the trace runs on the
                 // prepared copy.
-                self.trace_cfg = crate::pipeline::scale_cfg(&self.cfg, self.upscale);
+                self.trace_cfg = self.scaled_settings();
                 self.render();
             }
             if again {

@@ -45,6 +45,8 @@ const LOST: f64 = 0.003;
 const LOST_NOISY: f64 = 0.03;
 /// Pictures with a smaller flat share than this were photographed or shaded.
 const DRAWN: f64 = 0.55;
+/// The most pixels a photo is traced at.
+pub const PHOTO_BUDGET: usize = 8_000_000;
 const PALETTES: [usize; 13] = [2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 16, 20, 24];
 
 /// The share of the flat pixels, and of all real ones, that a palette
@@ -147,6 +149,7 @@ impl Plan {
         cfg.gradients = true;
         match self.kind {
             Kind::Flat => {
+                cfg.trace_budget = crate::pipeline::TRACE_PIXEL_BUDGET;
                 cfg.kmeans = 8;
                 cfg.corner_deg = 50.0;
                 cfg.fit_error = 0.25;
@@ -154,6 +157,9 @@ impl Plan {
                 cfg.despeckle = 4;
             }
             Kind::Photo => {
+                // Soft areas gain nothing from 24 MP but time and file size:
+                // 8 MP keeps a phone photo at a few seconds.
+                cfg.trace_budget = PHOTO_BUDGET;
                 cfg.kmeans = 8;
                 cfg.corner_deg = 60.0;
                 cfg.fit_error = 0.5;

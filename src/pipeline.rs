@@ -40,20 +40,23 @@ pub fn timing(label: &str, started: std::time::Instant) {
 pub const TRACE_PIXEL_BUDGET: usize = 24_000_000;
 
 pub fn prepare(img: &Image, cfg: &Config) -> (Image, Config) {
-    let mut out = img.clone();
-
-    // Smooth first: it works in source pixels, and doing it before the
-    // resample means the reach does not depend on the upscale factor.
-    if cfg.denoise > 0.0 {
-        out = crate::resample::smooth(&out, cfg.denoise);
-    }
-
     // Fit the budget before anything is doubled: a big picture must not turn
     // into four times the work just because the upscale says so.
-    let (factor, shrink) = trace_plan(out.width, out.height, cfg.upscale);
-    if shrink > 1.0 {
-        out = crate::resample::shrink(&out, shrink);
-    }
+    let (factor, shrink) = trace_plan(img.width, img.height, cfg.upscale, cfg.trace_budget);
+    let mut out = if shrink > 1.0 {
+        // Smaller first, then smooth with the reach in the smaller pixels: the
+        // same blur for a fraction of the work.
+        let small = crate::resample::shrink(img, shrink);
+        match cfg.denoise / shrink {
+            r if r > 0.0 => crate::resample::smooth(&small, r),
+            _ => small,
+        }
+    } else if cfg.denoise > 0.0 {
+        // Smooth before the upscale, so the reach does not depend on it.
+        crate::resample::smooth(img, cfg.denoise)
+    } else {
+        img.clone()
+    };
     if factor > 1 {
         out = crate::resample::upscale(&out, factor);
     }
@@ -99,9 +102,9 @@ pub fn reduce(img: &Image, cfg: &Config) -> Reduced {
 /// un-upscaled picture is too big.
 ///
 /// Split out so the rule can be checked without a 24 MP picture.
-fn trace_plan(w: usize, h: usize, asked: u32) -> (u32, f64) {
+fn trace_plan(w: usize, h: usize, asked: u32, budget: usize) -> (u32, f64) {
     let px = (w.max(1) as f64) * (h.max(1) as f64);
-    let budget = TRACE_PIXEL_BUDGET as f64;
+    let budget = budget.clamp(10_000, TRACE_PIXEL_BUDGET) as f64;
     let shrink = if px > budget { (px / budget).sqrt() } else { 1.0 };
     // After a shrink the budget is used up, so no upscale is possible; below it
     // the asked factor is kept as long as it fits.
@@ -110,6 +113,13 @@ fn trace_plan(w: usize, h: usize, asked: u32) -> (u32, f64) {
         factor -= 1.0;
     }
     (factor as u32, shrink)
+}
+
+/// The settings in pixels of the trace of a `w` x `h` picture: what `prepare`
+/// returns, without touching the pixels. Sliders hold pixels of the picture.
+pub fn trace_settings(cfg: &Config, w: usize, h: usize) -> Config {
+    let (factor, shrink) = trace_plan(w, h, cfg.upscale, cfg.trace_budget);
+    scale_cfg_by(cfg, factor as f64 / shrink)
 }
 
 /// The same scaling that `prepare` applies to the settings, on its own.

@@ -453,6 +453,17 @@ impl EditorApp {
         }
     }
 
+    /// The settings in pixels of the trace. The sliders hold pixels of the
+    /// picture, and the trace may run on a larger or a smaller copy of it.
+    pub(super) fn scaled_settings(&self) -> Config {
+        let mut cfg = self.cfg.clone();
+        cfg.upscale = self.upscale;
+        match &self.original {
+            Some(image) => crate::pipeline::trace_settings(&cfg, image.width, image.height),
+            None => crate::pipeline::scale_cfg(&cfg, self.upscale),
+        }
+    }
+
     fn remember(&mut self, path: &Path) {
         // A path from the command line may be relative to where it was given.
         let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
@@ -736,7 +747,7 @@ impl EditorApp {
         self.cfg.apply_overlay(&kind.bundle(), Source::Preset);
         self.cfg.preset = Some(kind);
         if quantise_key(&self.cfg) == before && self.editor.is_some() {
-            self.trace_cfg = crate::pipeline::scale_cfg(&self.cfg, self.upscale);
+            self.trace_cfg = self.scaled_settings();
             self.render();
             self.note(format!(
                 "Preset {} applied to the curves; the edits stay.",
@@ -957,12 +968,26 @@ impl EditorApp {
         // The pixels are prepared again the way a rebuild does it, so the
         // colour slider still works; the label map itself comes from the file.
         if let Some(image) = self.original.clone() {
-            let (source, prepared) = crate::pipeline::prepare(&image, &self.cfg);
-            self.source = Some(Arc::new(source));
-            self.trace_cfg = prepared;
+            // A project from before the photo budget was traced at full size:
+            // the pixels have to match its label map, or the borders are read
+            // from the wrong place.
+            let mut cfg = self.cfg.clone();
+            let traced = project.width * project.height;
+            for budget in [cfg.trace_budget, crate::pipeline::TRACE_PIXEL_BUDGET, traced] {
+                cfg.trace_budget = budget;
+                let (source, prepared) = crate::pipeline::prepare(&image, &cfg);
+                if (source.width, source.height) == (project.width, project.height) {
+                    self.cfg.trace_budget = budget;
+                    self.source = Some(Arc::new(source));
+                    self.trace_cfg = prepared;
+                    break;
+                }
+                self.source = None;
+                self.trace_cfg = crate::pipeline::trace_settings(&cfg, image.width, image.height);
+            }
         } else {
             self.source = None;
-            self.trace_cfg = crate::pipeline::scale_cfg(&self.cfg, self.upscale);
+            self.trace_cfg = self.scaled_settings();
         }
         let q = crate::quantize::Quantized {
             palette: project.palette.clone(),
