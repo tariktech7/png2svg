@@ -87,6 +87,9 @@ pub fn plan(img: &Image) -> Plan {
             let (inside, whole) = tried(n);
             inside >= ENOUGH.min(most.0) && whole >= most.1 - lost
         })
+        // Only the largest palette, and that not even fully: a soft glow or a
+        // ramp, whose steps would show as rings. It wants gradients.
+        .filter(|&n| n < PALETTES[PALETTES.len() - 1] || most.0 >= ENOUGH)
     };
     if std::env::var_os("PNG2SVG_TIMING").is_some() {
         eprintln!("  auto: flat {flat_share:.3}, reproduced {most:?}, {} shades", entries.len());
@@ -193,6 +196,13 @@ impl Plan {
 mod tests {
     use super::*;
     use crate::image::Rgba;
+
+    #[test]
+    fn a_soft_glow_over_a_ramp_is_no_flat_artwork() {
+        // A sky from dark to light with a sun glow on it: only the largest
+        // palette comes near it, and its steps would show as rings.
+        assert_eq!(plan(&fixture("glow.jpg")).kind, Kind::Photo);
+    }
 
     fn fixture(name: &str) -> Image {
         let path = format!("{}/testdata/{}", env!("CARGO_MANIFEST_DIR"), name);
