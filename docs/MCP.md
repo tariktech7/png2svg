@@ -1,11 +1,11 @@
-# MCP server — the AI interface
+# MCP server: the AI interface
 
 `mcp/server.js` is a Model Context Protocol server over stdio. It turns "make me
 an SVG of this image" into one good result, so an assistant does not have to
 understand palettes, splines or staircase artefacts.
 
 Zero dependencies: plain Node (18 or newer), and it shells out to `png2svg.exe`
-1.13.0 or newer. An older converter is refused with a clear message.
+2.0.0 or newer. An older converter is refused with a clear message.
 
 ```
 node mcp/server.js
@@ -76,7 +76,7 @@ How to read the numbers:
 All converting tools share one list: `notes` (the user's own words; keywords are
 mapped to settings), `colours`, `palette`, `removeBackground`, `detail`, `clean`,
 `badge`, `preset`, `denoise`, `upscale`, `minArea`, `despeckle`, `fit`, `corner`,
-`splice`, `fitError`, `length`, `preview`. `vectorize_folder` takes the subset
+`fitError`, `preview`. `vectorize_folder` takes the subset
 that makes sense for many pictures. Whatever is set by hand wins over the
 automatic choice, the preset and the badge recipe.
 
@@ -91,16 +91,12 @@ ones. It is never ignored without a word.
 vectorize { path, badge: true, palette: ["#1b181c", "#ffffff", "#e3001b"] }
 ```
 
-Traces at 4x, absorbs islands up to 20 px, drops shapes under 30 px², removes
-every area that touches the image edge (the white inside the subject stays), and
-fits curves with corner 45 / splice 45 / fit error 6 / length 4. Read the palette
-off the picture; two to five entries is normal. Without a palette it keeps six
-colours, or as many as `colours` says.
-
-Measured on a 1200x1200 shield (three colours, 17 letters and digits): 57 closed
-outlines, 192 KB, `crossings` 0, and 0.18 % of the pixels differ — a one-pixel
-band along the edges. Tracing at 2x left 0.36 %, and a tighter fit at 4x put 4
-self-crossings in, which is why the error stays at 6.
+Removes every area that touches the image edge (the white inside the subject
+stays), absorbs islands up to 20 px and drops shapes under 30 px². The colours,
+corners and borders come from the automatic settings, which read the borders to
+a fraction of a pixel from the soft edge pixels. Read the palette off the
+picture; two to five entries is normal. Without one, the automatic settings
+find the colours it has.
 
 **A photo or a busy illustration**
 
@@ -108,8 +104,8 @@ self-crossings in, which is why the error stays at 6.
 vectorize { path }
 ```
 
-24 colours and a blur that grows with the picture. The result is a clean,
-poster-like drawing, not a photo copy. `detail: "high"` for more of the picture,
+48 colours, and gradients wherever the picture has smooth ramps: a sky is one
+gradient, not a stack of bands. `detail: "high"` for more of the picture,
 `detail: "low"` for a flatter look.
 
 **A 3D print**

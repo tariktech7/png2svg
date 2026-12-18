@@ -39,8 +39,8 @@ const { AsyncLocalStorage } = require('async_hooks');
 const VERSION = '2.0.0';
 /** Newest first. A client that asks for one of these gets it back. */
 const PROTOCOLS = ['2025-06-18', '2025-03-26', '2024-11-05'];
-/** The first converter with --auto, --compare and the settings in its report. */
-const NEEDS = [1, 13, 0];
+/** The first converter whose outlines are measured: fit errors are a fraction of a pixel. */
+const NEEDS = [2, 0, 0];
 
 /**
  * The manual that every MCP client shows to its model on `initialize`.
@@ -68,9 +68,9 @@ const INSTRUCTIONS = [
   'Two calls are enough for one picture. Do not loop on "more quality".',
   '',
   'A CREST, SHIELD OR SOFT-EDGED LOGO ON A PLAIN FIELD: `badge: true`',
-  'Add `palette` with the 2-5 real colours. It traces at 4x, removes every area',
-  'that touches the image edge (the white inside the logo stays) and keeps hard',
-  'corners. Do not add `clean` or more `denoise` on top: both soften letters.',
+  'Add `palette` with the 2-5 real colours. It removes every area that touches',
+  'the image edge (the white inside the logo stays) and swallows the specks along',
+  'the lettering. Do not add `clean` or more `denoise` on top: both soften letters.',
   '',
   'MANY PICTURES: vectorize_folder',
   'One call for a whole folder, every picture with its own settings. Never call',
@@ -283,8 +283,8 @@ async function plan(input, opts) {
   const hints = hintsFromNotes(opts.notes);
   const set = {
     colours: opts.colours, denoise: opts.denoise, upscale: opts.upscale, minArea: opts.minArea,
-    despeckle: opts.despeckle, fit: opts.fit, corner: opts.corner, splice: opts.splice,
-    fitError: opts.fitError, length: opts.length, palette: opts.palette,
+    despeckle: opts.despeckle, fit: opts.fit, corner: opts.corner,
+    fitError: opts.fitError, palette: opts.palette,
     removeBackground: opts.removeBackground,
   };
   const base = (values) => {
@@ -292,17 +292,11 @@ async function plan(input, opts) {
   };
 
   if (opts.badge) {
-    // A crest or logo with soft edges on a plain field: an exact palette, the
-    // field removed, hard corners and a smooth fit over the pixel steps.
-    //
-    // Measured on a 1200x1200 club crest with 17 letters and digits (three flat
-    // colours, 19 487 distinct shades): tracing at 4x and fitting with corner 45
-    // / splice 45 / fit error 6 / length 4 left 0.18 % of the pixels different,
-    // with 0 self-crossings and 57 closed outlines in 192 kB. At 2x it was
-    // 0.36 %, and a tighter fit at 4x put 4 crossings in. Six colours without a
-    // palette: on 20 crests, four lost 13 % of a shaded shield, six 6.8 %.
-    base({ colours: 6, denoise: 1, upscale: 4, minArea: 30, despeckle: 20, fit: 'spline',
-      corner: 45, splice: 45, fitError: 6, length: 4, removeBackground: true });
+    // A crest or logo on a plain field: the automatic settings already find
+    // its exact colours and corners, and read the borders from the soft edge
+    // pixels. The recipe adds what a badge wants on top: the field removed and
+    // the specks along the lettering swallowed.
+    base({ minArea: 30, despeckle: 20, removeBackground: true });
   } else if (!opts.preset) {
     const scale = hints.colourScale * (opts.detailScale || 1);
     const clean = (opts.clean === 'strong' ? 2 : 1) * hints.cleanBias;
@@ -387,8 +381,7 @@ function flags(set, opts) {
   for (const [key, flag] of [
     ['colours', '--colors'], ['denoise', '--denoise'], ['upscale', '--upscale'],
     ['minArea', '--min-area'], ['despeckle', '--despeckle'], ['fit', '--fit'],
-    ['corner', '--corner'], ['splice', '--splice'], ['fitError', '--fit-error'],
-    ['length', '--length'],
+    ['corner', '--corner'], ['fitError', '--fit-error'],
   ]) {
     if (set[key] != null) args.push(flag, String(set[key]));
   }
@@ -646,7 +639,7 @@ const SETTINGS = {
   removeBackground: { type: 'boolean', description: 'Make every area that touches the image edge transparent. The white inside the subject stays.' },
   detail: { type: 'string', enum: ['low', 'balanced', 'high', 'max'], description: 'How much of the picture to keep; scales the automatic palette.' },
   clean: { type: 'string', enum: ['normal', 'strong'], description: '"strong" doubles the size of the colour islands that are swallowed: for print, cutters and noisy pictures.' },
-  badge: { type: 'boolean', description: 'Recipe for a crest, shield or soft-edged logo with a few flat colours on a plain field: background removed, 4x trace, hard corners. Add `palette`.' },
+  badge: { type: 'boolean', description: 'Recipe for a crest, shield or soft-edged logo with a few flat colours on a plain field: background removed, specks along the lettering swallowed. Add `palette`.' },
   preset: { type: 'string', enum: ['logo', 'icon', 'photo', 'scan', 'lineart'], description: 'A named bundle instead of the automatic settings. `scan` and `lineart` give one ink colour.' },
   denoise: { type: 'number', minimum: 0, maximum: 4, description: 'Blur radius before the colours are reduced. Smooths ragged borders, softens corners.' },
   upscale: { type: 'integer', minimum: 1, maximum: 4, description: 'Trace resolution multiplier. Slower; can help small soft-edged pictures.' },
@@ -654,9 +647,7 @@ const SETTINGS = {
   despeckle: { type: 'integer', minimum: 0, maximum: 400, description: 'Swallow colour islands of up to this many pixels before tracing.' },
   fit: { type: 'string', enum: ['spline', 'polygon'], description: 'spline = curves (default), polygon = straight edges, smaller file.' },
   corner: { type: 'number', minimum: 5, maximum: 170, description: 'Turn in degrees that counts as a corner. Lower keeps more corners sharp.' },
-  splice: { type: 'number', minimum: 5, maximum: 170, description: 'Accumulated turn in degrees that starts a new curve. Lower = more, shorter curves.' },
-  fitError: { type: 'number', minimum: 0.1, maximum: 40, description: 'How far a curve may stray from the edge, in pixels. 3 = faithful, 8 = smooth.' },
-  length: { type: 'number', minimum: 0.5, maximum: 40, description: 'Subdivision length in pixels. 2 = faithful, 6-8 = few, long curves.' },
+  fitError: { type: 'number', minimum: 0.05, maximum: 5, description: 'How far a curve may stray from the measured edge, in pixels. 0.25 = faithful (artwork), 0.5 = photo, 1-2 = few, smooth curves.' },
   preview: { type: 'boolean', description: 'Return the small comparison image (default true). Turn off only when nobody looks at it.' },
 };
 

@@ -14,3 +14,9 @@
 /tools/build-and-install.bat
 /launcher.bat
 /test_new_features.sh
+
+# Written by the tests
+/testdata/**/*.svg
+/testdata/**/*.stl
+/testdata/**/*.3mf
+/testdata/**/*.compare.png
