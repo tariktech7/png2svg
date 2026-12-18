@@ -3,6 +3,8 @@
 
 use super::*;
 
+const COFFEE_URL: &str = "https://paypal.me/TarikCiftci";
+
 impl EditorApp {
     /// What Undo and Redo would do right now: the names of the steps.
     fn undo_state(&self) -> (Option<&'static str>, Option<&'static str>) {
@@ -13,6 +15,7 @@ impl EditorApp {
     }
 
     pub(super) fn top_bar(&mut self, ctx: &egui::Context) {
+        const GROUP_GAP: f32 = 24.0;
         let frame = egui::Frame::none().fill(PANEL).inner_margin(egui::Margin::symmetric(10.0, 0.0));
         let top = egui::TopBottomPanel::top("top").exact_height(48.0).frame(frame).show(ctx, |ui| {
             let bar = ui.max_rect();
@@ -47,13 +50,15 @@ impl EditorApp {
                     if history_button(ui, true, undo.is_some(), &hint) {
                         self.undo();
                     }
+                    if !crate::update::store_managed() {
+                        ui.add_space(GROUP_GAP - ui.spacing().item_spacing.x);
+                        coffee_button(ui);
+                    }
+                    let actions_start = ui.min_rect().left();
 
-                    // The views sit in the middle of the window, the name of
-                    // the picture between them and the menus.
                     if !open {
                         return;
                     }
-                    let views = egui::Rect::from_center_size(bar.center(), egui::vec2(296.0, 30.0));
                     let modes = [ViewMode::Result, ViewMode::Split, ViewMode::Side, ViewMode::Original];
                     let items = [
                         ("SVG", "Only the result (1)"),
@@ -61,23 +66,31 @@ impl EditorApp {
                         ("Side by side", "Original left, result right (3)"),
                         ("Original", "The picture as it came (4). Hold O for a quick look."),
                     ];
+                    let views_size = segmented_size(ui, &items);
+                    let centered = egui::Rect::from_center_size(bar.center(), views_size);
+                    let free = actions_start - menus_end - views_size.x;
+                    let view_gap = (free / 2.0).clamp(0.0, GROUP_GAP);
+                    let left_limit = menus_end + view_gap;
+                    let right_limit = (actions_start - view_gap - views_size.x).max(left_limit);
+                    let left = centered.left().clamp(left_limit, right_limit);
+                    let views = centered.translate(egui::vec2(left - centered.left(), 0.0));
                     let mut mid = ui.child_ui(views, egui::Layout::left_to_right(egui::Align::Center));
                     let now = modes.iter().position(|m| *m == self.view).unwrap_or(0);
                     if let Some(i) = segmented(&mut mid, &items, now) {
                         self.view = modes[i];
                         self.fit_pending |= (modes[i] == ViewMode::Side) != (modes[now] == ViewMode::Side);
                     }
-                    let room = views.left() - menus_end - 28.0;
-                    if room > 70.0 {
-                        let mut job = fit_one_line(
+                    let name_start = menus_end + GROUP_GAP;
+                    let room = views.left() - GROUP_GAP - name_start;
+                    if room >= 16.0 {
+                        let job = fit_one_line(
                             &self.document_name(),
                             egui::FontId::proportional(13.0),
                             DIM,
                             room,
                         );
-                        job.halign = egui::Align::LEFT;
                         let galley = ui.painter().layout_job(job);
-                        let at = egui::pos2(menus_end + 14.0, bar.center().y - galley.size().y / 2.0);
+                        let at = egui::pos2(name_start, bar.center().y - galley.size().y / 2.0);
                         ui.painter().galley(at, galley, DIM);
                     }
                 });
@@ -404,6 +417,9 @@ impl EditorApp {
                 ui.label("No upload, no account, no telemetry.");
                 ui.add_space(10.0);
                 ui.label(egui::RichText::new("MIT licence, made with Rust").size(12.0).color(DIM));
+                if !crate::update::store_managed() {
+                    ui.hyperlink_to("Like png2svg? Buy me a coffee", COFFEE_URL);
+                }
             });
     }
 
@@ -535,6 +551,25 @@ impl EditorApp {
         if let ([label], true) = (&self.colours[..], pressed(egui::Key::R)) {
             self.start_recolour(*label);
         }
+    }
+}
+
+fn coffee_button(ui: &mut egui::Ui) {
+    if ui
+        .add(
+            egui::Button::new(
+                egui::RichText::new("Buy me a coffee")
+                    .size(13.0)
+                    .color(egui::Color32::from_rgb(240, 180, 100)),
+            )
+            .fill(egui::Color32::from_rgba_unmultiplied(240, 180, 100, 22))
+            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(240, 180, 100, 90)))
+            .rounding(10.0),
+        )
+        .on_hover_text("A gift via PayPal. Give any amount you like; nothing is unlocked, png2svg stays free.")
+        .clicked()
+    {
+        ui.ctx().open_url(egui::OpenUrl::new_tab(COFFEE_URL));
     }
 }
 

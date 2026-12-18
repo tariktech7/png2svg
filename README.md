@@ -6,6 +6,8 @@ Open a picture and the SVG is there. Click a colour to tidy it up, export. No up
 
 **[Download for Windows](https://github.com/tariktech7/png2svg/releases/latest)** · [Command line](docs/CLI.md) · [AI / MCP](docs/MCP.md) · [Build from source](#build-from-source) · [MIT license](LICENSE) · [Code signing policy](CODE_SIGNING.md)
 
+Like it? [Buy me a coffee](https://paypal.me/TarikCiftci)
+
 ![png2svg: two colours of a badge picked with Ctrl+click, merge and remove right below the palette and in the bar over the picture](docs/img/colours.png)
 
 ## What makes it different

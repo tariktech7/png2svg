@@ -351,18 +351,39 @@ pub(super) fn fit_one_line(
     job
 }
 
+const SEGMENT_FONT_SIZE: f32 = 12.0;
+const SEGMENT_PADDING_X: f32 = 18.0;
+const SEGMENT_HEIGHT: f32 = 24.0;
+const SEGMENT_GAP: f32 = 2.0;
+const SEGMENT_MARGIN: f32 = 2.0;
+
+pub(super) fn segmented_size(ui: &egui::Ui, items: &[(&str, &str)]) -> egui::Vec2 {
+    let segments: f32 = items.iter().map(|(label, _)| {
+        let word = ui.painter().layout_no_wrap(
+            label.to_string(),
+            egui::FontId::proportional(SEGMENT_FONT_SIZE),
+            DIM,
+        );
+        word.size().x + SEGMENT_PADDING_X
+    }).sum();
+    egui::vec2(
+        segments + SEGMENT_GAP * items.len().saturating_sub(1) as f32 + 2.0 * SEGMENT_MARGIN,
+        ui.spacing().interact_size.y.max(SEGMENT_HEIGHT) + 2.0 * SEGMENT_MARGIN,
+    )
+}
+
 /// One choice out of a few, drawn as one connected control.
 pub(super) fn segmented(ui: &mut egui::Ui, items: &[(&str, &str)], current: usize) -> Option<usize> {
     let mut picked = None;
-    egui::Frame::none().fill(CARD).rounding(RADIUS).inner_margin(egui::Margin::same(2.0)).show(ui, |ui| {
-        ui.spacing_mut().item_spacing = egui::vec2(2.0, 2.0);
+    egui::Frame::none().fill(CARD).rounding(RADIUS).inner_margin(egui::Margin::same(SEGMENT_MARGIN)).show(ui, |ui| {
+        ui.spacing_mut().item_spacing = egui::Vec2::splat(SEGMENT_GAP);
         ui.horizontal(|ui| {
             for (i, (label, hint)) in items.iter().enumerate() {
                 let on = i == current;
-                let font = egui::FontId::proportional(12.0);
+                let font = egui::FontId::proportional(SEGMENT_FONT_SIZE);
                 let ink = if on { egui::Color32::WHITE } else { DIM };
                 let word = ui.painter().layout_no_wrap(label.to_string(), font, ink);
-                let size = egui::vec2(word.size().x + 18.0, 24.0);
+                let size = egui::vec2(word.size().x + SEGMENT_PADDING_X, SEGMENT_HEIGHT);
                 let (rect, r) = ui.allocate_exact_size(size, egui::Sense::click());
                 if on {
                     ui.painter().rect_filled(rect, RADIUS - 2.0, ACCENT);
