@@ -17,11 +17,12 @@ What differs from the setup:
 
 ```powershell
 cargo build --release
-powershell -ExecutionPolicy Bypass -File tools\make-msix.ps1 -Name <Package/Identity/Name> -Publisher "<Package/Identity/Publisher>" -PublisherName "<Package/Properties/PublisherDisplayName>"
+powershell -ExecutionPolicy Bypass -File tools\make-msix.ps1 -Store
 ```
 
-The three values are in Partner Center under *Product management > Product
-identity*. The result is `dist\png2svg-<version>.msix`; upload it unsigned.
+`-Store` uses the identity Partner Center gave png2svg (Store ID
+`9PLBSM523LWQ`, <https://apps.microsoft.com/detail/9PLBSM523LWQ>). The result
+is `dist\png2svg-<version>.msix`; upload it unsigned.
 
 ## Try it first
 
@@ -34,18 +35,13 @@ your own and installs it. The first time, Windows has to trust that
 certificate: the script prints the one command to run as administrator.
 Remove the test copy with `Get-AppxPackage png2svg.test | Remove-AppxPackage`.
 
-## First submission
+## New version
 
-1. Create a developer account at <https://storedeveloper.microsoft.com>
-   (individual, free; it asks for an ID check).
-2. Partner Center > *Apps and games* > *New product* > *MSIX or PWA app*, and
-   reserve the name **png2svg**.
-3. Build with the values from *Product identity* (above).
-4. Fill in the submission: pricing (free), category *Photo & video*, a privacy
-   policy URL (the program collects nothing; a page in this repository is
-   enough), at least one screenshot (`docs/img/*.png`), and the description.
-5. Under *Packages*, upload the `.msix`. Certification usually takes one to
-   three days.
+Raise the version in `Cargo.toml`, build with `-Store`, then in Partner Center
+open png2svg, *Update* the submission, replace the package under *Packages*,
+add a line to *What's new*, and submit. Certification usually takes one to
+three days.
 
-For every new version: raise the version in `Cargo.toml`, build, and upload the
-new package in a new submission.
+Notes from the first submission: a full-trust desktop app needs a privacy
+policy URL (PRIVACY.md) and a short reason for `runFullTrust` under
+*Submission options*; screenshots must be at least 1366 x 768.

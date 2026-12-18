@@ -11,6 +11,10 @@
   then Product management > Product identity. Without them the package gets a
   test identity that only serves -Install.
 
+.PARAMETER Store
+  Uses the identity of png2svg in the Microsoft Store (Store ID 9PLBSM523LWQ):
+  the package to upload.
+
 .PARAMETER Install
   Signs the package with a test certificate of this user and installs it, to
   try it before the upload. Only with the test identity. Windows installs it
@@ -18,17 +22,24 @@
   (run as administrator) that does that.
 
 .EXAMPLE
-  powershell -ExecutionPolicy Bypass -File tools\make-msix.ps1 -Install
+  powershell -ExecutionPolicy Bypass -File tools\make-msix.ps1 -Store
 .EXAMPLE
-  powershell -ExecutionPolicy Bypass -File tools\make-msix.ps1 -Name 12345Tarik.png2svg -Publisher "CN=ABCD-1234" -PublisherName "Tarik"
+  powershell -ExecutionPolicy Bypass -File tools\make-msix.ps1 -Install
 #>
 param(
     [string]$Name = "png2svg.test",
     [string]$Publisher = "CN=png2svg-test",
     [string]$PublisherName = "png2svg",
+    [switch]$Store,
     [switch]$Install
 )
 $ErrorActionPreference = "Stop"
+if ($Store) {
+    # Partner Center > png2svg > Product identity.
+    $Name = "DadoIT-Solutions.png2svg"
+    $Publisher = "CN=5D452926-94B8-4D76-8A54-EB526A342066"
+    $PublisherName = "Dado IT-Solutions"
+}
 $root = Split-Path -Parent $PSScriptRoot
 
 $exe = Join-Path $root "target\release\png2svg.exe"
