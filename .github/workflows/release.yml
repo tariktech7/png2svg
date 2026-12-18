@@ -6,7 +6,8 @@
 # SIGNPATH_PROJECT_SLUG, SIGNPATH_POLICY_SLUG and the secret
 # SIGNPATH_API_TOKEN), the three GitHub files are sent to SignPath and come
 # back signed; an approver releases each request in SignPath first.
-# A tag run ends in a draft release with the files: check it, then publish it.
+# A tag run publishes the files as the latest GitHub release. It uses
+# docs/release-notes/v<version>.md if present and generates notes otherwise.
 # The .msix stays a workflow download: it goes to the Store, which signs it.
 
 name: release
@@ -79,11 +80,18 @@ jobs:
           name: png2svg-github
           path: out/*
 
-      - name: Draft release
+      - name: Publish release
         if: ${{ startsWith(github.ref, 'refs/tags/v') }}
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${{ github.ref_name }}" out\png2svg-setup.exe out\png2svg-portable.zip out\png2svg.exe `
-            --draft --title "png2svg $("${{ github.ref_name }}".TrimStart('v'))" --generate-notes
+          $tag = $env:GITHUB_REF_NAME
+          $version = $tag.Substring(1)
+          $notesFile = "docs/release-notes/$tag.md"
+          $notesArgs = @('--generate-notes')
+          if (Test-Path -LiteralPath $notesFile -PathType Leaf) {
+            $notesArgs = @('--notes-file', $notesFile)
+          }
+          gh release create $tag out\png2svg-setup.exe out\png2svg-portable.zip out\png2svg.exe `
+            --latest --title "png2svg $version" @notesArgs

@@ -1,6 +1,6 @@
 [package]
 name = "png2svg"
-version = "2.0.1"
+version = "2.0.2"
 edition = "2021"
 rust-version = "1.70"
 description = "Fully local PNG/JPEG/BMP -> SVG vectorizer with a native editor window. No server, no account, no cloud."

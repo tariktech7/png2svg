@@ -11,8 +11,9 @@
 //! restart, nothing else.
 
 use std::fs;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 /// Where the releases live. Public, so no token is involved.
 const REPO: &str = "tariktech7/png2svg";
@@ -321,15 +322,16 @@ fn folder_is_writable(exe: &Path) -> bool {
     }
 }
 
-fn creation_flags(cmd: &mut Command) -> &mut Command {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        // A console program started from the window must not open a black
-        // console window of its own.
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
+fn update_command(program: &Path) -> Command {
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+    let mut cmd = Command::new(program);
+    // Rust duplicates inherited standard handles before CreateProcessW.
+    // After FreeConsole these can be stale and fail with ERROR_NOT_SUPPORTED.
+    cmd.creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     cmd
 }
 
@@ -360,15 +362,14 @@ pub fn install_and_restart(
     }
     fs::write(&staged, &bytes).map_err(|e| format!("cannot write {}: {e}", staged.display()))?;
 
-    let mut cmd = Command::new(&staged);
+    let mut cmd = update_command(&staged);
     cmd.arg("--apply-update")
         .arg(current)
         .arg(std::process::id().to_string());
     if let Some(path) = reopen {
         cmd.arg(path);
     }
-    creation_flags(&mut cmd)
-        .spawn()
+    cmd.spawn()
         .map_err(|e| format!("cannot start the update: {e}"))?;
     Ok(())
 }
@@ -425,7 +426,7 @@ fn swap(target: &Path) -> Result<(), String> {
 }
 
 fn start(program: &Path, reopen: Option<&Path>) {
-    let mut cmd = Command::new(program);
+    let mut cmd = update_command(program);
     if let Some(path) = reopen {
         if path.is_file() {
             cmd.arg(path);
@@ -434,7 +435,7 @@ fn start(program: &Path, reopen: Option<&Path>) {
     if let Some(dir) = program.parent() {
         cmd.current_dir(dir);
     }
-    let _ = creation_flags(&mut cmd).spawn();
+    let _ = cmd.spawn();
 }
 
 /// Windows lists the installed version in Settings > Apps. The setup writes it,
