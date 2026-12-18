@@ -95,3 +95,14 @@ jobs:
           }
           gh release create $tag out\png2svg-setup.exe out\png2svg-portable.zip out\png2svg.exe `
             --latest --title "png2svg $version" @notesArgs
+
+      # Submit the first version by hand and wait for it to be accepted (see docs/WINGET.md).
+      - name: Submit release to winget
+        if: ${{ startsWith(github.ref, 'refs/tags/v') && env.WINGET_TOKEN != '' }}
+        env:
+          WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+        uses: vedantmgoyal9/winget-releaser@main
+        with:
+          identifier: tariktech7.png2svg
+          installers-regex: 'png2svg-setup\.exe$'
+          token: ${{ secrets.WINGET_TOKEN }}

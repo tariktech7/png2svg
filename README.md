@@ -23,6 +23,8 @@ Like it? [Buy me a coffee](https://paypal.me/TarikCiftci)
 
 ## Install
 
+On Windows, run `png2svg-setup.exe` from the link below or `winget install tariktech7.png2svg` (once accepted). See [winget submission and testing](docs/WINGET.md).
+
 **[`png2svg-setup.exe`](https://github.com/tariktech7/png2svg/releases/latest/download/png2svg-setup.exe)** (recommended): per user, no administrator rights. It installs to `%LOCALAPPDATA%\Programs\png2svg`, adds png2svg to *Open with* for pictures without changing your default program, and uninstalls from *Settings → Apps*. A newer setup run over an older one updates it in place, also while png2svg is open.
 
 **[`png2svg-portable.zip`](https://github.com/tariktech7/png2svg/releases/latest/download/png2svg-portable.zip)**: unzip anywhere and start `png2svg.exe`.

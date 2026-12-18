@@ -27,3 +27,7 @@ not released.
    version*, and submit for certification. See [STORE.md](STORE.md).
 7. Once the Store has certified it (usually one to three days), check that
    <https://apps.microsoft.com/detail/9PLBSM523LWQ> shows the new version.
+
+Submit the first winget version by hand. After it is accepted and `WINGET_TOKEN`
+is set, the release workflow submits later versions after publishing on GitHub.
+See [WINGET.md](WINGET.md).
