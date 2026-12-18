@@ -195,7 +195,7 @@ impl EditorApp {
                 (ViewMode::Side, "Side by side", "3"),
                 (ViewMode::Original, "Original", "4"),
             ] {
-                let label = if self.view == mode { format!("{label}  \u{2713}") } else { label.to_string() };
+                let label = if self.view == mode { format!("{label}  \u{2022}") } else { label.to_string() };
                 if menu_item(ui, &label, key, "", open) {
                     ui.close_menu();
                     self.view = mode;
@@ -349,7 +349,7 @@ impl EditorApp {
                     ("drag", "move the picture (right button: always)"),
                     ("1 2 3 4", "SVG, split, side by side, original"),
                     ("hold O", "a quick look at the original"),
-                    ("\u{2190} / \u{2192}", "move the seam of the split view"),
+                    ("left / right", "move the seam of the split view"),
                     ("+ / \u{2212} / 0", "zoom in / out / fit"),
                     ("ctrl + O / V", "open / paste a picture"),
                     ("ctrl + S / E", "export / export as"),
@@ -364,9 +364,10 @@ impl EditorApp {
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .show(ctx, |ui| {
-                for (title, rows) in groups {
+                // Two columns: one would be taller than a small window.
+                let group = |ui: &mut egui::Ui, (title, rows): (&str, &[(&str, &str)])| {
                     ui.label(egui::RichText::new(title).size(13.0).strong().color(TEXT));
-                    egui::Grid::new(title).num_columns(2).min_col_width(130.0).spacing([18.0, 4.0]).show(ui, |ui| {
+                    egui::Grid::new(title).num_columns(2).min_col_width(110.0).spacing([14.0, 4.0]).show(ui, |ui| {
                         for (key, action) in rows {
                             ui.label(egui::RichText::new(*key).size(12.5).color(TEXT).background_color(CARD));
                             ui.label(egui::RichText::new(*action).size(12.5).color(DIM));
@@ -374,7 +375,16 @@ impl EditorApp {
                         }
                     });
                     ui.add_space(8.0);
-                }
+                };
+                let [pick, change, look] = groups;
+                ui.horizontal_top(|ui| {
+                    ui.vertical(|ui| {
+                        group(ui, pick);
+                        group(ui, change);
+                    });
+                    ui.add_space(18.0);
+                    ui.vertical(|ui| group(ui, look));
+                });
             });
     }
 

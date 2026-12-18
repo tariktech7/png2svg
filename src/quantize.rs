@@ -403,8 +403,12 @@ fn dedupe(palette: &mut Vec<Rgba>) {
 /// surrounds the picture - while a background field fills its box. Both
 /// background rules use this test, so a frame survives them.
 ///
+/// A frame is also about equally wide all around. The field around a round
+/// badge surrounds it too, but it is thin at the sides and deep in the corners:
+/// `deepest` is how far its farthest pixel is from the image edge.
+///
 /// `bw` and `bh` are the size of the area's bounding box in pixels.
-pub fn frame_like(area: usize, bw: usize, bh: usize, w: usize, h: usize) -> bool {
+pub fn frame_like(area: usize, bw: usize, bh: usize, w: usize, h: usize, deepest: usize) -> bool {
     let box_area = bw.saturating_mul(bh);
     let image = w.saturating_mul(h);
     if box_area == 0 || image == 0 {
@@ -412,7 +416,13 @@ pub fn frame_like(area: usize, bw: usize, bh: usize, w: usize, h: usize) -> bool
     }
     // A frame spans a large part of the picture yet covers less than half of
     // the box it spans.
-    box_area.saturating_mul(4) >= image && area.saturating_mul(2) < box_area
+    let even = deepest as f64 <= 1.5 * area as f64 / (2 * (bw + bh)) as f64 + 2.0;
+    box_area.saturating_mul(4) >= image && area.saturating_mul(2) < box_area && even
+}
+
+/// How far a pixel is from the image edge, counting the edge row as 1.
+pub fn depth(x: usize, y: usize, w: usize, h: usize) -> usize {
+    x.min(y).min(w - 1 - x).min(h - 1 - y) + 1
 }
 
 /// Make every area that reaches the image edge transparent, and return how many
@@ -484,7 +494,8 @@ pub fn clear_border_components(labels: &mut [i32], w: usize, h: usize) -> usize 
             x1 = x1.max(x);
             y1 = y1.max(y);
         }
-        if x0 != usize::MAX && frame_like(area.len(), x1 - x0 + 1, y1 - y0 + 1, w, h) {
+        let deepest = area.iter().map(|&i| depth(i % w, i / w, w, h)).max().unwrap_or(0);
+        if x0 != usize::MAX && frame_like(area.len(), x1 - x0 + 1, y1 - y0 + 1, w, h, deepest) {
             continue;
         }
         for i in area {

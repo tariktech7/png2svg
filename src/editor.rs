@@ -523,6 +523,13 @@ impl Editor {
             mark(0, y);
             mark(w - 1, y);
         }
+        let mut deepest = vec![0usize; self.components.len()];
+        for (i, &id) in self.comp_of.iter().enumerate() {
+            if id != NO_COMPONENT && on_border[id as usize] {
+                let d = &mut deepest[id as usize];
+                *d = (*d).max(crate::quantize::depth(i % w, i / w, w, h));
+            }
+        }
         (0..on_border.len() as u32)
             .filter(|&i| {
                 let c = &self.components[i as usize];
@@ -533,6 +540,7 @@ impl Editor {
                         c.bbox.y1 - c.bbox.y0 + 1,
                         w,
                         h,
+                        deepest[i as usize],
                     )
             })
             .collect()
@@ -964,6 +972,21 @@ mod tests {
             "the frame is not the background"
         );
     }
+    #[test]
+    fn the_field_around_a_round_badge_is_the_background() {
+        // It surrounds the badge like a frame, and covers less than half of
+        // the picture, but it is thin at the sides and deep in the corners.
+        let (w, h) = (60usize, 60usize);
+        let labels: Vec<i32> = (0..w * h)
+            .map(|i| {
+                let (x, y) = ((i % w) as f64 - 29.5, (i / w) as f64 - 29.5);
+                (x.hypot(y) < 28.0) as i32
+            })
+            .collect();
+        let ed = Editor::new(&quantized(labels, palette(), w, h));
+        assert_eq!(ed.border_components(), vec![ed.component_at(0, 0).unwrap()]);
+    }
+
     #[test]
     fn holes_inside_finds_the_islands_a_field_encloses() {
         let (w, h) = (9usize, 5usize);
