@@ -6,7 +6,7 @@
 //! look at a PNG but not at path data.
 
 use crate::curve::cubic_at;
-use crate::gradient::{Gradient, Shape};
+use crate::gradient::Gradient;
 use crate::image::{Image, Rgba};
 use crate::svg::{Layer, Ring};
 
@@ -230,14 +230,7 @@ impl Ramp {
 
 /// How far a point lies along the gradient.
 fn position(g: &Gradient, x: f64, y: f64) -> f64 {
-    match &g.shape {
-        Shape::Radial { cx, cy, r } => (x - cx).hypot(y - cy) / r.max(1e-9),
-        Shape::Linear { x1, y1, x2, y2 } => {
-            let (dx, dy) = (x2 - x1, y2 - y1);
-            let len2 = dx * dx + dy * dy;
-            if len2 <= 1e-12 { 0.0 } else { ((x - x1) * dx + (y - y1) * dy) / len2 }
-        }
-    }
+    g.shape.position(x, y)
 }
 
 /// Points with the whole outline between them.

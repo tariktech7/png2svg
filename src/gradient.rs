@@ -40,6 +40,33 @@ pub enum Shape {
     Radial { cx: f64, cy: f64, r: f64 },
     /// From one point to another.
     Linear { x1: f64, y1: f64, x2: f64, y2: f64 },
+    /// Around a centre, with `t = 0` at a focal point off the centre: small
+    /// circles around the focus, wide arcs far from it. A glow on a sky that
+    /// runs from one colour to another looks like that.
+    Focal { cx: f64, cy: f64, r: f64, fx: f64, fy: f64 },
+}
+
+impl Shape {
+    /// How far a point of the picture lies along the ramp.
+    pub fn position(&self, x: f64, y: f64) -> f64 {
+        match *self {
+            Shape::Radial { cx, cy, r } => (x - cx).hypot(y - cy) / r.max(1e-9),
+            Shape::Linear { x1, y1, x2, y2 } => {
+                let (dx, dy) = (x2 - x1, y2 - y1);
+                ((x - x1) * dx + (y - y1) * dy) / (dx * dx + dy * dy).max(1e-9)
+            }
+            Shape::Focal { cx, cy, r, fx, fy } => focal_position((x - fx, y - fy), (cx - fx, cy - fy), r),
+        }
+    }
+}
+
+/// `t` of a focal gradient: the circle of centre `F + t (C - F)` and radius
+/// `t r` that runs through the point `F + q`, with `d = C - F`.
+fn focal_position((qx, qy): (f64, f64), (dx, dy): (f64, f64), r: f64) -> f64 {
+    let a = (dx * dx + dy * dy - r * r).min(-1e-9);
+    let qd = qx * dx + qy * dy;
+    let qq = qx * qx + qy * qy;
+    (qd - (qd * qd - a * qq).max(0.0).sqrt()) / a
 }
 
 /// A fill that changes colour across the shape.
@@ -63,14 +90,7 @@ impl Gradient {
 
     /// The colour at a place of the picture.
     fn colour_at(&self, x: f64, y: f64) -> [f64; 3] {
-        let t = match self.shape {
-            Shape::Radial { cx, cy, r } => (x - cx).hypot(y - cy) / r.max(1e-9),
-            Shape::Linear { x1, y1, x2, y2 } => {
-                let (dx, dy) = (x2 - x1, y2 - y1);
-                ((x - x1) * dx + (y - y1) * dy) / (dx * dx + dy * dy).max(1e-9)
-            }
-        };
-        let c = self.at(t);
+        let c = self.at(self.shape.position(x, y));
         [c.r as f64, c.g as f64, c.b as f64]
     }
 
@@ -780,6 +800,22 @@ fn best_upto(samples: &[Sample], whole: Option<(&[u32], usize)>, enough: f64) ->
         if best.as_ref().map_or(true, |b| error < 0.8 * b.0) {
             best = Some((error, Gradient { shape: Shape::Radial { cx, cy, r }, stops }));
         }
+        // Neither fits: maybe a glow on a ramp, round near its middle and
+        // straight far from it.
+        let along = direction(&few);
+        if let (Some((error, _)), Some(along)) = (&best, along) {
+            if *error > enough.max(FOCAL_FROM) {
+                if let Some((f, d)) = focal_shape(&few, (cx, cy), along) {
+                    let place = move |x: f64, y: f64| focal_position((x - f.0, y - f.1), d, 1.0);
+                    let (_, hi) = reach(&place);
+                    let (e, stops) = profile(samples, &place, 0.0, hi);
+                    if e < 0.8 * *error {
+                        let (cx, cy, r) = (f.0 + d.0 * hi, f.1 + d.1 * hi, hi);
+                        best = Some((e, Gradient { shape: Shape::Focal { cx, cy, r, fx: f.0, fy: f.1 }, stops }));
+                    }
+                }
+            }
+        }
     }
     best.filter(|b| b.1.stops.len() > 1)
 }
@@ -873,10 +909,57 @@ fn centre(samples: &[Sample]) -> Option<(f64, f64)> {
     Some(((bx * yy - by * xy) / det, (by * xx - bx * xy) / det))
 }
 
-/// How far the pixels are off a ramp around a centre, quickly: what is left
-/// after every ring has its own mean colour.
-fn ring_error(samples: &[Sample], (cx, cy): (f64, f64)) -> f64 {
-    let far = |s: &Sample| (s.x - cx).hypot(s.y - cy);
+/// Straight and round ramps that are this far off try a focal one.
+const FOCAL_FROM: f64 = 1.2;
+
+/// The focus and the way to the centre (for a radius of 1) of the focal ramp
+/// that fits best, searched from a first guess of the focus and the direction
+/// of the slope.
+fn focal_shape(samples: &[Sample], focus: (f64, f64), (ux, uy): (f64, f64)) -> Option<((f64, f64), (f64, f64))> {
+    if samples.len() < 24 {
+        return None;
+    }
+    let rate = |f: (f64, f64), d: (f64, f64)| {
+        let place = |s: &Sample| focal_position((s.x - f.0, s.y - f.1), d, 1.0);
+        (spread(samples, place), (f, d))
+    };
+    type Rated = (f64, ((f64, f64), (f64, f64)));
+    let better = |a: Rated, b: Rated| if b.0 < a.0 { b } else { a };
+    let mut best: Option<Rated> = None;
+    for sign in [1.0, -1.0] {
+        for e in [0.3, 0.6, 0.8, 0.9, 0.95, 0.98] {
+            let found = rate(focus, (ux * sign * e, uy * sign * e));
+            best = Some(best.map_or(found, |b| better(b, found)));
+        }
+    }
+    let mut best = best?;
+    let n = samples.len() as f64;
+    let (mx, my) = samples.iter().fold((0.0, 0.0), |m, s| (m.0 + s.x / n, m.1 + s.y / n));
+    let size = samples.iter().map(|s| (s.x - mx).hypot(s.y - my)).fold(1.0, f64::max);
+    let mut step = 0.2 * size;
+    for _ in 0..9 {
+        let ((fx, fy), d) = best.1;
+        let e = d.0.hypot(d.1);
+        let (ux, uy) = (d.0 / e, d.1 / e);
+        let tighter = (1.0 - (1.0 - e) * 0.6).min(0.995);
+        let looser = (1.0 - (1.0 - e) * 1.6).max(0.05);
+        let next = [(step, 0.0), (-step, 0.0), (0.0, step), (0.0, -step)]
+            .into_iter()
+            .map(|(a, b)| rate((fx + a, fy + b), d))
+            .chain([tighter, looser].map(|e| rate((fx, fy), (ux * e, uy * e))))
+            .fold(best, better);
+        if next.0 >= best.0 {
+            step *= 0.5;
+        }
+        best = next;
+    }
+    Some(best.1)
+}
+
+/// How far the pixels are off a ramp, quickly: what is left after every step
+/// along it has its own mean colour.
+fn spread(samples: &[Sample], place: impl Fn(&Sample) -> f64) -> f64 {
+    let far = &place;
     let (lo, hi) = samples.iter().fold((f64::MAX, f64::MIN), |(lo, hi), s| (lo.min(far(s)), hi.max(far(s))));
     let count = (samples.len() / 10).clamp(2, BINS);
     let scale = count as f64 / (hi - lo).max(1e-9);
@@ -892,6 +975,12 @@ fn ring_error(samples: &[Sample], (cx, cy): (f64, f64)) -> f64 {
     }
     let explained: f64 = rings.iter().filter(|r| r[0] > 0.0).map(|r| (r[1] * r[1] + r[2] * r[2] + r[3] * r[3]) / r[0]).sum();
     ((all - explained).max(0.0) / (3 * samples.len()) as f64).sqrt()
+}
+
+/// How far the pixels are off a ramp around a centre, quickly: what is left
+/// after every ring has its own mean colour.
+fn ring_error(samples: &[Sample], (cx, cy): (f64, f64)) -> f64 {
+    spread(samples, |s| (s.x - cx).hypot(s.y - cy))
 }
 
 /// The centre, searched for: the slopes give the first guess, and points ahead
@@ -1010,6 +1099,22 @@ fn thin_out(points: &[[f64; 4]], a: usize, b: usize, keep: &mut Vec<usize>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The focal ramp is what an SVG viewer draws for `fx`/`fy`: 0 at the
+    /// focus, 1 on the circle, and the same `t` all along each circle between.
+    #[test]
+    fn a_focal_ramp_runs_from_the_focus_to_the_circle() {
+        let shape = Shape::Focal { cx: 120.0, cy: 140.0, r: 110.0, fx: 95.0, fy: 60.0 };
+        assert!(shape.position(95.0, 60.0).abs() < 1e-9);
+        for k in 0..12 {
+            let a = k as f64 * std::f64::consts::TAU / 12.0;
+            let (x, y) = (120.0 + 110.0 * a.cos(), 140.0 + 110.0 * a.sin());
+            assert!((shape.position(x, y) - 1.0).abs() < 1e-9, "{k}");
+            // Half way: the circle of half the radius around the middle.
+            let (x, y) = (107.5 + 55.0 * a.cos(), 100.0 + 55.0 * a.sin());
+            assert!((shape.position(x, y) - 0.5).abs() < 1e-9, "{k}");
+        }
+    }
 
     /// A picture from a function, cut into `n` bands by its brightness.
     fn bands(w: usize, h: usize, n: usize, of: impl Fn(f64, f64) -> Option<f64>) -> (Image, Vec<i32>, Vec<Rgba>) {

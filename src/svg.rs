@@ -486,6 +486,10 @@ fn define(out: &mut String, number: usize, g: &crate::gradient::Gradient, precis
         Shape::Linear { x1, y1, x2, y2 } => {
             ("linear", format!("x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\"", n(*x1), n(*y1), n(*x2), n(*y2)))
         }
+        Shape::Focal { cx, cy, r, fx, fy } => (
+            "radial",
+            format!("cx=\"{}\" cy=\"{}\" r=\"{}\" fx=\"{}\" fy=\"{}\"", n(*cx), n(*cy), n(*r), n(*fx), n(*fy)),
+        ),
     };
     out.push_str(&format!("    <{kind}Gradient id=\"g{number}\" gradientUnits=\"userSpaceOnUse\" {place}>"));
     for (offset, stop) in &g.stops {
