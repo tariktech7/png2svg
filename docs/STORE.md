@@ -44,4 +44,6 @@ three days.
 
 Notes from the first submission: a full-trust desktop app needs a privacy
 policy URL (PRIVACY.md) and a short reason for `runFullTrust` under
-*Submission options*; screenshots must be at least 1366 x 768.
+*Submission options*; screenshots must be at least 1366 x 768. Screenshots
+show only pictures drawn for png2svg: no logos, clubs, flags or pictures of
+others (the Windows wallpapers are not ours to show).
