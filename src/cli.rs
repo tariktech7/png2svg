@@ -146,10 +146,8 @@ pub struct Config {
     /// light hairline in that seam; the stroke covers it without moving a
     /// single coordinate.
     pub seam_cover: f64,
-    /// Fold a ramp of colour bands into one path with a smooth gradient (radial
-    /// for nested bands, linear for a row of them).
-    /// Off by default: a flat palette is the honest description of a picture,
-    /// and a gradient is a deliberate departure from it.
+    /// Fill the smooth ramps of the picture with gradients (see `gradient.rs`).
+    /// Off in the fixed defaults; the automatic settings turn it on for photos.
     pub gradients: bool,
     pub background: Option<Rgba>,
     pub include_size: bool,
@@ -456,6 +454,7 @@ impl Config {
             "--palette" => palette,
             "--palette-file" => palette,
             "--auto" => auto,
+            "--no-auto" => auto,
         );
     }
 }
@@ -514,11 +513,12 @@ INPUT:
     input (the result then goes to standard output).
         -r, --recursive      look in subfolders of a folder or pattern too
 
-START HERE:
-        --auto               look at each picture and pick the settings for it:
-                             flat artwork gets exactly the colours it has and
-                             sharp corners, a photo enough colours to look like
-                             one. Every option set by hand still wins.
+SETTINGS:
+    Every picture gets the settings that suit it: flat artwork exactly the
+    colours it has and sharp corners, a photo enough colours and gradients to
+    look like one. Every option set by hand still wins.
+        --no-auto            use the fixed defaults listed below instead
+        --preset <NAME>      use a named bundle instead (see PRESETS)
 
 OUTPUT:
     -o, --output <FILE>      output path (default: input with a .svg extension)
@@ -551,13 +551,11 @@ OUTPUT:
                              the lower colour under the upper one, so nothing
                              shines through and no outline moves. 0 keeps the
                              areas strictly side by side, for cutting machines.
-        --gradients          fold a ramp of colour bands into one path with a
-                             smooth gradient (default off). Needs three bands
-                             that touch, sit inside each other (radial) or in a
-                             row (linear), each within 10 in CIE76 colour
-                             distance of the next, so a two-colour logo never
-                             folds. A grey ramp of 16 colours: 16 paths and
-                             2640 bytes become 1 path and 1296 bytes.
+        --gradients          fill smooth ramps of the picture with gradients
+                             instead of flat bands (on for photos with the
+                             automatic settings). Bands of one ramp become one
+                             area with one straight or round gradient; even
+                             colours are never touched.
 
 COLOUR REDUCTION:
         --mode <color|bw>    'color' = palette tracing, 'bw' = single ink colour
@@ -725,9 +723,9 @@ COLOUR FORMAT:
     #rgb, #rrggbb, rgb(r,g,b), black, white, none
 
 EXAMPLES:
-    png2svg convert logo.png --auto
-    png2svg convert *.png --auto --out-dir svg
-    png2svg convert pictures -r --auto --out-dir svg --skip-existing
+    png2svg convert logo.png
+    png2svg convert *.png --out-dir svg
+    png2svg convert pictures -r --out-dir svg --skip-existing
     png2svg convert - < logo.png > logo.svg
     png2svg logo.png -o logo.svg --colors 8 --fit spline --corner 70
     png2svg circle.png --colors 4 --fit-error 0.2
@@ -747,11 +745,11 @@ pub fn short_help() -> String {
         "png2svg {VERSION} - PNG, JPEG and BMP to SVG, STL and 3MF, on this machine
 
     png2svg                             open the editor
-    png2svg convert logo.png --auto     logo.svg next to the picture
-    png2svg convert *.png --auto --out-dir svg
+    png2svg convert logo.png            logo.svg next to the picture
+    png2svg convert *.png --out-dir svg
     png2svg convert logo.png --3mf --width-mm 80
 
-    --auto                pick the settings from the picture
+    (settings are picked per picture; --no-auto uses fixed defaults)
     --colors <N>          palette size, 2..256
     --palette <LIST>      exactly these colours: '#112233,#ffffff'
     --remove-background   make what touches the image edge transparent
@@ -775,6 +773,7 @@ png2svg --help lists every option.
 /// hint; a test keeps it in step with the parser.
 pub const OPTIONS: &[(&str, &str)] = &[
     ("--auto", ""),
+    ("--no-auto", ""),
     ("--output", "FILE"),
     ("--out-dir", "DIR"),
     ("--recursive", ""),
@@ -1150,6 +1149,7 @@ pub fn parse(args: Vec<String>) -> Result<Config, CliError> {
                 cfg.jobs = v;
             }
             "--auto" => cfg.auto = true,
+            "--no-auto" => cfg.auto = false,
             "--preview" => cfg.preview = Some(PathBuf::from(value!())),
             "--compare" => cfg.compare = Some(PathBuf::from(value!())),
             "--mode" => {
@@ -1469,6 +1469,11 @@ pub fn parse(args: Vec<String>) -> Result<Config, CliError> {
     if cfg.inputs.is_empty() && !cfg.print_config {
         return Err(CliError::Message("no input file given".into()));
     }
+    // Without a preset, the settings come from the picture unless asked
+    // otherwise: the fixed defaults suit no picture as well.
+    if cfg.preset.is_none() && cfg.sources.auto == Source::Default {
+        cfg.auto = true;
+    }
     if cfg.auto && cfg.preset.is_some() {
         return Err(CliError::Message(
             "--auto and --preset both choose the settings; use one of them".into(),
@@ -1554,6 +1559,9 @@ mod tests {
         assert_eq!(out.colors, 7, "typed on the command line");
         assert_eq!(out.kmeans, 8, "picked");
         assert!(err_of(&["--auto", "--preset", "logo", "a.png"]).contains("use one"));
+        assert!(cfg_of(&["a.png"]).auto, "on by default");
+        assert!(!cfg_of(&["--no-auto", "a.png"]).auto);
+        assert!(!cfg_of(&["--preset", "logo", "a.png"]).auto, "a preset decides alone");
     }
 
     #[test]
