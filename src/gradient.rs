@@ -1,4 +1,4 @@
-//! Shading: areas that are filled with a gradient instead of one flat colour.
+﻿//! Shading: areas that are filled with a gradient instead of one flat colour.
 //!
 //! A flat palette turns every ramp of the picture into a stack of bands. This
 //! undoes that. Every band is fitted with a gradient, straight or round, and
@@ -27,7 +27,7 @@ const MIN_BAND: usize = 48;
 /// (0..=255). A noisy picture may be off as far as its bands were anyway.
 const MAX_ERROR: f64 = 2.5;
 /// Pixels to judge a pair of areas by.
-const LOOK: usize = 700;
+const LOOK: usize = 400;
 /// Below this error a flat colour is good enough.
 const FLAT_ERROR: f64 = 0.8;
 /// Places along the ramp where its colour is measured.
@@ -110,32 +110,44 @@ pub fn shade(labels: &[i32], palette: &[Rgba], source: &Image, alone: &[bool]) -
     if palette.is_empty() || w < 2 || h < 2 || labels.len() != w * h {
         return None;
     }
+    let started = std::time::Instant::now();
     let usable = usable(labels, palette, source)?;
     let free: Vec<bool> = (0..palette.len()).map(|l| usable[l] && !alone.get(l).copied().unwrap_or(false)).collect();
     // Small areas are cheaper flat, and nobody sees a ramp in them.
     let least = (w * h / 12_000).clamp(MIN_AREA, 1200);
-    let mut merged = join(labels, palette, source, &free, least);
-    let of: Vec<i32> =
-        merged.iter().map(|&l| if l >= 0 && usable[l as usize] { l } else { -1 }).collect();
-    let areas = areas(&of, w, h, true, least);
+    let place = join(labels, palette, source, &free, least);
+    // The joined areas, and every other colour on its own.
+    let first = place.iter().filter(|&&p| p != NONE).max().map_or(0, |&p| p as i32 + 1);
+    let key: Vec<i32> = place
+        .iter()
+        .zip(labels)
+        .map(|(&p, &l)| match p {
+            NONE if l >= 0 && usable[l as usize] => first + l,
+            NONE => -1,
+            p => p as i32,
+        })
+        .collect();
+    let areas = areas(&key, w, h, true, least);
     let found = each(&areas, |pixels| {
-        let (error, flat, gradient) = fit(pixels, &merged, palette, source)?;
+        let (error, flat, gradient) = fit(pixels, labels, palette, source)?;
         (flat > FLAT_ERROR && error < 0.9 * flat).then_some(gradient)
     });
     let mut patch = vec![0u32; w * h];
     let mut gradients = Vec::new();
+    let mut shaded = vec![NONE; w * h];
     for (pixels, gradient) in areas.iter().zip(found) {
         if let Some(g) = gradient {
-            gradients.push(g);
             for &i in pixels {
-                patch[i as usize] = gradients.len() as u32;
+                patch[i as usize] = gradients.len() as u32 + 1;
+                shaded[i as usize] = gradients.len() as u32;
             }
-        } else {
-            // No gradient after all: the joined name may stand for another
-            // colour, so every pixel gets its own back.
-            pixels.iter().for_each(|&i| merged[i as usize] = labels[i as usize]);
+            gradients.push(g);
         }
     }
+    // Only now is it known which areas are shaded; their names come last, so
+    // two of them never run into one.
+    let merged = name(labels, palette, &shaded, gradients.len(), w, h);
+    timing("gradients: done", started);
     (!gradients.is_empty()).then_some(Shading { labels: merged, patch, gradients })
 }
 
@@ -234,14 +246,10 @@ struct Region {
 /// enough to join them.
 fn offer(a: &Region, b: &Region) -> Option<f64> {
     let samples = pool(a, b);
-    let (error, gradient) = best(&samples, None)?;
     let allowed = MAX_ERROR.max(1.15 * a.error.max(b.error));
+    let (error, gradient) = best_upto(&samples, None, 0.5 * allowed)?;
     // Good on the whole is not enough: a small area has to fit as well.
-    let off = |r: &Region| {
-        let far = |s: &Sample| gradient.colour_at(s.x, s.y).iter().zip(s.c).map(|(g, c)| (g - c).powi(2)).sum::<f64>();
-        (r.samples.iter().map(far).sum::<f64>() / (3 * r.samples.len().max(1)) as f64).sqrt()
-    };
-    let fair = |r: &Region| off(r) <= MAX_ERROR.max(1.15 * r.error) * 1.3;
+    let fair = |r: &Region| off(&gradient, &r.samples) <= MAX_ERROR.max(1.15 * r.error) * 1.3;
     (error <= allowed && error < 0.9 * banded(&samples) && fair(a) && fair(b)).then_some(error)
 }
 
@@ -260,7 +268,7 @@ fn pool(a: &Region, b: &Region) -> Vec<Sample> {
 
 /// Join the bands of every ramp, and give each joined area one label that none
 /// of its neighbours has.
-fn join(labels: &[i32], palette: &[Rgba], source: &Image, free: &[bool], least: usize) -> Vec<i32> {
+fn join(labels: &[i32], palette: &[Rgba], source: &Image, free: &[bool], least: usize) -> Vec<u32> {
     let started = std::time::Instant::now();
     let (w, h) = (source.width, source.height);
     let of: Vec<i32> = labels.iter().map(|&l| if l >= 0 && free[l as usize] { l } else { -1 }).collect();
@@ -268,7 +276,6 @@ fn join(labels: &[i32], palette: &[Rgba], source: &Image, free: &[bool], least: 
     let (bands, crumbs): (Vec<_>, Vec<_>) = all.into_iter().partition(|a| a.len() >= MIN_BAND);
 
     // The bands, and what they have in common with each other.
-    const NONE: u32 = u32::MAX;
     let mut place = vec![NONE; w * h];
     for (n, band) in bands.iter().enumerate() {
         band.iter().for_each(|&i| place[i as usize] = n as u32);
@@ -312,17 +319,37 @@ fn join(labels: &[i32], palette: &[Rgba], source: &Image, free: &[bool], least: 
     let mut queue: BinaryHeap<_> =
         pairs.iter().zip(offers).filter_map(|(&(a, b), e)| Some((key(e?), a, b, 0, 0))).collect();
     let mut parent: Vec<usize> = (0..regions.len()).collect();
-    while let Some((_, a, b, va, vb)) = queue.pop() {
-        if regions[a].gone || regions[b].gone || regions[a].version != va || regions[b].version != vb {
+    let find = |parent: &[usize], mut i: usize| {
+        while parent[i] != i {
+            i = parent[i];
+        }
+        i
+    };
+    while let Some((_, a0, b0, va, vb)) = queue.pop() {
+        let (a, b) = (find(&parent, a0), find(&parent, b0));
+        if a == b {
+            continue;
+        }
+        let (a, b) = (a.min(b), a.max(b));
+        // One of them has grown since: judge the pair again when it comes up,
+        // not every time a neighbour changes.
+        if (a, b) != (a0, b0) || regions[a].version != va || regions[b].version != vb {
+            if let Some(e) = offer(&regions[a], &regions[b]) {
+                queue.push((key(e), a, b, regions[a].version, regions[b].version));
+            }
             continue;
         }
         let other = std::mem::take(&mut regions[b]);
         let samples = pool(&regions[a], &other);
         regions[b].gone = true;
         parent[b] = a;
+        let mut fresh = Vec::new();
         for (&n, t) in &other.near {
             regions[n].near.remove(&b);
             if n != a {
+                if !regions[a].near.contains_key(&n) {
+                    fresh.push(n);
+                }
                 let sum = regions[a].near.entry(n).or_default();
                 *sum = [sum[0] + t[0], sum[1] + t[1]];
                 let sum = *sum;
@@ -330,17 +357,14 @@ fn join(labels: &[i32], palette: &[Rgba], source: &Image, free: &[bool], least: 
             }
         }
         let r = &mut regions[a];
-        r.error = best(&samples, None).map_or(f64::MAX, |b| b.0);
+        r.error = best_upto(&samples, None, 0.5 * MAX_ERROR).map_or(f64::MAX, |b| b.0);
         r.samples = samples;
         r.area += other.area;
         r.version += 1;
-        let near: Vec<usize> = r.near.iter().filter(|(_, t)| runs_on(t)).map(|(&n, _)| n).collect();
-        let offers = if near.len() > 6 {
-            each(&near, |&n| offer(&regions[a], &regions[n]))
-        } else {
-            near.iter().map(|&n| offer(&regions[a], &regions[n])).collect()
-        };
-        for (n, e) in near.into_iter().zip(offers) {
+        // Neighbours that were b's alone have never been asked.
+        fresh.retain(|n| runs_on(&regions[a].near[n]));
+        let offers: Vec<Option<f64>> = fresh.iter().map(|&n| offer(&regions[a], &regions[n])).collect();
+        for (n, e) in fresh.into_iter().zip(offers) {
             if let Some(e) = e {
                 let (a, b) = (a.min(n), a.max(n));
                 queue.push((key(e), a, b, regions[a].version, regions[b].version));
@@ -366,7 +390,7 @@ fn join(labels: &[i32], palette: &[Rgba], source: &Image, free: &[bool], least: 
     let mut ramp: HashMap<u32, Gradient> =
         live.iter().zip(ramps).filter_map(|(&i, g)| Some((i as u32, g?))).collect();
     if ramp.is_empty() {
-        return labels.to_vec();
+        return vec![NONE; w * h];
     }
     timing("gradients: join", started);
     let rows: Vec<usize> = (0..h).collect();
@@ -385,7 +409,7 @@ fn join(labels: &[i32], palette: &[Rgba], source: &Image, free: &[bool], least: 
         }
         let pixels: Vec<(u32, Vec<u32>)> = pixels.into_iter().collect();
         let again = each(&pixels, |(_, p)| {
-            let samples = even_samples(p, labels, palette, source, 4 * LOOK);
+            let samples = even_samples(p, labels, palette, source, 3000);
             Some(best(&samples, Some((p, w)))?.1)
         });
         for ((n, _), g) in pixels.iter().zip(again) {
@@ -395,9 +419,79 @@ fn join(labels: &[i32], palette: &[Rgba], source: &Image, free: &[bool], least: 
         }
     }
     timing("gradients: borders", started);
-    let out = name(labels, palette, &place, &ramp, w, h);
-    timing("gradients: names", started);
-    out
+    split_bad(&mut place, &mut ramp, labels, palette, source, least);
+    timing("gradients: split", started);
+    place.iter_mut().filter(|p| !ramp.contains_key(p)).for_each(|p| *p = NONE);
+    place
+}
+
+/// Not part of any band.
+const NONE: u32 = u32::MAX;
+
+/// A joined area that its bands describe much better each on their own goes
+/// back to them: a busy photo is no sky.
+fn split_bad(place: &mut [u32], ramp: &mut HashMap<u32, Gradient>, labels: &[i32], palette: &[Rgba], source: &Image, least: usize) {
+    let (w, h) = (source.width, source.height);
+    // Every band of every joined area, by its label.
+    let mut pair: HashMap<(u32, i32), i32> = HashMap::new();
+    let key: Vec<i32> = (0..w * h)
+        .map(|i| match ramp.contains_key(&place[i]) {
+            true => {
+                let next = pair.len() as i32;
+                *pair.entry((place[i], labels[i])).or_insert(next)
+            }
+            false => -1,
+        })
+        .collect();
+    let mut of: HashMap<u32, Vec<Vec<u32>>> = HashMap::new();
+    for part in areas(&key, w, h, false, 1) {
+        of.entry(place[part[0] as usize]).or_default().push(part);
+    }
+    let of: Vec<(u32, Vec<Vec<u32>>)> = of.into_iter().filter(|(_, parts)| parts.len() > 1).collect();
+    let verdicts = each(&of, |(n, parts)| {
+        let all: Vec<u32> = parts.iter().flatten().copied().collect();
+        let samples = even_samples(&all, labels, palette, source, 4 * LOOK);
+        let joined = off(&ramp[n], &samples);
+        let (mut sum, mut weight) = (0.0, 0.0);
+        let mut fits = Vec::new();
+        for part in parts {
+            let found = (part.len() >= least).then(|| quick_fit(part, labels, palette, source)).flatten();
+            let (error, g) = match found {
+                Some((e, flat, g)) if flat > FLAT_ERROR && e < 0.9 * flat => (Some(e), Some(g)),
+                Some((_, flat, _)) => (Some(flat), None),
+                None => (None, None),
+            };
+            if let Some(e) = error {
+                sum += part.len() as f64 * e * e;
+                weight += part.len() as f64;
+            }
+            fits.push(g);
+        }
+        let apart = (sum / weight.max(1.0)).sqrt();
+        (weight > 0.0 && joined > 1.2 * apart + 0.3).then_some(fits)
+    });
+    let mut next = ramp.keys().max().map_or(0, |k| k + 1);
+    for ((n, parts), fits) in of.iter().zip(verdicts) {
+        let Some(fits) = fits else { continue };
+        ramp.remove(n);
+        for (part, g) in parts.iter().zip(fits) {
+            let to = match g {
+                Some(g) => {
+                    ramp.insert(next, g);
+                    next += 1;
+                    next - 1
+                }
+                None => NONE,
+            };
+            part.iter().for_each(|&i| place[i as usize] = to);
+        }
+    }
+}
+
+/// How far the samples are off a gradient.
+fn off(g: &Gradient, samples: &[Sample]) -> f64 {
+    let far = |s: &Sample| g.colour_at(s.x, s.y).iter().zip(s.c).map(|(g, c)| (g - c).powi(2)).sum::<f64>();
+    (samples.iter().map(far).sum::<f64>() / (3 * samples.len().max(1)) as f64).sqrt()
 }
 
 /// Specks inside a ramp belong to it when its gradient has their colour.
@@ -454,9 +548,14 @@ fn mean_around(i: usize, source: &Image) -> [f32; 3] {
 /// colour. The border walks until both sides agree along it. It costs something
 /// to have a neighbour on the other side, which keeps it short and smooth.
 fn shift_borders(place: &mut [u32], ramp: &HashMap<u32, Gradient>, source: &Image, means: &[[f32; 3]]) {
-    const ROUNDS: usize = 60;
+    const ROUNDS: usize = 30;
     const SIDE: f64 = 5.0;
     let (w, h) = (source.width, source.height);
+    // By number, faster than by key.
+    let size = ramp.keys().max().map_or(0, |&k| k as usize + 1);
+    let mut dense: Vec<Option<&Gradient>> = vec![None; size];
+    ramp.iter().for_each(|(&k, g)| dense[k as usize] = Some(g));
+    let ramp = |n: u32| dense.get(n as usize).copied().flatten();
     let around = |i: usize| {
         let (x, y) = ((i % w) as i64, (i / w) as i64);
         [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1i64)]
@@ -465,15 +564,19 @@ fn shift_borders(place: &mut [u32], ramp: &HashMap<u32, Gradient>, source: &Imag
             .filter(move |&(x, y)| x >= 0 && y >= 0 && x < w as i64 && y < h as i64)
             .map(move |(x, y)| y as usize * w + x as usize)
     };
-    let mut front: Vec<usize> = (0..w * h)
-        .filter(|&i| ramp.contains_key(&place[i]) && around(i).any(|j| place[j] != place[i]))
-        .collect();
+    let rows: Vec<usize> = (0..h).collect();
+    let place_now = &*place;
+    let found = each(&rows, |&y| {
+        let row = (y * w..(y + 1) * w).filter(|&i| ramp(place_now[i]).is_some() && around(i).any(|j| place_now[j] != place_now[i]));
+        Some(row.collect::<Vec<usize>>())
+    });
+    let mut front: Vec<usize> = found.into_iter().flatten().flatten().collect();
     for _ in 0..ROUNDS {
         let moves = each(&front.chunks(4096).collect::<Vec<_>>(), |part| {
             let mut moves = Vec::new();
             for &i in *part {
                 let own = place[i];
-                let Some(g) = ramp.get(&own) else { continue };
+                let Some(g) = ramp(own) else { continue };
                 let other = |n: u32| around(i).filter(|&j| place[j] != n).count() as f64;
                 let mut now = None;
                 let mut to: Option<(f64, u32)> = None;
@@ -484,7 +587,7 @@ fn shift_borders(place: &mut [u32], ramp: &HashMap<u32, Gradient>, source: &Imag
                     if n == own || step(source.pixels[i], source.pixels[j]) > SMOOTH {
                         continue;
                     }
-                    let Some(theirs) = ramp.get(&n) else { continue };
+                    let Some(theirs) = ramp(n) else { continue };
                     let now = *now.get_or_insert_with(|| miss(g, i, w, means) + SIDE * other(own));
                     let then = miss(theirs, i, w, means) + SIDE * other(n);
                     if then < now && to.map_or(true, |t| then < t.0) {
@@ -510,48 +613,51 @@ fn shift_borders(place: &mut [u32], ramp: &HashMap<u32, Gradient>, source: &Imag
     }
 }
 
-/// Labels for the joined areas: the colour most of it had, or the next best one
-/// that no neighbour has, so that two areas side by side stay two.
-fn name(labels: &[i32], palette: &[Rgba], place: &[u32], ramp: &HashMap<u32, Gradient>, w: usize, h: usize) -> Vec<i32> {
+/// Labels for the shaded areas: the colour most of it had, or the next best one
+/// that no neighbour has, so that two areas side by side stay two. `shaded`
+/// holds the number of every pixel's area, [`NONE`] outside.
+fn name(labels: &[i32], palette: &[Rgba], shaded: &[u32], count: usize, w: usize, h: usize) -> Vec<i32> {
     let mut out = labels.to_vec();
-    let mut count: HashMap<u32, Vec<u32>> = HashMap::new();
-    // What touches a ramp: other ramps, and labels.
-    let mut near: HashMap<u32, (HashSet<u32>, HashSet<i32>)> = HashMap::new();
+    let mut colours = vec![vec![0u32; palette.len()]; count];
+    // What touches an area: other areas, and labels.
+    let mut near: Vec<(HashSet<u32>, HashSet<i32>)> = vec![Default::default(); count];
     for i in 0..w * h {
         let (x, y) = (i % w, i / w);
-        let a = ramp.contains_key(&place[i]).then_some(place[i]);
-        if let Some(a) = a {
-            count.entry(a).or_insert_with(|| vec![0; palette.len()])[labels[i] as usize] += 1;
+        let a = shaded[i];
+        if a != NONE {
+            colours[a as usize][labels[i] as usize] += 1;
         }
         let next = [(x + 1 < w, 1), (y + 1 < h, w), (x + 1 < w && y + 1 < h, w + 1), (x > 0 && y + 1 < h, w - 1)];
         for j in next.into_iter().filter(|n| n.0).map(|n| i + n.1) {
-            let b = ramp.contains_key(&place[j]).then_some(place[j]);
+            let b = shaded[j];
+            if a == b {
+                continue;
+            }
             for (a, b, l) in [(a, b, labels[j]), (b, a, labels[i])] {
                 match (a, b) {
-                    (Some(a), Some(b)) if a != b => drop(near.entry(a).or_default().0.insert(b)),
-                    (Some(a), None) => drop(near.entry(a).or_default().1.insert(l)),
-                    _ => {}
+                    (NONE, _) => {}
+                    (a, NONE) => drop(near[a as usize].1.insert(l)),
+                    (a, b) => drop(near[a as usize].0.insert(b)),
                 }
             }
         }
     }
-    let mut order: Vec<(u32, &Vec<u32>)> = count.iter().map(|(&n, c)| (n, c)).collect();
-    order.sort_by_key(|(n, c)| (std::cmp::Reverse(c.iter().sum::<u32>()), *n));
-    let mut named: HashMap<u32, i32> = HashMap::new();
-    for (n, count) in order {
-        let empty = Default::default();
-        let (ramps, taken) = near.get(&n).unwrap_or(&empty);
-        let used: HashSet<i32> = ramps.iter().filter_map(|r| named.get(r)).chain(taken).copied().collect();
+    let mut order: Vec<usize> = (0..count).collect();
+    order.sort_by_key(|&n| (std::cmp::Reverse(colours[n].iter().sum::<u32>()), n));
+    let mut named: Vec<Option<i32>> = vec![None; count];
+    for n in order {
+        let count = &colours[n];
+        let (areas, taken) = &near[n];
+        let used: HashSet<i32> = areas.iter().filter_map(|&r| named[r as usize]).chain(taken.iter().copied()).collect();
         let most = (0..count.len()).max_by_key(|&l| (count[l], std::cmp::Reverse(l))).unwrap_or(0);
         let rank = |l: usize| (std::cmp::Reverse(count[l]), lab_distance(palette[l], palette[most]));
         let mut choice: Vec<usize> = (0..palette.len()).collect();
         choice.sort_by(|&a, &b| rank(a).partial_cmp(&rank(b)).unwrap_or(std::cmp::Ordering::Equal));
-        let label = choice.into_iter().map(|l| l as i32).find(|l| !used.contains(l)).unwrap_or(most as i32);
-        named.insert(n, label);
+        named[n] = Some(choice.into_iter().map(|l| l as i32).find(|l| !used.contains(l)).unwrap_or(most as i32));
     }
-    for (o, p) in out.iter_mut().zip(place) {
-        if let Some(&l) = named.get(p) {
-            *o = l;
+    for (o, &p) in out.iter_mut().zip(shaded) {
+        if let Some(Some(l)) = named.get(p as usize) {
+            *o = *l;
         }
     }
     out
@@ -620,9 +726,25 @@ fn fit(pixels: &[u32], labels: &[i32], palette: &[Rgba], source: &Image) -> Opti
     Some((error, banded(&samples), gradient))
 }
 
+/// [`fit`] from fewer pixels, to compare with.
+fn quick_fit(pixels: &[u32], labels: &[i32], palette: &[Rgba], source: &Image) -> Option<(f64, f64, Gradient)> {
+    let samples = even_samples(pixels, labels, palette, source, 4 * LOOK);
+    if samples.len() < 24 {
+        return None;
+    }
+    let (error, gradient) = best(&samples, None)?;
+    Some((error, banded(&samples), gradient))
+}
+
 /// Straight or round, whichever describes the samples better. The ramp reaches
 /// from end to end of the pixels of `whole`, or of the samples without them.
 fn best(samples: &[Sample], whole: Option<(&[u32], usize)>) -> Option<(f64, Gradient)> {
+    best_upto(samples, whole, 0.0)
+}
+
+/// [`best`], but a straight ramp that is off by no more than `enough` is taken
+/// without looking for a round one.
+fn best_upto(samples: &[Sample], whole: Option<(&[u32], usize)>, enough: f64) -> Option<(f64, Gradient)> {
     let reach = |place: &dyn Fn(f64, f64) -> f64| {
         let wider = |(lo, hi): (f64, f64), t: f64| (lo.min(t), hi.max(t));
         let none = (f64::MAX, f64::MIN);
@@ -645,7 +767,12 @@ fn best(samples: &[Sample], whole: Option<(&[u32], usize)>) -> Option<(f64, Grad
         let ((x1, y1), (x2, y2)) = (at(lo), at(hi));
         best = Some((error, Gradient { shape: Shape::Linear { x1, y1, x2, y2 }, stops }));
     }
-    if let Some((cx, cy)) = better_centre(samples, direction(samples)) {
+    if best.as_ref().is_some_and(|b| b.0 <= enough && b.1.stops.len() > 1) {
+        return best;
+    }
+    // The centre is found as well from a part of the samples.
+    let few: Vec<Sample> = samples.iter().step_by(samples.len().div_ceil(2500).max(1)).copied().collect();
+    if let Some((cx, cy)) = better_centre(&few, direction(&few)) {
         let place = move |x: f64, y: f64| (x - cx).hypot(y - cy);
         let (_, r) = reach(&place);
         let (error, stops) = profile(samples, &place, 0.0, r);
