@@ -1,5 +1,6 @@
-//! Puts assets/icon.ico into the executable, so Explorer, the taskbar and the
-//! setup program show the png2svg icon instead of the generic Rust one.
+//! Puts assets/icon.ico and the version facts into the executable, so
+//! Explorer, the taskbar and the setup program show the png2svg icon instead of
+//! the generic Rust one, and the file properties name png2svg and its version.
 //!
 //! The resource compiler (rc.exe) ships with the Visual Studio build tools.
 //! When it is missing the build still succeeds, only without the icon.
@@ -61,7 +62,21 @@ fn main() {
     let res = out.join("png2svg.res");
     let icon = std::fs::canonicalize(&icon).unwrap_or(icon);
     let escaped = icon.display().to_string().replace('\\', "\\\\");
-    let text = format!("1 ICON \"{}\"\n", escaped);
+    let version = std::env::var("CARGO_PKG_VERSION").expect("version");
+    let comma = format!("{},0", version.replace('.', ","));
+    let text = format!(
+        "1 ICON \"{escaped}\"\n\
+         1 VERSIONINFO\nFILEVERSION {comma}\nPRODUCTVERSION {comma}\nFILETYPE 1\n\
+         BEGIN\n BLOCK \"StringFileInfo\"\n BEGIN\n  BLOCK \"040904b0\"\n  BEGIN\n\
+         VALUE \"FileDescription\", \"png2svg\"\n\
+         VALUE \"ProductName\", \"png2svg\"\n\
+         VALUE \"CompanyName\", \"png2svg contributors\"\n\
+         VALUE \"LegalCopyright\", \"MIT license\"\n\
+         VALUE \"OriginalFilename\", \"png2svg.exe\"\n\
+         VALUE \"FileVersion\", \"{version}\"\n\
+         VALUE \"ProductVersion\", \"{version}\"\n\
+         END\n END\n BLOCK \"VarFileInfo\"\n BEGIN\n  VALUE \"Translation\", 0x409, 1200\n END\nEND\n"
+    );
     if std::fs::write(&script, text).is_err() {
         return;
     }

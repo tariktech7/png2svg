@@ -1,0 +1,89 @@
+# Builds a release on GitHub's Windows machines, from the source of the tag.
+#
+# Push a tag v<version> (or start it by hand under Actions) and this builds
+# setup, portable zip, png2svg.exe and the Store .msix with tools\package.bat.
+# When SignPath is set up (repository variables SIGNPATH_ORGANIZATION_ID,
+# SIGNPATH_PROJECT_SLUG, SIGNPATH_POLICY_SLUG and the secret
+# SIGNPATH_API_TOKEN), the three GitHub files are sent to SignPath and come
+# back signed; an approver releases each request in SignPath first.
+# A tag run ends in a draft release with the files: check it, then publish it.
+# The .msix stays a workflow download: it goes to the Store, which signs it.
+
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        shell: cmd
+        run: |
+          rustup toolchain install stable --profile minimal
+          call tools\package.bat
+
+      - name: Collect the GitHub files
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force out | Out-Null
+          Copy-Item dist\png2svg-setup.exe, dist\png2svg-portable.zip, dist\png2svg.exe out\
+
+      - name: Keep the unsigned files
+        id: unsigned
+        uses: actions/upload-artifact@v4
+        with:
+          name: png2svg-unsigned
+          path: out/*
+          if-no-files-found: error
+
+      - name: Keep the Store package
+        uses: actions/upload-artifact@v4
+        with:
+          name: png2svg-store-msix
+          path: dist/*.msix
+          if-no-files-found: error
+
+      - name: Sign with SignPath
+        if: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' }}
+        uses: SignPath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_POLICY_SLUG }}
+          github-artifact-id: ${{ steps.unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 86400
+          output-artifact-directory: signed
+
+      - name: Use the signed files
+        if: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' }}
+        shell: pwsh
+        run: |
+          Copy-Item signed\* out\ -Force
+          Get-AuthenticodeSignature out\*.exe | Format-Table Status, Path -AutoSize
+
+      - name: Keep the files for GitHub
+        uses: actions/upload-artifact@v4
+        with:
+          name: png2svg-github
+          path: out/*
+
+      - name: Draft release
+        if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ github.ref_name }}" out\png2svg-setup.exe out\png2svg-portable.zip out\png2svg.exe `
+            --draft --title "png2svg $("${{ github.ref_name }}".TrimStart('v'))" --generate-notes

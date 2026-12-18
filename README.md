@@ -4,7 +4,7 @@
 
 Open a picture and the SVG is there. Click a colour to tidy it up, export. No upload, no account, no credits.
 
-**[Download for Windows](https://github.com/tariktech7/png2svg/releases/latest)** · [Command line](docs/CLI.md) · [AI / MCP](docs/MCP.md) · [Build from source](#build-from-source) · [MIT license](LICENSE)
+**[Download for Windows](https://github.com/tariktech7/png2svg/releases/latest)** · [Command line](docs/CLI.md) · [AI / MCP](docs/MCP.md) · [Build from source](#build-from-source) · [MIT license](LICENSE) · [Code signing policy](CODE_SIGNING.md)
 
 ![png2svg: two colours of a badge picked with Ctrl+click, merge and remove right below the palette and in the bar over the picture](docs/img/colours.png)
 
@@ -27,7 +27,7 @@ Open a picture and the SVG is there. Click a colour to tidy it up, export. No up
 
 The program looks for a newer release once at start (a read of the public release list, nothing is sent) and offers *Install now* or *Later*.
 
-**"Windows protected your PC"?** The downloads here are not code-signed yet, so Windows SmartScreen does not know them and asks first. Click *More info*, then *Run anyway*. Microsoft Defender finds nothing in them; you can check every file against the source, which is all here. The Microsoft Store version (submitted, coming soon) is signed by Microsoft and installs without that question.
+**"Windows protected your PC"?** Until the code signing through SignPath Foundation is in place ([policy](CODE_SIGNING.md)), the downloads here are unsigned, so Windows SmartScreen does not know them and asks first. Click *More info*, then *Run anyway*. Microsoft Defender finds nothing in them; you can check every file against the source, which is all here. The Microsoft Store version (submitted, coming soon) is signed by Microsoft and installs without that question.
 
 <details>
 <summary>Setup switches for scripts and rollouts</summary>

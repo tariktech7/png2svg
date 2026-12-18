@@ -3,18 +3,22 @@ rem Build the release artifacts: the portable zip, the setup program and the
 rem Microsoft Store package, all from the same build.
 rem
 rem Needs the MSVC build tools. Run from anywhere; paths are resolved from
-rem this file. No PowerShell, no padding tricks, no signing step.
+rem this file. Signing happens in the release workflow (.github/workflows).
 
 setlocal
-call "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul 2>nul
-if errorlevel 1 (
+rem Find the newest Visual Studio with the C++ tools (also on a GitHub runner).
+set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
+set "VSDIR="
+for /f "usebackq delims=" %%i in (`"%VSWHERE%" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSDIR=%%i"
+if not defined VSDIR (
     echo Visual Studio build tools not found.
     exit /b 1
 )
+call "%VSDIR%\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
 
 set "ROOT=%~dp0.."
 cd /d "%ROOT%"
-set "PATH=C:\Users\Tarik\.rustup\toolchains\stable-x86_64-pc-windows-msvc\bin;%PATH%"
+where cargo >nul 2>nul || set "PATH=%USERPROFILE%\.cargo\bin;%PATH%"
 
 echo [1/5] building png2svg
 cargo build --release || exit /b 1
