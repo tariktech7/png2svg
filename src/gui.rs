@@ -718,7 +718,7 @@ impl EditorApp {
     // --------------------------------------------------------------- presets ----
 
 
-    /// Apply one of the documented flag bundles (docs/SETTINGS.md \u{00a7}1).
+    /// Apply one of the documented flag bundles (docs/CLI.md).
     ///
     /// A preset that only touches the curves keeps the label map, so the user's
     /// merges survive. One that changes the palette or the colour count has to

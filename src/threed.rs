@@ -1,7 +1,6 @@
 //! 3D-target preparation: physical units, nonzero winding, defect checks.
 //!
-//! Everything the 3D pipeline needs beyond the screen writer lives here; see
-//! `docs/SVG-3D.md` (research) for the reasoning. In short:
+//! Everything the 3D pipeline needs beyond the screen writer lives here; in short:
 //!
 //! * **Physical units.** 1 mm = 96/25.4 px = 3.7795 px. The `viewBox` stays in
 //!   image pixels (geometry untouched); the root element's `width`/`height`

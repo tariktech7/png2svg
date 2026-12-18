@@ -1,9 +1,9 @@
 //! Named flag bundles: `--preset logo|icon|photo|scan|lineart`.
 //!
-//! A preset is only a *set of defaults* (docs/SETTINGS.md §1): every flag that
+//! A preset is only a *set of defaults* (docs/CLI.md): every flag that
 //! is set explicitly - on the command line or in `png2svg.toml` - still wins.
 //! The layering order is `Default -> --preset -> png2svg.toml -> CLI`
-//! (SETTINGS.md §3.1); the application itself lives in `Config::apply_overlay`
+//! (docs/CLI.md); the application itself lives in `Config::apply_overlay`
 //! (`crate::cli`).
 
 use crate::cli::{FitMode, Target};
@@ -90,7 +90,7 @@ impl PresetKind {
         &["logo", "icon", "photo", "scan", "lineart"]
     }
 
-    /// The flag bundle, exactly as documented in SETTINGS.md §1.
+    /// The flag bundle, exactly as documented in docs/CLI.md
     pub fn bundle(self) -> Overlay {
         let mut b = Overlay::default();
         match self {

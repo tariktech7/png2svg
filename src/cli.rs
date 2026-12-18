@@ -53,7 +53,7 @@ pub struct Target3dOptions {
 }
 
 /// Which layer of the precedence chain last set a field. The chain is
-/// `Default -> --preset -> png2svg.toml -> CLI` (docs/SETTINGS.md §3.1), and
+/// `Default -> --preset -> png2svg.toml -> CLI` (docs/CLI.md), and
 /// `--print-config` reports the tag per field.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Source {
@@ -1712,7 +1712,7 @@ mod tests {
 
     #[test]
     fn file_beats_preset_and_cli_beats_both() {
-        // SETTINGS.md §3.1 layering: Default -> --preset -> toml -> CLI.
+        // docs/CLI.md layering: Default -> --preset -> toml -> CLI.
         let toml = toml_file("colors = 4\ncorner = 70\n");
         let file_wins = cfg_of(&["--config", toml.to_str().unwrap(), "--preset", "logo", "a.png"]);
         // The preset bundles colors=8/corner=80, but the file is layered after.

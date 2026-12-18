@@ -14,7 +14,7 @@ use crate::quantize::Mode;
 /// A vector is clean when nothing loops through itself.
 pub const MAX_SELF_CROSSINGS: usize = 0;
 /// A vector is clean when its *mean* kink stays under 15 degrees
-/// (SETTINGS.md §2 suggests `worst_kink < 15` for a downstream pipeline
+/// (docs/CLI.md suggests `worst_kink < 15` for a downstream pipeline
 /// check; as a built-in gate that number is unusable, because the worst
 /// single kink is ~90 deg for every file that merely has a crisp corner -
 /// squares staying square is the point of corner detection. The mean says how
@@ -104,7 +104,7 @@ pub fn inspect(input: &Path, cfg: &Config) -> Result<Inspected, String> {
 }
 
 /// Exit code for a whole `--check` run. A conversion error (unreadable image)
-/// beats a quality violation: SETTINGS.md §2.1 reserves exit 2 for a violation
+/// beats a quality violation: docs/CLI.md reserves exit 2 for a violation
 /// "without a conversion error".
 pub fn exit_code(results: &[CheckOutcome]) -> i32 {
     let mut violation = false;
@@ -179,7 +179,7 @@ pub fn check_json(results: &[CheckOutcome]) -> String {
 }
 
 /// `--dry-run`: one line per input - what would be converted, with which
-/// settings (SETTINGS.md §2.2). Writes nothing, always exits 0.
+/// settings (docs/CLI.md). Writes nothing, always exits 0.
 pub fn plan_lines(cfg: &Config) -> Vec<String> {
     crate::files::outputs(cfg)
         .iter()
@@ -341,7 +341,7 @@ struct Resolved {
     source: Source,
 }
 
-/// Every resolved field, in a stable order (SETTINGS.md §4).
+/// Every resolved field, in a stable order (docs/CLI.md).
 fn resolved_fields(cfg: &Config) -> Vec<Resolved> {
     let s = cfg.sources;
     let rows: Vec<(&'static str, String, Source)> = vec![
@@ -552,15 +552,6 @@ pub fn image_stats(input: &Path) -> Result<String, String> {
         edge as f64 / edge_total as f64
     };
 
-    // "graphic" = a logo/icon with real transparency, "flat" = few distinct
-    // colours (cartoon, line art, screenshot), otherwise a photo.
-    let style = if transparent > 0.02 && colours <= 64 {
-        "graphic"
-    } else if colours <= 64 {
-        "flat"
-    } else {
-        "photo"
-    };
     let format = if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
         "png"
     } else if bytes.starts_with(&[0xFF, 0xD8]) {
@@ -571,37 +562,15 @@ pub fn image_stats(input: &Path) -> Result<String, String> {
         "unknown"
     };
 
-    // Flat art keeps its handful of real colours; a photo is different: it has
-    // thousands of shades, and a palette big enough to follow them turns every
-    // bit of sensor noise into its own island. Measured on real photos (cosplay,
-    // a convention hall, a cat on a meadow, street food, Lego): 48 colours gave
-    // 30 000+ tiny rings and a 6 MB file, 16 colours with denoise and a larger
-    // speckle limit gave a clean illustration of a few thousand rings. The
-    // caller can always override.
-    let suggested_colours = if style == "photo" {
-        16
-    } else {
-        ((colours as f64 / 20.0).round() as usize).clamp(6, 48)
-    };
-    // A photo always needs a little blur before quantising: a busy background
-    // is full of 1-2 px texture (stone, leaves, fabric) that a flat palette
-    // turns into hundreds of specks. Flat art has real hard edges and stays 0.
-    let suggested_denoise = match (style == "photo", format) {
-        (true, "jpeg") => 1.4,
-        (true, _) => 1.0,
-        _ => 0.0,
-    };
-    // Upscaling is the anti-staircase lever, but its cost is quadratic in the
-    // factor, so bound the traced pixel count rather than the longer edge: a
-    // 2736x1539 photo is only 4.2 Mpx, yet at 2x it traces 16.8 Mpx and takes
-    // 20 s. Under an 8 Mpx budget it still gets the 2x that removes the
-    // staircase; above it, 1x. That is also the better trade for a large
-    // source, whose pixels are already small on screen.
-    let pixels = w as u64 * h as u64;
-    let suggested_upscale = if pixels * 4 <= 8_000_000 { 2 } else { 1 };
     let plan = crate::auto::plan(&img);
     let mut planned = Config::default();
     plan.apply(&mut planned);
+    let kind = match plan.kind {
+        crate::auto::Kind::Flat => "flat",
+        crate::auto::Kind::Photo => "photo",
+    };
+    // "graphic" = flat artwork with real transparency, a logo or an icon.
+    let style = if kind == "flat" && transparent > 0.02 { "graphic" } else { kind };
 
     Ok(format!(
         "{{\"path\":\"{}\",\"format\":\"{}\",\"width\":{},\"height\":{},\
@@ -618,13 +587,10 @@ pub fn image_stats(input: &Path) -> Result<String, String> {
         saturation,
         edge_density,
         style,
-        suggested_colours,
-        suggested_denoise,
-        suggested_upscale,
-        match plan.kind {
-            crate::auto::Kind::Flat => "flat",
-            crate::auto::Kind::Photo => "photo",
-        },
+        plan.colors,
+        fmt_num(plan.denoise),
+        plan.upscale,
+        kind,
         plan.colors,
         fmt_num(plan.denoise),
         plan.upscale,
@@ -798,7 +764,7 @@ mod tests {
         i.mean_kink_deg = 14.9;
         assert!(i.ok(), "below 15 deg must pass");
         i.mean_kink_deg = 15.0;
-        assert!(!i.ok(), "15 deg violates (SETTINGS.md: worst_kink < 15)");
+        assert!(!i.ok(), "15 deg violates worst_kink < 15");
         let v = i.violations();
         assert!(v[0].contains("mean kink 15.0 deg >= 15.0 deg"), "{}", v[0]);
     }

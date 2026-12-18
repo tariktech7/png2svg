@@ -1,6 +1,6 @@
 //! `png2svg.toml`: discovery and the TOML-subset parser.
 //!
-//! The subset covers exactly what a project needs (docs/SETTINGS.md §3):
+//! The subset covers exactly what a project needs (docs/CLI.md):
 //! `key = value` lines, one optional `[output]` table, strings / numbers /
 //! booleans and `#` comments. Everything else is rejected - silently ignoring
 //! a typo would break the "versionierbares Rezept" (reproducible recipe)
@@ -226,7 +226,7 @@ fn apply_key(
             key, FILE_NAME
         ));
     }
-    // Keys that live in [output] (SETTINGS.md §3.3) but are tolerated at the
+    // Keys that live in [output] (docs/CLI.md) but are tolerated at the
     // top level as well, because the spec's own example does that for
     // `precision`.
     let in_output_section = section == Section::Output;

@@ -113,7 +113,7 @@ pub fn configure(img: &Image, cfg: &Config) -> (Config, Option<Plan>) {
     if !cfg.auto {
         return (out, None);
     }
-    let plan = plan(img);
+    let mut plan = plan(img);
     plan.apply(&mut out);
     macro_rules! keep {
         ($($f:ident),* $(,)?) => {
@@ -126,6 +126,8 @@ pub fn configure(img: &Image, cfg: &Config) -> (Config, Option<Plan>) {
         mode, fit, gradients, colors, upscale, denoise, seam_cover, kmeans, corner_deg, fit_error, min_area,
         despeckle
     );
+    // What it says is what was used, also when the count was set by hand.
+    plan.colors = out.colors;
     (out, Some(plan))
 }
 

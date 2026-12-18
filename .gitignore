@@ -1,19 +1,16 @@
 /target/
-/out/
-/tools/qa/shots/
-/tools/qa/diffs/
-/tools/qa/checks.json
-/tools/qa/diff-summary.json
-/dist/
 /installer/target/
 /installer/app/
-/_legacy/
+/dist/
 /out/
+/_legacy/
+/png2svg.exe
+
+# Local notes and helpers, not part of the project
 /docs/HANDOVER.md
 /docs/AGENT-PLAN.md
-/tools/build-and-install.bat
-/tools/qa/
 /docs/qa/
+/tools/qa/
+/tools/build-and-install.bat
 /launcher.bat
 /test_new_features.sh
-/png2svg.exe
