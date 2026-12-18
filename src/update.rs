@@ -510,8 +510,25 @@ pub fn apply_update(args: &[String]) -> ! {
     }
 }
 
+/// Is this copy installed from the Microsoft Store (an MSIX package)? Then the
+/// Store keeps it up to date, the program folder is read-only, and the store
+/// rules forbid an update of its own.
+#[allow(unsafe_code)]
+pub fn store_managed() -> bool {
+    use windows_sys::Win32::Foundation::APPMODEL_ERROR_NO_PACKAGE;
+    use windows_sys::Win32::Storage::Packaging::Appx::GetCurrentPackageFullName;
+    let mut len = 0u32;
+    // SAFETY: a length of 0 with a null buffer only asks whether there is a
+    // package; nothing is written but `len`.
+    let found = unsafe { GetCurrentPackageFullName(&mut len, std::ptr::null_mut()) };
+    found != APPMODEL_ERROR_NO_PACKAGE
+}
+
 /// Remove the leftover copy of an interrupted update. Called at start-up.
 pub fn cleanup() {
+    if store_managed() {
+        return;
+    }
     if let Ok(exe) = std::env::current_exe() {
         let backup = exe.with_file_name(BACKUP_NAME);
         if backup.is_file() {

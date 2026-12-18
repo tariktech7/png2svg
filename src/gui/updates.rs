@@ -6,7 +6,10 @@ impl EditorApp {
     /// Ask GitHub for a newer release in the background, so the window never
     /// waits for the network.
     pub(super) fn check_for_update(&mut self, ctx: &egui::Context) {
-        if self.update_rx.is_some() || std::env::var_os("PNG2SVG_NO_UPDATE").is_some() {
+        if self.update_rx.is_some()
+            || std::env::var_os("PNG2SVG_NO_UPDATE").is_some()
+            || crate::update::store_managed()
+        {
             return;
         }
         let (tx, rx) = std::sync::mpsc::channel();
@@ -32,6 +35,13 @@ impl EditorApp {
         }
         if self.update_rx.is_some() {
             self.note("Already asking GitHub for a newer version.");
+            return;
+        }
+        if crate::update::store_managed() {
+            self.note(format!(
+                "This is version {}. The Microsoft Store keeps it up to date.",
+                crate::cli::VERSION
+            ));
             return;
         }
         if std::env::var_os("PNG2SVG_NO_UPDATE").is_some() {
