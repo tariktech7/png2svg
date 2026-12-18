@@ -27,6 +27,8 @@ Open a picture and the SVG is there. Click a colour to tidy it up, export. No up
 
 The program looks for a newer release once at start (a read of the public release list, nothing is sent) and offers *Install now* or *Later*.
 
+**"Windows protected your PC"?** The downloads here are not code-signed yet, so Windows SmartScreen does not know them and asks first. Click *More info*, then *Run anyway*. Microsoft Defender finds nothing in them; you can check every file against the source, which is all here. The Microsoft Store version (submitted, coming soon) is signed by Microsoft and installs without that question.
+
 <details>
 <summary>Setup switches for scripts and rollouts</summary>
 
