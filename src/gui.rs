@@ -454,8 +454,10 @@ impl EditorApp {
     }
 
     fn remember(&mut self, path: &Path) {
-        self.recent.retain(|p| p != path);
-        self.recent.insert(0, path.to_path_buf());
+        // A path from the command line may be relative to where it was given.
+        let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        self.recent.retain(|p| *p != path);
+        self.recent.insert(0, path);
         self.recent.truncate(crate::window::MAX_RECENT);
     }
 

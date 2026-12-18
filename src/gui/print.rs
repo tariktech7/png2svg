@@ -305,7 +305,7 @@ impl EditorApp {
                         );
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("Reset view").clicked() {
+                        if quiet_button(ui, "Reset view", 0.0).clicked() {
                             reset = true;
                         }
                         if !p.tris.is_empty() {
@@ -372,10 +372,12 @@ impl EditorApp {
                 // A drag draws a quarter of the pixels and no extra samples,
                 // which keeps a heavy model under the hand quick. The picture
                 // after it is sharp again.
-                let share = if p.dragging { 0.5 } else { 1.0 };
+                // Pixels of the screen, not points, or a sharp screen gets a
+                // soft picture.
+                let share = if p.dragging { 0.5 } else { ui.ctx().pixels_per_point() };
                 let px = [
-                    ((rect.width() * share) as usize).clamp(80, 1600),
-                    ((rect.height() * share) as usize).clamp(80, 1200),
+                    ((rect.width() * share) as usize).clamp(80, 2400),
+                    ((rect.height() * share) as usize).clamp(80, 1800),
                 ];
                 let samples = if p.dragging || p.tris.len() > 6000 {
                     1

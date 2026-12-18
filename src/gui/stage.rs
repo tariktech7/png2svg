@@ -518,7 +518,9 @@ impl EditorApp {
         if response.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
-        let recent: Vec<PathBuf> = self.recent.iter().take(5).cloned().collect();
+        // A file that is gone is no help; one of two with the same name gets
+        // its folder.
+        let recent: Vec<PathBuf> = self.recent.iter().filter(|p| p.is_file()).take(5).cloned().collect();
         let more = if recent.is_empty() { 0.0 } else { 40.0 + 26.0 * recent.len() as f32 };
         let card = egui::Rect::from_center_size(full.center(), egui::vec2(480.0, 250.0 + more));
         let painter = ui.painter();
@@ -544,7 +546,13 @@ impl EditorApp {
             ui.label(egui::RichText::new("Recent").size(11.5).color(DIM));
             ui.spacing_mut().item_spacing.y = 2.0;
             for path in &recent {
-                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                let short = |p: &PathBuf| p.file_name().unwrap_or_default().to_string_lossy().to_string();
+                let twins = recent.iter().filter(|p| short(p) == short(path)).count() > 1;
+                let folder = path.parent().and_then(|p| p.file_name()).map(|f| f.to_string_lossy().to_string());
+                let name = match folder.filter(|_| twins) {
+                    Some(f) => format!("{}  \u{00b7}  {f}", short(path)),
+                    None => short(path),
+                };
                 let button = egui::Button::new(egui::RichText::new(name).size(12.5).color(TEXT))
                     .fill(egui::Color32::TRANSPARENT)
                     .stroke(egui::Stroke::NONE)

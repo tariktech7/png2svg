@@ -471,6 +471,8 @@ pub(super) fn apply_style(ctx: &egui::Context) {
         v.selection.bg_fill = ACCENT.linear_multiply(0.45);
         v.selection.stroke = egui::Stroke::new(1.0f32, TEXT);
         v.window_stroke = egui::Stroke::new(1.0f32, LINE);
+        // The title bar of a window is the window, not a grey strip on it.
+        v.widgets.open.weak_bg_fill = PANEL;
         v
     };
     style.spacing.item_spacing = egui::vec2(8.0, 8.0);

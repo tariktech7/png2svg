@@ -933,24 +933,28 @@ fn colour_field(ui: &mut egui::Ui, now: &mut egui::ecolor::Hsva) {
         }
         ui.painter().add(mesh);
     };
-    let place = |r: &egui::Response| {
+    // The rings reach out of the field; the room around it keeps them whole.
+    const ROOM: f32 = 9.0;
+    let place = |r: &egui::Response, rect: egui::Rect| {
         let p = r.interact_pointer_pos()?;
-        let at = (p - r.rect.min) / r.rect.size();
+        let at = (p - rect.min) / rect.size();
         Some((at.x.clamp(0.0, 1.0), at.y.clamp(0.0, 1.0)))
     };
     let ring = |ui: &egui::Ui, at: egui::Pos2, fill: Hsva| {
         ui.painter().circle(at, 7.0, fill, egui::Stroke::new(2.0f32, egui::Color32::WHITE));
         ui.painter().circle_stroke(at, 8.5, egui::Stroke::new(1.0f32, egui::Color32::from_black_alpha(140)));
     };
-    let (rect, r) = ui.allocate_exact_size(egui::vec2(wide, 150.0), egui::Sense::click_and_drag());
-    if let Some((s, v)) = place(&r) {
+    let (outer, r) = ui.allocate_exact_size(egui::vec2(wide, 150.0) + egui::Vec2::splat(2.0 * ROOM), egui::Sense::click_and_drag());
+    let rect = outer.shrink(ROOM);
+    if let Some((s, v)) = place(&r, rect) {
         (now.s, now.v) = (s, 1.0 - v);
     }
     let hue = now.h;
     grid(ui, rect, STEPS, &|u, v| Hsva::new(hue, u, 1.0 - v, 1.0));
     ring(ui, rect.lerp_inside(egui::vec2(now.s, 1.0 - now.v)), Hsva { a: 1.0, ..*now });
-    let (rect, r) = ui.allocate_exact_size(egui::vec2(wide, 16.0), egui::Sense::click_and_drag());
-    if let Some((h, _)) = place(&r) {
+    let (outer, r) = ui.allocate_exact_size(egui::vec2(wide + 2.0 * ROOM, 16.0 + ROOM), egui::Sense::click_and_drag());
+    let rect = egui::Rect::from_min_size(outer.min + egui::vec2(ROOM, 0.0), egui::vec2(wide, 16.0));
+    if let Some((h, _)) = place(&r, rect) {
         now.h = h.min(0.999);
     }
     grid(ui, rect, 1, &|u, _| Hsva::new(u, 1.0, 1.0, 1.0));
