@@ -21,4 +21,5 @@ Ziel: Beide analysieren getrennt Fehler und Schwachstellen; Claude entscheidet, 
 - [ ] Nach Store-Freigabe: Update mit aktueller MSIX einreichen, Screenshot 3 gegen `target/store-shots/png2svg-3-photo.png` tauschen, README auf Store-Download umstellen.
 
 ## Erledigt
+- [x] 2.0.3 veröffentlicht (2026-12-20): Workflow grün, Latest mit Setup, Portable-ZIP und exe. Nächster Schritt: MSIX 2.0.3 nach Store-Freigabe einreichen.
 - [x] 2.0.2 veröffentlicht (Updater-Fix), winget-Manifest validiert.
