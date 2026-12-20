@@ -67,8 +67,10 @@ impl Project {
         let bytes = self.encode()?;
         let tmp = path.with_extension("pspj-tmp");
         if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)
-                .map_err(|e| format!("Cannot create {}: {}", dir.display(), e))?;
+            if !dir.as_os_str().is_empty() {
+                std::fs::create_dir_all(dir)
+                    .map_err(|e| format!("Cannot create {}: {}", dir.display(), e))?;
+            }
         }
         {
             let mut file = std::fs::File::create(&tmp)
@@ -163,14 +165,17 @@ impl Project {
         }
         let fixed = r.colours()?;
 
-        let labels = r.labels(width * height, palette.len())?;
+        let total = width
+            .checked_mul(height)
+            .ok_or_else(|| "the project has no usable size".to_string())?;
+        let labels = r.labels(total, palette.len())?;
 
         let (mut cfg, upscale, denoise) = read_settings(&mut r, version)?;
         cfg.palette = fixed;
         let origin = if version >= 5 && r.u8()? != 0 {
             let colour = |b: &[u8]| Rgba::new(b[0], b[1], b[2], b[3]);
             let before = r.take(palette.len() * 4)?.chunks_exact(4).map(colour).collect();
-            Some(Origin { palette: before, labels: r.labels(width * height, palette.len())? })
+            Some(Origin { palette: before, labels: r.labels(total, palette.len())? })
         } else {
             None
         };
@@ -257,7 +262,7 @@ fn write_settings(out: &mut Vec<u8>, cfg: &Config, upscale: u32, denoise: f64) {
     });
     out.push(cfg.optimize);
     out.push(cfg.precision as u8);
-    out.push(cfg.kmeans as u8);
+    out.push(cfg.kmeans.min(u8::MAX as u32) as u8);
     out.push(cfg.alpha_threshold);
     out.push(cfg.color_precision);
     out.push(if cfg.include_size { 1 } else { 0 });
@@ -320,6 +325,25 @@ fn read_settings(r: &mut Reader<'_>, version: u16) -> Result<(Config, u32, f64),
     };
     let gradients = if version >= 3 { r.u8()? != 0 } else { false };
 
+    if !corner_deg.is_finite() || !(0.0..=180.0).contains(&corner_deg) {
+        return Err("invalid corner angle in the project".to_string());
+    }
+    if version >= 4 && (!fit_error.is_finite() || fit_error <= 0.0) {
+        return Err("invalid fit error in the project".to_string());
+    }
+    if !min_area.is_finite() || min_area < 0.0 {
+        return Err("invalid min area in the project".to_string());
+    }
+    if !tolerance.is_finite() || tolerance < 0.0 {
+        return Err("invalid tolerance in the project".to_string());
+    }
+    if !seam_cover.is_finite() || !(0.0..=2.0).contains(&seam_cover) {
+        return Err("invalid seam cover in the project".to_string());
+    }
+    if !denoise.is_finite() || !(0.0..=4.0).contains(&denoise) {
+        return Err("invalid denoise value in the project".to_string());
+    }
+
     let mut cfg = Config::default();
     cfg.corner_deg = corner_deg;
     // Up to version 3 this was the distance to a pixel staircase, ten times the
@@ -336,13 +360,13 @@ fn read_settings(r: &mut Reader<'_>, version: u16) -> Result<(Config, u32, f64),
     cfg.fit = fit;
     cfg.mode = mode;
     cfg.optimize = optimize.min(2);
-    cfg.precision = precision.min(8);
+    cfg.precision = precision.min(6);
     cfg.kmeans = kmeans;
     cfg.alpha_threshold = alpha_threshold;
     cfg.color_precision = color_precision.clamp(1, 8);
     cfg.include_size = include_size;
     cfg.preset = preset;
-    Ok((cfg, upscale.clamp(1, 4), denoise.max(0.0)))
+    Ok((cfg, upscale.clamp(1, 4), denoise))
 }
 
 struct Reader<'a> {
@@ -352,27 +376,39 @@ struct Reader<'a> {
 
 impl<'a> Reader<'a> {
     fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
-        if self.at + n > self.data.len() {
+        let end = self
+            .at
+            .checked_add(n)
+            .ok_or_else(|| "the project file ends too early".to_string())?;
+        if end > self.data.len() {
             return Err("the project file ends too early".to_string());
         }
-        let slice = &self.data[self.at..self.at + n];
-        self.at += n;
+        let slice = &self.data[self.at..end];
+        self.at = end;
         Ok(slice)
     }
     /// What `write_labels` wrote.
     fn labels(&mut self, total: usize, colours: usize) -> Result<Vec<i32>, String> {
         let runs = self.u32()? as usize;
-        let mut labels: Vec<i32> = Vec::with_capacity(total);
+        let remaining = self.data.len().saturating_sub(self.at);
+        if runs.saturating_mul(8) > remaining {
+            return Err("the project file ends too early".to_string());
+        }
+        let mut labels: Vec<i32> = Vec::new();
         for _ in 0..runs {
             let value = self.i32()?;
             let len = self.u32()? as usize;
-            if labels.len() + len > total {
+            let next_len = labels
+                .len()
+                .checked_add(len)
+                .ok_or_else(|| "the label map is longer than the picture".to_string())?;
+            if next_len > total {
                 return Err("the label map is longer than the picture".to_string());
             }
-            if value >= colours as i32 {
+            if value < -1 || value >= colours as i32 {
                 return Err("a label points at a colour the palette does not have".to_string());
             }
-            labels.resize(labels.len() + len, value);
+            labels.resize(next_len, value);
         }
         if labels.len() != total {
             return Err("the label map is shorter than the picture".to_string());
@@ -627,6 +663,44 @@ mod tests {
         assert_eq!(p.upscale, 2);
         assert_eq!(p.cfg.preset, Some(PresetKind::Icon));
         assert!(p.cfg.include_size);
+    }
+
+    #[test]
+    fn rejects_invalid_labels_and_settings() {
+        // Negative label below -1 must be rejected.
+        let mut p = sample();
+        p.labels[0] = -2;
+        let bytes = p.encode().unwrap();
+        assert!(Project::decode(&bytes).is_err());
+
+        // Non-finite or out-of-range float settings must be rejected.
+        let mut p = sample();
+        p.cfg.fit_error = f64::NAN;
+        assert!(Project::decode(&p.encode().unwrap()).is_err());
+
+        let mut p = sample();
+        p.cfg.corner_deg = 250.0;
+        assert!(Project::decode(&p.encode().unwrap()).is_err());
+
+        let mut p = sample();
+        p.cfg.seam_cover = 9.0;
+        assert!(Project::decode(&p.encode().unwrap()).is_err());
+
+        let mut p = sample();
+        p.denoise = f64::INFINITY;
+        assert!(Project::decode(&p.encode().unwrap()).is_err());
+
+        // kmeans > 255 must saturate instead of wrapping to 0.
+        let mut p = sample();
+        p.cfg.kmeans = 256;
+        let back = Project::decode(&p.encode().unwrap()).unwrap();
+        assert_eq!(back.cfg.kmeans, 255);
+
+        // precision is clamped to CLI range 0..=6.
+        let mut p = sample();
+        p.cfg.precision = 8;
+        let back = Project::decode(&p.encode().unwrap()).unwrap();
+        assert_eq!(back.cfg.precision, 6);
     }
 
     #[test]

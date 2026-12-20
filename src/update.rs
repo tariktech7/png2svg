@@ -1,19 +1,19 @@
 //! Checking GitHub for a newer release, and replacing this program with it.
 //!
-//! Nothing new is pulled in: WinHTTP ships with Windows and does the HTTPS, and
-//! the swap is plain file work. The only network calls are one request for the
+//! WinHTTP ships with Windows and does the HTTPS. The only network calls are one request for the
 //! latest release and one download of the plain `png2svg.exe` asset.
 //!
 //! The swap cannot happen from inside the running program, because Windows
 //! keeps a program's own file locked. So the downloaded copy is started with
-//! `--apply-update`: it waits for this process to end, moves the old file
-//! aside, puts itself in its place and starts the new version. The user sees a
-//! restart, nothing else.
+//! `--apply-update`: it waits for this process to end, replaces the old file
+//! and starts the new version.
 
 use std::fs;
+use std::io::{self, Read};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Where the releases live. Public, so no token is involved.
 const REPO: &str = "tariktech7/png2svg";
@@ -21,7 +21,7 @@ const REPO: &str = "tariktech7/png2svg";
 const ASSET_NAME: &str = "png2svg.exe";
 const MAX_JSON: usize = 2 * 1024 * 1024;
 const MAX_PROGRAM: usize = 128 * 1024 * 1024;
-/// Name of the old copy while a swap is in progress.
+/// Backup files left by older versions of the updater.
 const BACKUP_NAME: &str = "png2svg-old.exe";
 
 /// A release that is newer than this build.
@@ -40,19 +40,13 @@ pub fn version_triple(text: &str) -> Option<(u64, u64, u64)> {
     let text = text.trim();
     let text = text.strip_prefix(['v', 'V']).unwrap_or(text);
     let mut parts = [0u64; 3];
-    let mut count = 0;
-    for piece in text.split('.') {
-        if count == 3 {
-            break;
+    for (i, piece) in text.split('.').enumerate() {
+        if !piece.bytes().all(|c| c.is_ascii_digit()) {
+            return None;
         }
-        let digits: String = piece.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if digits.is_empty() {
-            break;
-        }
-        parts[count] = digits.parse().ok()?;
-        count += 1;
+        *parts.get_mut(i)? = piece.parse().ok()?;
     }
-    (count > 0).then_some((parts[0], parts[1], parts[2]))
+    Some((parts[0], parts[1], parts[2]))
 }
 
 /// Is `candidate` a later version than `current`?
@@ -65,76 +59,378 @@ pub fn is_newer(candidate: &str, current: &str) -> bool {
 
 // -------------------------------------------------------------------- JSON ---
 
-/// Every string value stored under `key`, in document order.
-fn json_strings(json: &str, key: &str) -> Vec<String> {
-    let needle = format!("\"{}\"", key);
-    let mut out = Vec::new();
-    let mut rest = json;
-    while let Some(at) = rest.find(&needle) {
-        rest = &rest[at + needle.len()..];
-        let Some(after) = rest.trim_start().strip_prefix(':') else {
-            continue;
-        };
-        let Some(after) = after.trim_start().strip_prefix('"') else {
-            continue;
-        };
-        if let Some(end) = after.find('"') {
-            out.push(after[..end].to_string());
-        }
-    }
-    out
+const MAX_JSON_DEPTH: usize = 64;
+
+enum Json {
+    Null,
+    Bool(bool),
+    Number,
+    Str(String),
+    Array(Vec<Json>),
+    Object(Vec<(String, Json)>),
 }
 
-/// The download URL of the plain program asset.
-///
-/// A release also carries a portable zip and a setup program; only the bare
-/// `.exe` can replace a running installation without unpacking anything.
-fn program_asset(json: &str) -> Option<String> {
-    let urls = json_strings(json, "browser_download_url");
-    let wanted = format!("/{}", ASSET_NAME);
-    urls.iter()
-        .find(|url| url.to_ascii_lowercase().ends_with(&wanted))
-        .or_else(|| urls.iter().find(|url| url.to_ascii_lowercase().ends_with(".exe")))
-        .cloned()
+impl Json {
+    fn get(&self, key: &str) -> Option<&Json> {
+        match self {
+            Json::Object(fields) => fields.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+    fn as_bool(&self) -> Option<bool> {
+        match self {
+            Json::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            Json::Str(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+    fn as_array(&self) -> Option<&[Json]> {
+        match self {
+            Json::Array(items) => Some(items.as_slice()),
+            _ => None,
+        }
+    }
+}
+
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn parse(text: &'a str) -> Option<Json> {
+        let mut p = JsonParser { bytes: text.as_bytes(), pos: 0 };
+        let value = p.value(0)?;
+        p.ws();
+        (p.pos == p.bytes.len()).then_some(value)
+    }
+
+    fn ws(&mut self) {
+        while matches!(self.bytes.get(self.pos), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+            self.pos += 1;
+        }
+    }
+
+    fn eat(&mut self, b: u8) -> bool {
+        if self.bytes.get(self.pos) == Some(&b) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn value(&mut self, depth: usize) -> Option<Json> {
+        if depth > MAX_JSON_DEPTH {
+            return None;
+        }
+        self.ws();
+        match *self.bytes.get(self.pos)? {
+            b'"' => self.string().map(Json::Str),
+            b'{' => self.object(depth + 1),
+            b'[' => self.array(depth + 1),
+            b't' => self.literal(b"true", Json::Bool(true)),
+            b'f' => self.literal(b"false", Json::Bool(false)),
+            b'n' => self.literal(b"null", Json::Null),
+            b'-' | b'0'..=b'9' => self.number(),
+            _ => None,
+        }
+    }
+
+    fn literal(&mut self, word: &[u8], out: Json) -> Option<Json> {
+        if self.bytes.get(self.pos..self.pos + word.len()) == Some(word) {
+            self.pos += word.len();
+            Some(out)
+        } else {
+            None
+        }
+    }
+
+    fn number(&mut self) -> Option<Json> {
+        let _ = self.eat(b'-');
+        match *self.bytes.get(self.pos)? {
+            b'0' => self.pos += 1,
+            b'1'..=b'9' => {
+                self.pos += 1;
+                while matches!(self.bytes.get(self.pos), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            _ => return None,
+        }
+        if self.eat(b'.') {
+            if !matches!(self.bytes.get(self.pos), Some(b'0'..=b'9')) {
+                return None;
+            }
+            while matches!(self.bytes.get(self.pos), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        if self.eat(b'e') || self.eat(b'E') {
+            let _ = self.eat(b'+') || self.eat(b'-');
+            if !matches!(self.bytes.get(self.pos), Some(b'0'..=b'9')) {
+                return None;
+            }
+            while matches!(self.bytes.get(self.pos), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        Some(Json::Number)
+    }
+
+    fn hex4(&mut self) -> Option<u16> {
+        let slice = self.bytes.get(self.pos..self.pos + 4)?;
+        let s = std::str::from_utf8(slice).ok()?;
+        let v = u16::from_str_radix(s, 16).ok()?;
+        self.pos += 4;
+        Some(v)
+    }
+
+    fn string(&mut self) -> Option<String> {
+        if !self.eat(b'"') {
+            return None;
+        }
+        let mut out = String::new();
+        loop {
+            let b = *self.bytes.get(self.pos)?;
+            self.pos += 1;
+            match b {
+                b'"' => return Some(out),
+                b'\\' => {
+                    let esc = *self.bytes.get(self.pos)?;
+                    self.pos += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{08}'),
+                        b'f' => out.push('\u{0C}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let code = self.hex4()?;
+                            if (0xD800..=0xDBFF).contains(&code) {
+                                if !self.eat(b'\\') || !self.eat(b'u') {
+                                    return None;
+                                }
+                                let low = self.hex4()?;
+                                if !(0xDC00..=0xDFFF).contains(&low) {
+                                    return None;
+                                }
+                                let scalar = 0x10000
+                                    + (((code - 0xD800) as u32) << 10)
+                                    + (low - 0xDC00) as u32;
+                                out.push(char::from_u32(scalar)?);
+                            } else if (0xDC00..=0xDFFF).contains(&code) {
+                                return None;
+                            } else {
+                                out.push(char::from_u32(code as u32)?);
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+                0..=0x1F => return None,
+                _ if b < 0x80 => out.push(b as char),
+                _ => {
+                    let start = self.pos - 1;
+                    let mut end = self.pos;
+                    while end < self.bytes.len() && (self.bytes[end] & 0xC0) == 0x80 {
+                        end += 1;
+                    }
+                    let ch = std::str::from_utf8(&self.bytes[start..end]).ok()?;
+                    out.push_str(ch);
+                    self.pos = end;
+                }
+            }
+        }
+    }
+
+    fn array(&mut self, depth: usize) -> Option<Json> {
+        if !self.eat(b'[') {
+            return None;
+        }
+        let mut items = Vec::new();
+        self.ws();
+        if self.eat(b']') {
+            return Some(Json::Array(items));
+        }
+        loop {
+            items.push(self.value(depth)?);
+            self.ws();
+            if self.eat(b']') {
+                return Some(Json::Array(items));
+            }
+            if !self.eat(b',') {
+                return None;
+            }
+        }
+    }
+
+    fn object(&mut self, depth: usize) -> Option<Json> {
+        if !self.eat(b'{') {
+            return None;
+        }
+        let mut fields = Vec::new();
+        self.ws();
+        if self.eat(b'}') {
+            return Some(Json::Object(fields));
+        }
+        loop {
+            self.ws();
+            let key = self.string()?;
+            self.ws();
+            if !self.eat(b':') {
+                return None;
+            }
+            let val = self.value(depth)?;
+            fields.push((key, val));
+            self.ws();
+            if self.eat(b'}') {
+                return Some(Json::Object(fields));
+            }
+            if !self.eat(b',') {
+                return None;
+            }
+        }
+    }
 }
 
 /// Read the newest release out of GitHub's `releases/latest` answer.
 pub fn release_from_json(json: &str) -> Option<Release> {
-    let tag = json_strings(json, "tag_name").into_iter().next()?;
-    let version = tag.trim_start_matches(['v', 'V']).to_string();
-    if version_triple(&version).is_none() {
+    let response = JsonParser::parse(json)?;
+    if response.get("draft").and_then(Json::as_bool) == Some(true)
+        || response.get("prerelease").and_then(Json::as_bool) == Some(true)
+    {
         return None;
     }
-    let url = program_asset(json)?;
-    Some(Release { version, url })
+    let tag = response.get("tag_name")?.as_str()?;
+    let version = tag.strip_prefix(['v', 'V']).unwrap_or(tag);
+    version_triple(version)?;
+    if version.split('.').count() != 3 {
+        return None;
+    }
+    let url = response
+        .get("assets")?
+        .as_array()?
+        .iter()
+        .find(|asset| asset.get("name").and_then(Json::as_str) == Some(ASSET_NAME))?
+        .get("browser_download_url")?
+        .as_str()?;
+    Some(Release { version: version.into(), url: url.into() })
 }
 
 // -------------------------------------------------------------------- HTTP ---
 
-/// Split `https://host:port/path?query` into its parts.
-fn split_url(url: &str) -> Option<(String, u16, String, bool)> {
-    let (rest, secure) = if let Some(rest) = url.strip_prefix("https://") {
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ParsedUrl {
+    secure: bool,
+    host: String,
+    port: u16,
+    explicit_port: Option<u16>,
+    path_and_query: String,
+}
+
+impl ParsedUrl {
+    fn origin(&self) -> (bool, &str, u16) {
+        (self.secure, self.host.as_str(), self.port)
+    }
+
+    fn path(&self) -> &str {
+        self.path_and_query
+            .split_once('?')
+            .map_or(self.path_and_query.as_str(), |(p, _)| p)
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    bare.eq_ignore_ascii_case("localhost")
+        || bare.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
+        || bare.parse::<std::net::Ipv6Addr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+fn loopback(url: &ParsedUrl) -> bool {
+    is_loopback_host(&url.host)
+}
+
+fn request_url(raw: &str) -> Option<ParsedUrl> {
+    let raw = raw.trim();
+    if raw.bytes().any(|b| b <= 0x20 || b == 0x7F) {
+        return None;
+    }
+    let (rest, secure) = if let Some(rest) = raw.strip_prefix("https://") {
         (rest, true)
-    } else if let Some(rest) = url.strip_prefix("http://") {
+    } else if let Some(rest) = raw.strip_prefix("http://") {
         (rest, false)
     } else {
         return None;
     };
-    let (authority, path) = match rest.find('/') {
-        Some(at) => (&rest[..at], &rest[at..]),
-        None => (rest, "/"),
+    let rest = rest.split_once('#').map_or(rest, |(before, _)| before);
+    let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(authority_end);
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let (host, explicit_port) = if let Some(after_open) = authority.strip_prefix('[') {
+        let (addr, after_close) = after_open.split_once(']')?;
+        if addr.parse::<std::net::Ipv6Addr>().is_err() {
+            return None;
+        }
+        let port = if after_close.is_empty() {
+            None
+        } else {
+            let p = after_close.strip_prefix(':')?;
+            if p.is_empty() || !p.bytes().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            Some(p.parse::<u16>().ok()?)
+        };
+        (format!("[{}]", addr.to_ascii_lowercase()), port)
+    } else {
+        match authority.rsplit_once(':') {
+            Some((h, p)) if !p.is_empty() && p.bytes().all(|c| c.is_ascii_digit()) => {
+                (h.to_ascii_lowercase(), Some(p.parse::<u16>().ok()?))
+            }
+            Some(_) => return None,
+            None => (authority.to_ascii_lowercase(), None),
+        }
     };
-    if authority.is_empty() {
+    if host.is_empty() || host.contains(['\\', ' ']) {
         return None;
     }
     let default_port = if secure { 443 } else { 80 };
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((host, port)) if port.chars().all(|c| c.is_ascii_digit()) && !port.is_empty() => {
-            (host.to_string(), port.parse().ok()?)
-        }
-        _ => (authority.to_string(), default_port),
+    let port = explicit_port.unwrap_or(default_port);
+    if port == 0 || (!secure && !is_loopback_host(&host)) {
+        return None;
+    }
+    let path_and_query = if tail.is_empty() {
+        "/".to_string()
+    } else if tail.starts_with('?') {
+        format!("/{tail}")
+    } else {
+        tail.to_string()
     };
-    Some((host, port, path.to_string(), secure))
+    Some(ParsedUrl { secure, host, port, explicit_port, path_and_query })
+}
+
+fn release_asset(api: &ParsedUrl, url: &ParsedUrl, version: &str) -> bool {
+    if loopback(api) && api.origin() == url.origin() {
+        return url.path().rsplit('/').next() == Some(ASSET_NAME);
+    }
+    url.secure
+        && url.host == "github.com"
+        && url.explicit_port.is_none()
+        && url.path() == format!("/{REPO}/releases/download/v{version}/{ASSET_NAME}")
 }
 
 fn wide(text: &str) -> Vec<u16> {
@@ -158,8 +454,11 @@ impl Drop for Handle {
 /// GET a URL and return the body. Follows redirects (GitHub answers release
 /// downloads with one).
 #[allow(unsafe_code)]
-fn http_get(url: &str, limit: usize) -> Result<Vec<u8>, String> {
-    let (host, port, path, secure) = split_url(url).ok_or_else(|| format!("bad url: {url}"))?;
+fn http_get(url: &ParsedUrl, limit: usize) -> Result<Vec<u8>, String> {
+    let host = url.host.as_str();
+    let port = url.port;
+    let path = url.path_and_query.as_str();
+    let secure = url.secure;
 
     unsafe {
         use windows_sys::Win32::Networking::WinHttp::*;
@@ -185,14 +484,17 @@ fn http_get(url: &str, limit: usize) -> Result<Vec<u8>, String> {
         if session.0.is_null() {
             return Err("WinHTTP is not available".to_string());
         }
+        if WinHttpSetTimeouts(session.0, 10_000, 10_000, 15_000, 30_000) == 0 {
+            return Err("cannot set update request timeouts".into());
+        }
 
-        let host_wide = wide(&host);
+        let host_wide = wide(host);
         let connect = Handle(WinHttpConnect(session.0, host_wide.as_ptr(), port, 0));
         if connect.0.is_null() {
             return Err(format!("cannot reach {host}"));
         }
 
-        let path_wide = wide(&path);
+        let path_wide = wide(path);
         let verb = wide("GET");
         let flags = if secure { WINHTTP_FLAG_SECURE } else { 0 };
         let request = Handle(WinHttpOpenRequest(
@@ -208,15 +510,21 @@ fn http_get(url: &str, limit: usize) -> Result<Vec<u8>, String> {
             return Err("cannot build the request".to_string());
         }
 
-        // GitHub redirects the download to its storage host; the default policy
-        // would refuse that hop.
-        let policy: u32 = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
-        WinHttpSetOption(
+        // GitHub redirects to its HTTPS asset host. The local test server does
+        // not redirect, so a plain HTTP request stays on the loopback address.
+        let policy = if loopback(url) {
+            WINHTTP_OPTION_REDIRECT_POLICY_NEVER
+        } else {
+            WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP
+        };
+        if WinHttpSetOption(
             request.0,
             WINHTTP_OPTION_REDIRECT_POLICY,
             &policy as *const u32 as *const core::ffi::c_void,
             4,
-        );
+        ) == 0 {
+            return Err("cannot set update redirect policy".into());
+        }
 
         let headers = "Accept: application/vnd.github+json\r\n";
         let headers_wide = wide(headers);
@@ -253,13 +561,9 @@ fn http_get(url: &str, limit: usize) -> Result<Vec<u8>, String> {
             return Err(format!("GitHub answered {status}"));
         }
 
-        let mut body: Vec<u8> = Vec::new();
+        let mut body = Vec::new();
+        let mut chunk = [0u8; 64 * 1024];
         loop {
-            let mut available: u32 = 0;
-            if WinHttpQueryDataAvailable(request.0, &mut available) == 0 || available == 0 {
-                break;
-            }
-            let mut chunk = vec![0u8; available.min(64 * 1024) as usize];
             let mut read: u32 = 0;
             let ok = WinHttpReadData(
                 request.0,
@@ -270,11 +574,13 @@ fn http_get(url: &str, limit: usize) -> Result<Vec<u8>, String> {
             if ok == 0 {
                 return Err("the download stopped early".to_string());
             }
-            chunk.truncate(read as usize);
-            body.extend_from_slice(&chunk);
-            if body.len() > limit {
+            if read == 0 {
+                break;
+            }
+            if body.len() + read as usize > limit {
                 return Err("the download is too large".to_string());
             }
+            body.extend_from_slice(&chunk[..read as usize]);
         }
         if body.is_empty() {
             return Err("the download is empty".to_string());
@@ -298,28 +604,35 @@ pub fn check() -> Option<Release> {
     if std::env::var_os("PNG2SVG_NO_UPDATE").is_some() {
         return None;
     }
-    let body = http_get(&api_url(), MAX_JSON).ok()?;
-    let text = String::from_utf8_lossy(&body);
-    let release = release_from_json(&text)?;
-    is_newer(&release.version, env!("CARGO_PKG_VERSION")).then_some(release)
+    let api = request_url(&api_url())?;
+    let body = http_get(&api, MAX_JSON).ok()?;
+    let release = release_from_json(std::str::from_utf8(&body).ok()?)?;
+    let asset = request_url(&release.url)?;
+    (release_asset(&api, &asset, &release.version)
+        && is_newer(&release.version, env!("CARGO_PKG_VERSION"))).then_some(release)
 }
 
 // ----------------------------------------------------------------- install ---
 
 /// Can this program write next to itself? Asked *before* the window closes, so
 /// a read-only folder ends in a message instead of a vanished program.
-fn folder_is_writable(exe: &Path) -> bool {
-    let Some(dir) = exe.parent() else {
-        return false;
-    };
-    let probe = dir.join(".png2svg-write-test");
-    match fs::write(&probe, b"ok") {
-        Ok(()) => {
-            let _ = fs::remove_file(&probe);
-            true
-        }
-        Err(_) => false,
+fn staging_file(dir: &Path) -> io::Result<(PathBuf, fs::File)> {
+    let instant = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let path = dir.join(format!(".png2svg-update-{}-{instant}.exe", std::process::id()));
+    let file = fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
+    Ok((path, file))
+}
+
+fn stage_program(dir: &Path, mut source: impl Read) -> Result<PathBuf, String> {
+    let (path, mut file) = staging_file(dir)
+        .map_err(|e| format!("cannot create an update file in {}: {e}", dir.display()))?;
+    let result = io::copy(&mut source, &mut file).and_then(|_| file.sync_all());
+    drop(file);
+    if let Err(e) = result {
+        let _ = fs::remove_file(&path);
+        return Err(format!("cannot write {}: {e}", path.display()));
     }
+    Ok(path)
 }
 
 fn update_command(program: &Path) -> Command {
@@ -335,32 +648,43 @@ fn update_command(program: &Path) -> Command {
     cmd
 }
 
-/// Download the new program and hand the swap to it.
+/// Download and validate the asset while the editor is still available.
+pub fn download(release: &Release) -> Result<Vec<u8>, String> {
+    let api = request_url(&api_url()).ok_or("invalid update API URL")?;
+    let url = request_url(&release.url).ok_or("invalid update asset URL")?;
+    if !release_asset(&api, &url, &release.version) {
+        return Err("unexpected update download location".into());
+    }
+    let bytes = http_get(&url, MAX_PROGRAM)?;
+    if !windows_program(&bytes) {
+        return Err("the download is not a Windows program".into());
+    }
+    Ok(bytes)
+}
+
+fn windows_program(bytes: &[u8]) -> bool {
+    if !bytes.starts_with(b"MZ") || bytes.len() < 1024 {
+        return false;
+    }
+    let offset = u32::from_le_bytes(bytes[60..64].try_into().unwrap()) as usize;
+    bytes.get(offset..).is_some_and(|pe| pe.starts_with(b"PE\0\0"))
+}
+
+/// Hand the swap to the downloaded program after pending edits are saved.
 ///
 /// Returns when the helper is running; the caller must then exit so the helper
 /// can replace the file.
 pub fn install_and_restart(
-    release: &Release,
+    bytes: &[u8],
     current: &Path,
     reopen: Option<&Path>,
 ) -> Result<(), String> {
-    if !folder_is_writable(current) {
-        return Err(format!(
-            "cannot write to {} - move png2svg to a folder you own, or use the installer",
-            current.parent().unwrap_or(Path::new(".")).display()
-        ));
-    }
-
-    let staged_dir = std::env::temp_dir().join("png2svg-update");
-    fs::create_dir_all(&staged_dir)
-        .map_err(|e| format!("cannot create {}: {e}", staged_dir.display()))?;
-    let staged = staged_dir.join(format!("png2svg-{}.exe", release.version));
-
-    let bytes = http_get(&release.url, MAX_PROGRAM)?;
-    if bytes.len() < 1024 || &bytes[..2] != b"MZ" {
-        return Err("the download is not a Windows program".to_string());
-    }
-    fs::write(&staged, &bytes).map_err(|e| format!("cannot write {}: {e}", staged.display()))?;
+    let dir = current.parent().ok_or("cannot find the installation folder")?;
+    let (probe, file) = staging_file(dir)
+        .map_err(|e| format!("cannot write to {}: {e}", dir.display()))?;
+    drop(file);
+    fs::remove_file(&probe).map_err(|e| format!("cannot remove {}: {e}", probe.display()))?;
+    let staged = stage_program(&std::env::temp_dir(), bytes)?;
 
     let mut cmd = update_command(&staged);
     cmd.arg("--apply-update")
@@ -369,60 +693,57 @@ pub fn install_and_restart(
     if let Some(path) = reopen {
         cmd.arg(path);
     }
-    cmd.spawn()
-        .map_err(|e| format!("cannot start the update: {e}"))?;
+    if let Err(e) = cmd.spawn() {
+        let _ = fs::remove_file(&staged);
+        return Err(format!("cannot start the update: {e}"));
+    }
     Ok(())
 }
 
 /// Wait until a process ends, so its file is no longer in use.
 #[allow(unsafe_code)]
-fn wait_for_exit(pid: u32, millis: u32) {
+fn wait_for_exit(pid: u32, millis: u32) -> bool {
     if pid == 0 {
-        return;
+        return false;
     }
     unsafe {
-        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0};
         use windows_sys::Win32::System::Threading::{
             OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
         };
         let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
-        if handle != 0 {
-            WaitForSingleObject(handle, millis);
-            CloseHandle(handle);
+        if handle == 0 {
+            return GetLastError() == ERROR_INVALID_PARAMETER; // The parent already exited.
         }
+        let result = WaitForSingleObject(handle, millis);
+        CloseHandle(handle);
+        result == WAIT_OBJECT_0
     }
 }
 
-/// Move the old file aside, put this build in its place, start it.
+/// Finish the copy next to the target, then replace the old file in one rename.
 fn swap(target: &Path) -> Result<(), String> {
     let me = std::env::current_exe().map_err(|e| format!("cannot find the download: {e}"))?;
     if me == target {
         return Ok(());
     }
-    let backup = target.with_file_name(BACKUP_NAME);
+    let dir = target.parent().ok_or("missing installation folder")?;
+    let source = fs::File::open(&me).map_err(|e| format!("cannot read {}: {e}", me.display()))?;
+    let replacement = stage_program(dir, source)?;
 
     let mut last = String::from("the old file is still in use");
     for attempt in 0..40 {
-        let _ = fs::remove_file(&backup);
-        match fs::rename(target, &backup) {
-            Ok(()) => {
-                if let Err(e) = fs::copy(&me, target) {
-                    // Put the old program back: a failed update must never
-                    // leave the user without one.
-                    let _ = fs::rename(&backup, target);
-                    return Err(format!("cannot replace {}: {e}", target.display()));
-                }
-                let _ = fs::remove_file(&backup);
-                return Ok(());
-            }
+        match fs::rename(&replacement, target) {
+            Ok(()) => return Ok(()),
             Err(e) => {
                 last = e.to_string();
                 // The old process usually lets go within a few hundred ms.
-                std::thread::sleep(std::time::Duration::from_millis(150 + attempt * 20));
+                std::thread::sleep(Duration::from_millis(150 + attempt * 20));
             }
         }
     }
-    Err(format!("cannot move the old program aside: {last}"))
+    let _ = fs::remove_file(&replacement);
+    Err(format!("cannot replace the old program: {last}"))
 }
 
 fn start(program: &Path, reopen: Option<&Path>) {
@@ -500,14 +821,19 @@ pub fn apply_update(args: &[String]) -> ! {
     let pid: u32 = pid.parse().unwrap_or(0);
     let reopen = args.get(3).map(PathBuf::from);
 
-    wait_for_exit(pid, 30_000);
+    if !wait_for_exit(pid, 30_000) {
+        std::process::exit(1);
+    }
     match swap(&target) {
         Ok(()) => {
             note_installed_version(&target);
             start(&target, reopen.as_deref());
             std::process::exit(0);
         }
-        Err(_) => std::process::exit(1),
+        Err(_) => {
+            start(&target, reopen.as_deref());
+            std::process::exit(1);
+        }
     }
 }
 
@@ -549,6 +875,7 @@ mod tests {
         assert_eq!(version_triple("1.2"), Some((1, 2, 0)));
         assert_eq!(version_triple("2"), Some((2, 0, 0)));
         assert_eq!(version_triple("nightly"), None);
+        assert_eq!(version_triple("v1.2.3-beta"), None);
     }
 
     #[test]
@@ -579,53 +906,48 @@ mod tests {
 
     #[test]
     fn a_release_without_a_program_file_is_ignored() {
-        let json = r#"{"tag_name":"v9.9.9","assets":[{"browser_download_url":"https://example.test/x.zip"}]}"#;
+        let json = r#"{"tag_name":"v9.9.9","assets":[{"name":"png2svg-setup.exe","browser_download_url":"https://example.test/png2svg-setup.exe"}]}"#;
         assert!(release_from_json(json).is_none());
         assert!(release_from_json(r#"{"message":"Not Found"}"#).is_none());
     }
 
     #[test]
-    fn urls_split_into_host_port_and_path() {
-        assert_eq!(
-            split_url("https://api.github.com/repos/a/b/releases/latest"),
-            Some((
-                "api.github.com".to_string(),
-                443,
-                "/repos/a/b/releases/latest".to_string(),
-                true
-            ))
-        );
-        assert_eq!(
-            split_url("http://127.0.0.1:8899/release.json"),
-            Some((
-                "127.0.0.1".to_string(),
-                8899,
-                "/release.json".to_string(),
-                false
-            ))
-        );
-        assert_eq!(
-            split_url("https://example.test"),
-            Some(("example.test".to_string(), 443, "/".to_string(), true))
-        );
-        assert!(split_url("ftp://example.test/x").is_none());
-        assert!(split_url("not a url").is_none());
+    fn update_assets_must_come_from_the_release_or_the_local_test_server() {
+        let api = request_url("https://api.github.com/repos/tariktech7/png2svg/releases/latest").unwrap();
+        let asset = request_url("https://github.com/tariktech7/png2svg/releases/download/v1.2.3/png2svg.exe").unwrap();
+        assert!(release_asset(&api, &asset, "1.2.3"));
+        assert!(!release_asset(&api, &asset, "1.2.4"));
+        assert!(!release_asset(&api, &request_url("https://example.test/png2svg.exe").unwrap(), "1.2.3"));
+        assert!(request_url("http://example.test/png2svg.exe").is_none());
+        let api = request_url("http://127.0.0.1:8899/release.json").unwrap();
+        let asset = request_url("http://127.0.0.1:8899/png2svg.exe").unwrap();
+        assert!(release_asset(&api, &asset, "1.2.3"));
     }
 
     /// The JSON reader must not be fooled by the key appearing inside another
     /// string, and must survive compact as well as spaced formatting.
     #[test]
-    fn json_reader_finds_the_tag() {
-        assert_eq!(
-            json_strings(r#"{"tag_name":"v3.0.0"}"#, "tag_name"),
-            vec!["v3.0.0".to_string()]
-        );
-        assert_eq!(
-            json_strings(
-                r#"{ "body": "text about tag_name", "tag_name" : "v3.1.0" }"#,
-                "tag_name"
-            ),
-            vec!["v3.1.0".to_string()]
-        );
+    fn json_reader_uses_the_top_level_tag_and_ignores_prereleases() {
+        let json = r#"{"body":"\"tag_name\":\"v9.0.0\"", "tag_name":"v3.1.0",
+            "assets":[{"name":"png2svg.exe","browser_download_url":"https://example.test/png2svg.exe"}]}"#;
+        assert_eq!(release_from_json(json).unwrap().version, "3.1.0");
+        assert!(release_from_json(&json.replacen('{', "{\"prerelease\":true,", 1)).is_none());
+        assert!(release_from_json(&json.replacen('{', "{\"draft\":true,", 1)).is_none());
+        // Escaped unicode and nested objects/numbers must parse cleanly.
+        let escaped = r#"{"id":123,"ratio":1.5e-2,"notes":"ok \u00e4 \ud83d\ude80","tag_name":"v3.2.1","draft":false,"prerelease":false,"meta":{"nested":[true,null,false]},"assets":[{"name":"png2svg.exe","browser_download_url":"https:\/\/example.test\/png2svg.exe"}]}"#;
+        let rel = release_from_json(escaped).unwrap();
+        assert_eq!(rel.version, "3.2.1");
+        assert_eq!(rel.url, "https://example.test/png2svg.exe");
+        assert!(release_from_json(r#"{"tag_name":"v3.2.1","assets":[]} trailing"#).is_none());
+    }
+
+    #[test]
+    fn program_validation_requires_a_pe_header() {
+        let mut bytes = vec![0u8; 1024];
+        bytes[..2].copy_from_slice(b"MZ");
+        bytes[60] = 128;
+        assert!(!windows_program(&bytes));
+        bytes[128..132].copy_from_slice(b"PE\0\0");
+        assert!(windows_program(&bytes));
     }
 }

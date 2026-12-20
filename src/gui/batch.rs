@@ -23,6 +23,9 @@ impl EditorApp {
     /// Pick the pictures and show the run window for them. Nothing is converted
     /// until the user presses Start.
     pub(super) fn pick_batch_files(&mut self) {
+        if self.show_running_batch() {
+            return;
+        }
         let picked = crate::dialog::open_images();
         if !picked.is_empty() {
             self.open_batch(&picked);
@@ -30,6 +33,9 @@ impl EditorApp {
     }
 
     pub(super) fn open_batch(&mut self, picked: &[PathBuf]) {
+        if self.show_running_batch() {
+            return;
+        }
         let jobs = crate::batch::jobs_for(picked);
         if jobs.is_empty() {
             self.fail("That was not a PNG, JPEG or BMP.".to_string());
@@ -54,6 +60,8 @@ impl EditorApp {
             results: Vec::new(),
             skipped: 0,
             overwrite: false,
+            cfg: self.current_cfg(),
+            visible: true,
             started: std::time::Instant::now(),
             rx: None,
             finished: true,
@@ -64,18 +72,23 @@ impl EditorApp {
         ));
     }
 
+    fn show_running_batch(&mut self) -> bool {
+        if let Some(batch) = self.batch.as_mut().filter(|batch| batch.running()) {
+            batch.visible = true;
+            return true;
+        }
+        false
+    }
+
     /// Keep the open batch going: one picture at a time, on a worker thread, so
     /// the window answers while a big photo is traced.
     pub(super) fn batch_tick(&mut self, ctx: &egui::Context) {
-        if self.batch.is_none() {
-            return;
-        }
-        let cfg = self.current_cfg();
         let mut just_finished = false;
         if let Some(b) = self.batch.as_mut() {
             if let Some(rx) = &b.rx {
                 match rx.try_recv() {
-                    Ok(done) => b.results.push(done),
+                    Ok(Some(done)) => b.results.push(done),
+                    Ok(None) => b.skipped += 1,
                     Err(std::sync::mpsc::TryRecvError::Empty) => {
                         ctx.request_repaint_after(std::time::Duration::from_millis(40));
                         return;
@@ -100,9 +113,11 @@ impl EditorApp {
                     // Never overwrite a file the user did not agree to lose.
                     b.skipped += 1;
                 } else {
+                    let cfg = b.cfg.clone();
+                    let overwrite = b.overwrite;
                     let (tx, rx) = std::sync::mpsc::channel();
                     std::thread::spawn(move || {
-                        let _ = tx.send(crate::batch::run_one(&job, &cfg));
+                        let _ = tx.send(crate::batch::run_one(&job, &cfg, overwrite));
                     });
                     b.rx = Some(rx);
                 }
@@ -133,14 +148,14 @@ impl EditorApp {
     }
 
     pub(super) fn batch_window(&mut self, ctx: &egui::Context) {
-        let Some(b) = self.batch.as_ref() else { return };
+        let Some(b) = self.batch.as_ref().filter(|batch| batch.visible) else { return };
         let mut open = true;
         let mut start = false;
         let mut overwrite = b.overwrite;
         let total = b.jobs.len();
         let done = b.results.len() + b.skipped;
-        let running = b.next < total || b.rx.is_some();
-        let auto = self.auto_active();
+        let running = b.running();
+        let auto = if running { b.cfg.auto } else { self.auto_active() };
         let mut show = None;
         let folder = b.folder.clone();
         let screen = ctx.screen_rect();
@@ -257,7 +272,22 @@ impl EditorApp {
             b.overwrite = overwrite;
         }
         if start {
+            let cfg = self.current_cfg();
             if let Some(b) = self.batch.as_mut() {
+                if overwrite {
+                    let input_cfg = Config {
+                        inputs: b.jobs.iter().map(|job| job.input.clone()).collect(),
+                        ..Config::default()
+                    };
+                    let work: Vec<_> = b.jobs.iter()
+                        .map(|job| (job.input.clone(), job.output.clone()))
+                        .collect();
+                    if let Err(message) = crate::files::validate_outputs(&input_cfg, &work) {
+                        self.fail(message);
+                        return;
+                    }
+                }
+                b.cfg = cfg;
                 b.next = 0;
                 b.results.clear();
                 b.skipped = 0;
@@ -266,7 +296,11 @@ impl EditorApp {
             }
         }
         if !open {
-            self.batch = None;
+            if let Some(b) = self.batch.as_mut().filter(|batch| batch.running()) {
+                b.visible = false;
+            } else {
+                self.batch = None;
+            }
         }
     }
 }

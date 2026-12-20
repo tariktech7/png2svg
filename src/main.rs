@@ -345,6 +345,8 @@ enum Outcome {
 fn run_all(cfg: &Config) -> usize {
     let started = Instant::now();
     let work = files::outputs(cfg);
+    let preview_to_stdout = cfg.preview.as_deref().is_some_and(files::is_stdio)
+        || cfg.compare.as_deref().is_some_and(files::is_stdio);
     let threads = match cfg.jobs {
         // Each picture already spreads its colours over the cores; a few at a
         // time fill the gaps without holding a dozen photos in memory.
@@ -406,7 +408,7 @@ fn run_all(cfg: &Config) -> usize {
                         for line in &report.print {
                             eprintln!("{line}");
                         }
-                        if files::is_stdio(output) {
+                        if files::is_stdio(output) || preview_to_stdout {
                             eprintln!("{}", report.to_line());
                         } else {
                             println!("{}", report.to_line());

@@ -7,6 +7,7 @@
 //! the same picture with the same settings produce the same document.
 
 use std::path::PathBuf;
+use std::io::Write;
 
 use crate::cli::Config;
 
@@ -54,29 +55,30 @@ pub fn jobs_for(paths: &[PathBuf]) -> Vec<Job> {
         .collect()
 }
 
-/// Convert one picture and write its SVG next to it.
-pub fn run_one(job: &Job, cfg: &Config) -> Done {
+/// Convert one picture. A skipped existing destination returns `None`.
+pub fn run_one(job: &Job, cfg: &Config, overwrite: bool) -> Option<Done> {
     let started = std::time::Instant::now();
-    match convert(job, cfg) {
-        Ok(bytes) => Done {
+    match convert(job, cfg, overwrite) {
+        Ok(None) => None,
+        Ok(Some(bytes)) => Some(Done {
             input: job.input.clone(),
             output: job.output.clone(),
             error: None,
             ms: started.elapsed().as_millis(),
             bytes,
-        },
-        Err(e) => Done {
+        }),
+        Err(e) => Some(Done {
             input: job.input.clone(),
             output: job.output.clone(),
             error: Some(e),
             ms: started.elapsed().as_millis(),
             bytes: 0,
-        },
+        }),
     }
 }
 
 /// The pipeline for one file, without the command line around it.
-fn convert(job: &Job, cfg: &Config) -> Result<usize, String> {
+fn convert(job: &Job, cfg: &Config, overwrite: bool) -> Result<Option<usize>, String> {
     let started = std::time::Instant::now();
     let bytes = std::fs::read(&job.input).map_err(|e| format!("Cannot read the file: {}", e))?;
     let img = crate::decode::decode_image(&bytes)?;
@@ -84,9 +86,17 @@ fn convert(job: &Job, cfg: &Config) -> Result<usize, String> {
     let r = crate::pipeline::reduce(&img, cfg);
     let title = format!("generated locally by png2svg {}", crate::cli::VERSION);
     let (document, _layers) = crate::pipeline::render(&r, Some(&title));
-    std::fs::write(&job.output, document.as_bytes())
-        .map_err(|e| format!("Cannot write {}: {}", job.output.display(), e))?;
-    Ok(document.len())
+    let write = if overwrite {
+        std::fs::write(&job.output, document.as_bytes())
+    } else {
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&job.output) {
+            Ok(mut file) => file.write_all(document.as_bytes()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(None),
+            Err(e) => Err(e),
+        }
+    };
+    write.map_err(|e| format!("Cannot write {}: {}", job.output.display(), e))?;
+    Ok(Some(document.len()))
 }
 
 #[cfg(test)]
@@ -154,12 +164,14 @@ mod tests {
 
         let mut cfg = Config::default();
         cfg.colors = 4;
-        let done = run_one(&jobs[0], &cfg);
+        let done = run_one(&jobs[0], &cfg, false).unwrap();
         assert!(done.ok(), "{:?}", done.error);
         assert!(done.bytes > 100, "{} bytes", done.bytes);
         let svg = std::fs::read_to_string(dir.join("logo.svg")).unwrap();
         assert!(svg.starts_with("<?xml"), "{}", &svg[..svg.len().min(40)]);
         assert!(svg.contains("<path"), "no artwork");
+        assert!(run_one(&jobs[0], &cfg, false).is_none());
+        assert_eq!(std::fs::read_to_string(dir.join("logo.svg")).unwrap(), svg);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -168,7 +180,7 @@ mod tests {
         let dir = temp_dir("broken");
         std::fs::write(dir.join("broken.png"), b"not a picture").unwrap();
         let jobs = jobs_for(&[dir.join("broken.png")]);
-        let done = run_one(&jobs[0], &Config::default());
+        let done = run_one(&jobs[0], &Config::default(), false).unwrap();
         assert!(!done.ok());
         assert!(done.error.unwrap().len() > 4);
         assert_eq!(done.bytes, 0);

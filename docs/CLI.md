@@ -12,6 +12,11 @@ png2svg convert pictures -r --out-dir svg --skip-existing
 png2svg convert - < logo.png > logo.svg         # standard input and output
 ```
 
+The result, preview and comparison need separate destinations. A destination
+that points to an input file is rejected before conversion starts. Only one
+result can use standard output, which requires file destinations for
+`--json` and `--report`.
+
 ## Settings
 
 Every picture gets the settings that suit it. Flat artwork keeps exactly the

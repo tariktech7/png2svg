@@ -1029,6 +1029,12 @@ fn prescan(args: &[String]) -> Result<PreScan, CliError> {
         match name {
             "--preset" => pre.preset = Some(take!()),
             "--config" => pre.config = Some(take!()),
+            _ if inline.is_none() && (OPTIONS.iter().any(|&(option, value)| option == name && !value.is_empty())
+                || matches!(name, "-o" | "-j" | "--colours" | "--colour-precision" | "--geometry"
+                    | "--corner-threshold" | "--length" | "--length-threshold" | "--splice"
+                    | "--splice-threshold" | "--simplify" | "--smooth" | "--seam" | "--bg")) => {
+                i += 1;
+            }
             _ => {}
         }
         if name.starts_with('-') && name.len() > 1 {
@@ -1117,7 +1123,17 @@ pub fn parse(args: Vec<String>) -> Result<Config, CliError> {
         }
 
         macro_rules! number {
+            (f64) => {{
+                let v = number!(float f64);
+                if !v.is_finite() {
+                    return Err(CliError::Message(format!("option {} expects a finite number", name)));
+                }
+                v
+            }};
             ($t:ty) => {
+                number!(float $t)
+            };
+            (float $t:ty) => {
                 match value!().parse::<$t>() {
                     Ok(v) => v,
                     Err(_) => {
@@ -1204,10 +1220,20 @@ pub fn parse(args: Vec<String>) -> Result<Config, CliError> {
                 cfg.bw_adaptive = true;
             }
             "--adaptive-t" => {
-                cfg.bw_adaptive_t = number!(f64);
+                let v = number!(f64);
+                if !(0.0..=100.0).contains(&v) {
+                    return Err(CliError::Message("--adaptive-t must be 0..100 percent".into()));
+                }
+                cfg.bw_adaptive_t = v;
                 cfg.bw_adaptive = true;
             }
-            "--threshold" => cfg.bw_threshold = number!(f64),
+            "--threshold" => {
+                let v = number!(f64);
+                if !(0.0..=255.0).contains(&v) {
+                    return Err(CliError::Message("--threshold must be 0..255".into()));
+                }
+                cfg.bw_threshold = v;
+            }
             "--fg" => {
                 let v = value!();
                 if v.eq_ignore_ascii_case("auto") {
@@ -1506,20 +1532,10 @@ pub fn parse(args: Vec<String>) -> Result<Config, CliError> {
     if from_stdin && many {
         return Err(CliError::Message("- (standard input) must be the only input".into()));
     }
-    let to_stdout = !many
-        && cfg
-            .inputs
-            .first()
-            .map_or(false, |i| crate::files::is_stdio(&crate::files::output_for(i, &cfg)));
-    if to_stdout && (cfg.json || cfg.report) && !(cfg.check || cfg.stats || cfg.dry_run) {
-        return Err(CliError::Message(
-            "the result already goes to standard output; add -o <FILE> to use --json or --report".into(),
-        ));
-    }
-
     if cfg.check || cfg.dry_run || cfg.print_config || cfg.stats {
         std::process::exit(ci::run(&cfg));
     }
+    crate::files::validate_outputs(&cfg, &crate::files::outputs(&cfg)).map_err(CliError::Message)?;
     Ok(cfg)
 }
 
@@ -1585,7 +1601,19 @@ mod tests {
     fn standard_streams_are_checked_before_the_work_starts() {
         assert!(err_of(&["-", "a.png"]).contains("only input"));
         assert!(err_of(&["-", "--json"]).contains("standard output"));
+        assert!(err_of(&["a.png", "--preview", "-", "--json"]).contains("standard output"));
+        assert!(err_of(&["-", "--compare", "-"]).contains("only one result"));
         assert_eq!(cfg_of(&["-", "-o", "x.svg", "--json"]).inputs.len(), 1);
+    }
+
+    #[test]
+    fn misleading_path_values_and_invalid_numbers_are_handled() {
+        let cfg = cfg_of(&["a.png", "-o", "--preset", "--colors", "4"]);
+        assert_eq!(cfg.output, Some(PathBuf::from("--preset")));
+        assert_eq!(cfg.colors, 4);
+        assert!(err_of(&["a.png", "--fit-error", "NaN"]).contains("finite"));
+        assert!(err_of(&["a.png", "--threshold", "256"]).contains("0..255"));
+        assert!(err_of(&["a.png", "--adaptive-t", "-1"]).contains("0..100"));
     }
 
     #[test]

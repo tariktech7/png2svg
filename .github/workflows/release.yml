@@ -27,11 +27,28 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Check release versions
+        shell: pwsh
+        run: |
+          $versions = foreach ($manifest in @('Cargo.toml', 'installer/Cargo.toml')) {
+            $match = [regex]::Match((Get-Content -Raw -LiteralPath $manifest), '(?m)^version\s*=\s*"(\d+\.\d+\.\d+)"\s*$')
+            if (-not $match.Success) { throw "Missing release version in $manifest" }
+            $match.Groups[1].Value
+          }
+          $expectedTag = "v$($versions[0])"
+          if ($versions[0] -cne $versions[1]) { throw "App and installer versions differ: $versions" }
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -cne $expectedTag) {
+            throw "Tag $env:GITHUB_REF_NAME does not match $expectedTag"
+          }
+
       - name: Build
         shell: cmd
         run: |
-          rustup toolchain install stable --profile minimal
+          rustup toolchain install stable --profile minimal || exit /b 1
+          cargo test --locked || exit /b 1
           call tools\package.bat
+          if errorlevel 1 exit /b 1
+          cargo test --locked --release --manifest-path installer\Cargo.toml
 
       - name: Collect the GitHub files
         shell: pwsh
@@ -97,10 +114,17 @@ jobs:
             --latest --title "png2svg $version" @notesArgs
 
       # Submit the first version by hand and wait for it to be accepted (see docs/WINGET.md).
-      - name: Submit release to winget
-        if: ${{ startsWith(github.ref, 'refs/tags/v') && env.WINGET_TOKEN != '' }}
+      - name: Check winget configuration
+        id: winget
+        if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+        shell: pwsh
         env:
           WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+        run: |
+          if ($env:WINGET_TOKEN) { 'enabled=true' >> $env:GITHUB_OUTPUT }
+
+      - name: Submit release to winget
+        if: ${{ steps.winget.outputs.enabled == 'true' }}
         uses: vedantmgoyal9/winget-releaser@main
         with:
           identifier: tariktech7.png2svg

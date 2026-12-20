@@ -225,10 +225,14 @@ fn inflate_block(
     out: &mut Vec<u8>,
     lit: &Huffman,
     dist: &Huffman,
+    max_len: usize,
 ) -> Result<(), String> {
     loop {
         let sym = lit.decode(br)?;
         if sym < 256 {
+            if out.len() >= max_len {
+                return Err("deflate: decompressed data exceeds expected size".into());
+            }
             out.push(sym as u8);
         } else if sym == 256 {
             return Ok(());
@@ -246,6 +250,13 @@ fn inflate_block(
             if back == 0 || back > out.len() {
                 return Err("deflate: distance points before start of output".into());
             }
+            let next_len = out
+                .len()
+                .checked_add(len)
+                .ok_or_else(|| "deflate: output size overflow".to_string())?;
+            if next_len > max_len {
+                return Err("deflate: decompressed data exceeds expected size".into());
+            }
             let start = out.len() - back;
             for k in 0..len {
                 let b = out[start + k];
@@ -255,11 +266,14 @@ fn inflate_block(
     }
 }
 
-fn inflate_stored(br: &mut BitReader, out: &mut Vec<u8>) -> Result<(), String> {
+fn inflate_stored(br: &mut BitReader, out: &mut Vec<u8>, max_len: usize) -> Result<(), String> {
     br.resync_byte();
     let d = br.data;
     let p = br.pos;
-    if p + 4 > d.len() {
+    let start = p
+        .checked_add(4)
+        .ok_or_else(|| "deflate: truncated stored block header".to_string())?;
+    if start > d.len() {
         return Err("deflate: truncated stored block header".into());
     }
     let len = d[p] as usize | ((d[p + 1] as usize) << 8);
@@ -267,29 +281,37 @@ fn inflate_stored(br: &mut BitReader, out: &mut Vec<u8>) -> Result<(), String> {
     if len != (!nlen & 0xffff) {
         return Err("deflate: stored block length check failed".into());
     }
-    let start = p + 4;
-    if start + len > d.len() {
+    let end = start
+        .checked_add(len)
+        .ok_or_else(|| "deflate: truncated stored block data".to_string())?;
+    if end > d.len() {
         return Err("deflate: truncated stored block data".into());
     }
-    out.extend_from_slice(&d[start..start + len]);
-    br.pos = start + len;
+    let next_len = out
+        .len()
+        .checked_add(len)
+        .ok_or_else(|| "deflate: output size overflow".to_string())?;
+    if next_len > max_len {
+        return Err("deflate: decompressed data exceeds expected size".into());
+    }
+    out.extend_from_slice(&d[start..end]);
+    br.pos = end;
     Ok(())
 }
 
-fn inflate(data: &[u8], out: &mut Vec<u8>) -> Result<(), String> {
-    let mut br = BitReader::new(data);
+fn inflate(br: &mut BitReader, out: &mut Vec<u8>, max_len: usize) -> Result<(), String> {
     loop {
         let last = br.bits(1)?;
         let btype = br.bits(2)?;
         match btype {
-            0 => inflate_stored(&mut br, out)?,
+            0 => inflate_stored(br, out, max_len)?,
             1 => {
                 let (lit, dist) = fixed_tables()?;
-                inflate_block(&mut br, out, &lit, &dist)?;
+                inflate_block(br, out, &lit, &dist, max_len)?;
             }
             2 => {
-                let (lit, dist) = dynamic_tables(&mut br)?;
-                inflate_block(&mut br, out, &lit, &dist)?;
+                let (lit, dist) = dynamic_tables(br)?;
+                inflate_block(br, out, &lit, &dist, max_len)?;
             }
             _ => return Err("deflate: reserved block type".into()),
         }
@@ -300,9 +322,20 @@ fn inflate(data: &[u8], out: &mut Vec<u8>) -> Result<(), String> {
     Ok(())
 }
 
-/// Decompresses a zlib stream (2-byte header, DEFLATE payload, Adler-32).
-pub fn zlib_decompress(data: &[u8]) -> Result<Vec<u8>, String> {
-    if data.len() < 2 {
+fn adler32(data: &[u8]) -> u32 {
+    const MOD: u32 = 65521;
+    let (mut a, mut b) = (1u32, 0u32);
+    for &byte in data {
+        a = (a + byte as u32) % MOD;
+        b = (b + a) % MOD;
+    }
+    (b << 16) | a
+}
+
+/// Decompresses a zlib stream (2-byte header, DEFLATE payload, Adler-32),
+/// refusing output larger than `max_len` bytes.
+pub fn zlib_decompress(data: &[u8], max_len: usize) -> Result<Vec<u8>, String> {
+    if data.len() < 6 {
         return Err("zlib: stream is too short".into());
     }
     let cmf = data[0];
@@ -317,7 +350,17 @@ pub fn zlib_decompress(data: &[u8]) -> Result<Vec<u8>, String> {
         return Err("zlib: preset dictionaries are not supported".into());
     }
     let mut out = Vec::new();
-    inflate(&data[2..], &mut out)?;
+    let mut br = BitReader::new(&data[2..]);
+    inflate(&mut br, &mut out, max_len)?;
+    br.resync_byte();
+    let tail = br
+        .data
+        .get(br.pos..br.pos + 4)
+        .ok_or_else(|| "zlib: missing Adler-32 checksum".to_string())?;
+    let expected = u32::from_be_bytes([tail[0], tail[1], tail[2], tail[3]]);
+    if adler32(&out) != expected {
+        return Err("zlib: Adler-32 checksum mismatch".into());
+    }
     Ok(out)
 }
 
@@ -332,7 +375,7 @@ mod tests {
             0x78, 0x01, 0x01, 0x05, 0x00, 0xfa, 0xff, b'h', b'e', b'l', b'l', b'o', 0x06, 0x2c, 0x02,
             0x15,
         ];
-        assert_eq!(zlib_decompress(&stream).unwrap(), b"hello");
+        assert_eq!(zlib_decompress(&stream, 64).unwrap(), b"hello");
     }
 
     #[test]
@@ -342,7 +385,7 @@ mod tests {
             0x78, 0xda, 0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x57, 0xc8, 0x40, 0x90, 0x00, 0x3a, 0x2e, 0x06,
             0x7d,
         ];
-        assert_eq!(zlib_decompress(&stream).unwrap(), b"hello hello hello");
+        assert_eq!(zlib_decompress(&stream, 64).unwrap(), b"hello hello hello");
     }
 
     #[test]
@@ -353,7 +396,35 @@ mod tests {
             0x2f, 0xcf, 0x53, 0x48, 0xcb, 0xaf, 0x50, 0x28, 0x19, 0x15, 0x1b, 0x30, 0x31, 0x00, 0xe8,
             0x5e, 0x92, 0x7d,
         ];
-        let out = zlib_decompress(&stream).unwrap();
+        let out = zlib_decompress(&stream, 1024).unwrap();
         assert_eq!(out, b"the quick brown fox ".repeat(20));
+    }
+
+    #[test]
+    fn rejects_output_above_limit() {
+        let stream: [u8; 16] = [
+            0x78, 0xda, 0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x57, 0xc8, 0x40, 0x90, 0x00, 0x3a, 0x2e, 0x06,
+            0x7d,
+        ];
+        let err = zlib_decompress(&stream, 10).unwrap_err();
+        assert!(err.contains("exceeds expected size"), "{err}");
+
+        let stored: [u8; 16] = [
+            0x78, 0x01, 0x01, 0x05, 0x00, 0xfa, 0xff, b'h', b'e', b'l', b'l', b'o', 0x06, 0x2c, 0x02,
+            0x15,
+        ];
+        assert!(zlib_decompress(&stored, 4).unwrap_err().contains("exceeds expected size"));
+    }
+
+    #[test]
+    fn rejects_bad_or_missing_adler32() {
+        let mut bad: [u8; 16] = [
+            0x78, 0x01, 0x01, 0x05, 0x00, 0xfa, 0xff, b'h', b'e', b'l', b'l', b'o', 0x06, 0x2c, 0x02,
+            0x15,
+        ];
+        bad[15] ^= 1;
+        let err = zlib_decompress(&bad, 64).unwrap_err();
+        assert!(err.contains("Adler-32"), "{err}");
+        assert!(zlib_decompress(&bad[..13], 64).unwrap_err().contains("Adler-32"));
     }
 }

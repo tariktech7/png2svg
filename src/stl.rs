@@ -511,7 +511,9 @@ fn triangulate(rings: &[Vec<P>], is_hole: &[bool]) -> Vec<[P; 3]> {
     let mut assigned: Vec<(usize, Vec<usize>)> =
         outer.iter().map(|(i, _)| (*i, Vec::new())).collect();
     for hi in holes {
-        let rep = rings[hi][0];
+        let Some(&rep) = rings[hi].first() else {
+            continue;
+        };
         let b = boxes[hi];
         let mut best: Option<(usize, f64)> = None;
         for (slot, (oi, oa)) in outer.iter().enumerate() {
@@ -532,13 +534,12 @@ fn triangulate(rings: &[Vec<P>], is_hole: &[bool]) -> Vec<[P; 3]> {
     }
 
     let mut out = Vec::new();
-    for (slot, (oi, _)) in outer.iter().enumerate() {
+    for (oi, hole_indices) in &assigned {
         let mut poly = rings[*oi].clone();
         if area(&poly) < 0.0 {
             poly.reverse();
         }
-        let mut my_holes: Vec<Vec<P>> = assigned[slot]
-            .1
+        let mut my_holes: Vec<Vec<P>> = hole_indices
             .iter()
             .map(|&h| {
                 let mut h = rings[h].clone();
@@ -552,7 +553,7 @@ fn triangulate(rings: &[Vec<P>], is_hole: &[bool]) -> Vec<[P; 3]> {
         my_holes.sort_by(|a, b| {
             let ax = a.iter().fold(f64::MIN, |m, p| m.max(p.0));
             let bx = b.iter().fold(f64::MIN, |m, p| m.max(p.0));
-            bx.partial_cmp(&ax).unwrap_or(std::cmp::Ordering::Equal)
+            bx.total_cmp(&ax)
         });
         let merged = bridge_holes(poly, my_holes);
         ear_clip(merged, &mut out);
@@ -1291,6 +1292,10 @@ pub fn build_coloured_with_base(
             mesh.box_up(0.0, 0.0, o.width_mm, o.height_mm, 0.0, o.thickness_mm);
         }
         colours.resize(mesh.tris.len(), BODY);
+    } else if o.back == BackSide::Through {
+        // In `Through` mode every colour layer already runs from `-step` to
+        // `thickness_mm + step`, so emitting an extra silhouette base at
+        // `0..thickness_mm` would create an internal cap and overlapping walls.
     } else {
         // The base belongs to the colour that owns its outline, not to a
         // separate body: its bottom cap and side walls join that colour's own
@@ -1301,7 +1306,7 @@ pub fn build_coloured_with_base(
         let main = base_polys
             .iter()
             .enumerate()
-            .max_by(|a, b| area(a.1).abs().partial_cmp(&area(b.1).abs()).unwrap())
+            .max_by(|a, b| area(a.1).abs().total_cmp(&area(b.1).abs()))
             .map(|(i, _)| i)
             .unwrap_or(0);
         mesh.cap(&caps, 0.0, false);
@@ -1856,6 +1861,52 @@ mod tests {
         let (tris, _, _) = build_coloured(&layers, w, h, &o).unwrap();
         let check = crate::meshcheck::check(&tris);
         assert!((check.size_mm[0] - 100.0).abs() < 1e-6, "size {:?}", check.size_mm);
+    }
+
+    #[test]
+    fn ownerless_holes_are_kept_as_material() {
+        let ring = vec![(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)];
+        let tris = triangulate(&[ring], &[true]);
+        let tri_area: f64 = tris
+            .iter()
+            .map(|[a, b, c]| ((b.0 - a.0) * (c.1 - a.1) - (c.0 - a.0) * (b.1 - a.1)).abs() * 0.5)
+            .sum();
+        assert!((tri_area - 100.0).abs() < 1e-9, "area {tri_area}");
+    }
+
+    #[test]
+    fn empty_hole_ring_does_not_panic() {
+        let outer = vec![(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)];
+        let tris = triangulate(&[outer, Vec::new()], &[false, true]);
+        assert_eq!(tris.len(), 2);
+    }
+
+    #[test]
+    fn removed_background_with_through_back_has_no_internal_cap() {
+        let (w, h) = (100usize, 100usize);
+        let mut labels = vec![-1i32; w * h];
+        for y in 30..70 {
+            for x in 30..70 {
+                labels[y * w + x] = 0;
+            }
+        }
+        let palette = vec![Rgba::new(200, 30, 30, 255)];
+        let cfg = crate::cli::Config::default();
+        let layers = crate::pipeline::build_layers_from(&labels, &palette, w, h, None, &cfg);
+        let base = silhouette_rings(&crate::pipeline::silhouette(&labels, &palette, w, h, None, &cfg));
+        let o = Options {
+            width_mm: 100.0,
+            height_mm: 100.0,
+            back: BackSide::Through,
+            ..opts()
+        };
+        let (tris, _, _) = build_coloured_with_base(&layers, Some(&base), w, h, &o).unwrap();
+        let check = crate::meshcheck::check(&tris);
+        assert_eq!(check.open_edges, 0, "{}", check.summary());
+        assert!(
+            !tris.iter().any(|t| t.iter().all(|p| p[2].abs() < 1e-9)),
+            "Through mode must not add a duplicate base cap at z = 0"
+        );
     }
 
     #[test]

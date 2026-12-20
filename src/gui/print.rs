@@ -3,6 +3,21 @@
 use super::*;
 
 impl EditorApp {
+    /// Silhouette base for a picture with transparency (removed background),
+    /// matching CLI `main.rs`. `None` keeps the full rectangular plate.
+    fn print_base(&self, ed: &Editor, w: usize, h: usize) -> Option<Vec<Vec<(f64, f64)>>> {
+        ed.labels.iter().any(|&l| l < 0).then(|| {
+            crate::stl::silhouette_rings(&crate::pipeline::silhouette(
+                &ed.labels,
+                &ed.palette,
+                w,
+                h,
+                self.source.as_deref(),
+                &self.trace_cfg,
+            ))
+        })
+    }
+
     /// Write the print as a 3MF: the same solid, one part per colour, so the
     /// slicer knows which colour goes where without any painting.
     pub(super) fn export_3mf(&mut self) {
@@ -27,18 +42,7 @@ impl EditorApp {
             back: self.stl_back,
         };
         // A picture with a removed background prints as its own outline.
-        let base = if ed.labels.iter().any(|&l| l < 0) {
-            Some(crate::stl::silhouette_rings(&crate::pipeline::silhouette(
-                &ed.labels,
-                &ed.palette,
-                w,
-                h,
-                self.source.as_deref(),
-                &self.trace_cfg,
-            )))
-        } else {
-            None
-        };
+        let base = self.print_base(ed, w, h);
         let outcome = crate::stl::build_coloured_with_base(
             &self.layers,
             base.as_deref(),
@@ -164,18 +168,7 @@ impl EditorApp {
             back: self.stl_back,
         };
         let key = self.preview_mesh_key();
-        let base = if ed.labels.iter().any(|&l| l < 0) {
-            Some(crate::stl::silhouette_rings(&crate::pipeline::silhouette(
-                &ed.labels,
-                &ed.palette,
-                w,
-                h,
-                self.source.as_deref(),
-                &self.trace_cfg,
-            )))
-        } else {
-            None
-        };
+        let base = self.print_base(ed, w, h);
         let built = crate::stl::build_coloured_with_base(
             &self.layers,
             base.as_deref(),
@@ -242,7 +235,15 @@ impl EditorApp {
             step_mm: crate::stl::DEFAULT_STEP_MM,
             back: self.stl_back,
         };
-        let outcome = crate::stl::build(&self.layers, w, h, &options).and_then(|(tris, report)| {
+        let base = self.print_base(ed, w, h);
+        let outcome = crate::stl::build_coloured_with_base(
+            &self.layers,
+            base.as_deref(),
+            w,
+            h,
+            &options,
+        )
+        .and_then(|(tris, _colours, report)| {
             crate::stl::write(&path, &tris)
                 .map(|_| report)
                 .map_err(|e| format!("Cannot write {}: {}", path.display(), e))

@@ -217,6 +217,8 @@ fn the_batch_window_converts_a_folder() {
         results: Vec::new(),
         skipped: 0,
         overwrite: true,
+        cfg: app.current_cfg(),
+        visible: true,
         started: std::time::Instant::now(),
         rx: None,
         finished: false,

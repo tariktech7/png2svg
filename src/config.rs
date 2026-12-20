@@ -139,9 +139,14 @@ fn as_i64(value: &str) -> Result<i64, String> {
 }
 
 fn as_f64(value: &str) -> Result<f64, String> {
-    as_text(value)
+    let number = as_text(value)
         .parse::<f64>()
-        .map_err(|_| format!("'{}' is not a number", value))
+        .map_err(|_| format!("'{}' is not a number", value))?;
+    if number.is_finite() {
+        Ok(number)
+    } else {
+        Err(format!("'{}' is not a finite number", value))
+    }
 }
 
 fn as_bool(value: &str) -> Result<bool, String> {
@@ -250,13 +255,16 @@ fn apply_key(
             ov.colors = Some(v as usize);
         }
         "kmeans" => {
-            let v = as_i64(value)?;
-            if v < 0 {
-                return Err("kmeans cannot be negative".into());
-            }
-            ov.kmeans = Some(v as u32);
+            ov.kmeans = Some(u32::try_from(as_i64(value)?)
+                .map_err(|_| "kmeans must fit in an unsigned 32-bit integer")?);
         }
-        "threshold" => ov.bw_threshold = Some(as_f64(value)?),
+        "threshold" => {
+            let v = as_f64(value)?;
+            if !(0.0..=255.0).contains(&v) {
+                return Err("threshold must be 0..255".into());
+            }
+            ov.bw_threshold = Some(v);
+        }
         "fg" => {
             let text = as_text(value);
             ov.fg = Some(if text.eq_ignore_ascii_case("auto") {
@@ -574,6 +582,9 @@ scale = 1.5
 
     #[test]
     fn rejects_out_of_range_values() {
+        assert!(err("fit_error = NaN").contains("finite"));
+        assert!(err("threshold = 256").contains("0..255"));
+        assert!(err("kmeans = 4294967296").contains("32-bit"));
         assert!(err("colors = 1").contains("between 2 and 256"));
         assert!(err("colors = 999").contains("between 2 and 256"));
         assert!(err("alpha_threshold = 300").contains("0..255"));

@@ -21,7 +21,7 @@ cd /d "%ROOT%"
 where cargo >nul 2>nul || set "PATH=%USERPROFILE%\.cargo\bin;%PATH%"
 
 echo [1/5] building png2svg
-cargo build --release || exit /b 1
+cargo build --locked --release || exit /b 1
 
 echo [2/5] staging the portable copy
 if not exist "dist" mkdir "dist"
@@ -37,7 +37,7 @@ echo [3/5] building the setup program
 if not exist "installer\app" mkdir "installer\app"
 copy /Y "target\release\png2svg.exe" "installer\app\png2svg.exe" >nul || exit /b 1
 pushd installer
-cargo build --release || (popd & exit /b 1)
+cargo build --locked --release || (popd & exit /b 1)
 popd
 copy /Y "installer\target\release\png2svg-setup.exe" "dist\png2svg-setup.exe" >nul || exit /b 1
 

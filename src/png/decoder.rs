@@ -5,6 +5,9 @@ use crate::image::{Image, Rgba};
 
 const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
 
+/// Maximum number of pixels we are willing to allocate for (matches JPEG).
+const MAX_PIXELS: usize = 64_000_000;
+
 #[derive(Clone, Copy, Debug)]
 struct Ihdr {
     width: usize,
@@ -42,6 +45,15 @@ fn parse_ihdr(body: &[u8]) -> Result<Ihdr, String> {
 
     if width == 0 || height == 0 {
         return Err("PNG: image has a zero dimension".into());
+    }
+    let pixels = width
+        .checked_mul(height)
+        .ok_or_else(|| "PNG: image dimensions overflow".to_string())?;
+    if pixels > MAX_PIXELS {
+        return Err(format!(
+            "PNG: image too large: {}x{} ({} pixels, limit {})",
+            width, height, pixels, MAX_PIXELS
+        ));
     }
     if compression != 0 {
         return Err("PNG: unsupported compression method".into());
@@ -135,11 +147,14 @@ fn unfilter(
     }
     let ft = raw[*cursor];
     *cursor += 1;
-    if *cursor + row_bytes > raw.len() {
+    let end = cursor
+        .checked_add(row_bytes)
+        .ok_or_else(|| "PNG: truncated scanline data".to_string())?;
+    if end > raw.len() {
         return Err("PNG: truncated scanline data".into());
     }
-    let src = &raw[*cursor..*cursor + row_bytes];
-    *cursor += row_bytes;
+    let src = &raw[*cursor..end];
+    *cursor = end;
 
     match ft {
         0 => cur.copy_from_slice(src),
@@ -295,6 +310,48 @@ fn sample_to_rgba(
     })
 }
 
+fn passes_for(ihdr: &Ihdr) -> Vec<PassData> {
+    if ihdr.interlace == 0 {
+        vec![PassData {
+            x0: 0,
+            y0: 0,
+            dx: 1,
+            dy: 1,
+            w: ihdr.width,
+            h: ihdr.height,
+        }]
+    } else {
+        (0..7).filter_map(|p| pass_layout(ihdr.width, ihdr.height, p)).collect()
+    }
+}
+
+fn row_byte_count(width: usize, channels: usize, depth: u8) -> Result<usize, String> {
+    width
+        .checked_mul(channels)
+        .and_then(|n| n.checked_mul(depth as usize))
+        .and_then(|n| n.checked_add(7))
+        .map(|n| n / 8)
+        .ok_or_else(|| "PNG: scanline size overflow".to_string())
+}
+
+fn expected_raw_len(ihdr: &Ihdr) -> Result<usize, String> {
+    let channels = channels_of(ihdr.color_type);
+    let mut total = 0usize;
+    for pass in passes_for(ihdr) {
+        let row_bytes = row_byte_count(pass.w, channels, ihdr.bit_depth)?;
+        let line = row_bytes
+            .checked_add(1)
+            .ok_or_else(|| "PNG: scanline size overflow".to_string())?;
+        let pass_bytes = line
+            .checked_mul(pass.h)
+            .ok_or_else(|| "PNG: decoded size overflow".to_string())?;
+        total = total
+            .checked_add(pass_bytes)
+            .ok_or_else(|| "PNG: decoded size overflow".to_string())?;
+    }
+    Ok(total)
+}
+
 fn reconstruct(
     ihdr: &Ihdr,
     palette: &[[u8; 3]],
@@ -309,21 +366,10 @@ fn reconstruct(
     let mut img = Image::blank(ihdr.width, ihdr.height);
     let mut cursor = 0usize;
 
-    let passes: Vec<PassData> = if ihdr.interlace == 0 {
-        vec![PassData {
-            x0: 0,
-            y0: 0,
-            dx: 1,
-            dy: 1,
-            w: ihdr.width,
-            h: ihdr.height,
-        }]
-    } else {
-        (0..7).filter_map(|p| pass_layout(ihdr.width, ihdr.height, p)).collect()
-    };
+    let passes = passes_for(ihdr);
 
     for pass in &passes {
-        let row_bytes = (pass.w * channels * depth as usize + 7) / 8;
+        let row_bytes = row_byte_count(pass.w, channels, depth)?;
         let mut prev = vec![0u8; row_bytes];
         let mut cur = vec![0u8; row_bytes];
         let mut samples: Vec<u16> = Vec::with_capacity(pass.w * channels);
@@ -368,12 +414,21 @@ pub fn decode_png(data: &[u8]) -> Result<Image, String> {
         let len = read_u32(&data[pos..pos + 4]) as usize;
         let ctype = &data[pos + 4..pos + 8];
         pos += 8;
-        if pos + len + 4 > data.len() {
+        let next = pos
+            .checked_add(len)
+            .and_then(|p| p.checked_add(4))
+            .ok_or_else(|| "PNG: truncated chunk".to_string())?;
+        if next > data.len() {
             return Err("PNG: truncated chunk".into());
         }
         let body = &data[pos..pos + len];
         match ctype {
-            b"IHDR" => ihdr = Some(parse_ihdr(body)?),
+            b"IHDR" => {
+                if ihdr.is_some() {
+                    return Err("PNG: duplicate IHDR chunk".into());
+                }
+                ihdr = Some(parse_ihdr(body)?);
+            }
             b"PLTE" => {
                 if len % 3 != 0 {
                     return Err("PNG: PLTE chunk length is not a multiple of 3".into());
@@ -388,7 +443,7 @@ pub fn decode_png(data: &[u8]) -> Result<Image, String> {
             }
             _ => {}
         }
-        pos += len + 4; // skip payload remainder + CRC
+        pos = next; // skip payload remainder + CRC
     }
 
     let ihdr = ihdr.ok_or_else(|| "PNG: missing IHDR chunk".to_string())?;
@@ -399,6 +454,63 @@ pub fn decode_png(data: &[u8]) -> Result<Image, String> {
         return Err("PNG: indexed image without a PLTE chunk".into());
     }
 
-    let raw = zlib_decompress(&idat)?;
+    let expected = expected_raw_len(&ihdr)?;
+    let raw = zlib_decompress(&idat, expected)?;
     reconstruct(&ihdr, &palette, &trns, &raw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_png_exceeding_pixel_limit() {
+        let mut ihdr = [0u8; 13];
+        ihdr[0..4].copy_from_slice(&10_000u32.to_be_bytes());
+        ihdr[4..8].copy_from_slice(&10_000u32.to_be_bytes());
+        ihdr[8] = 8;
+        ihdr[9] = 6;
+        let err = parse_ihdr(&ihdr).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+
+        ihdr[0..4].copy_from_slice(&u32::MAX.to_be_bytes());
+        ihdr[4..8].copy_from_slice(&u32::MAX.to_be_bytes());
+        let err = parse_ihdr(&ihdr).unwrap_err();
+        assert!(err.contains("overflow") || err.contains("too large"), "{err}");
+    }
+
+    #[test]
+    fn rejects_duplicate_ihdr() {
+        let px = [Rgba::new(1, 2, 3, 255)];
+        let mut bytes = super::super::encode::encode(1, 1, &px);
+        let ihdr_chunk = bytes[8..33].to_vec();
+        bytes.splice(33..33, ihdr_chunk);
+        let err = decode_png(&bytes).unwrap_err();
+        assert!(err.contains("duplicate IHDR"), "{err}");
+    }
+
+    #[test]
+    fn rejects_oversized_idat_payload() {
+        // Build a 1x1 RGB PNG whose IDAT inflates to 17 bytes instead of 4.
+        let mut png = SIGNATURE.to_vec();
+        let push_chunk = |out: &mut Vec<u8>, kind: &[u8; 4], body: &[u8]| {
+            out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            out.extend_from_slice(kind);
+            out.extend_from_slice(body);
+            out.extend_from_slice(&0u32.to_be_bytes());
+        };
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&1u32.to_be_bytes());
+        ihdr.extend_from_slice(&1u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+        push_chunk(&mut png, b"IHDR", &ihdr);
+        let big_zlib: [u8; 16] = [
+            0x78, 0xda, 0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x57, 0xc8, 0x40, 0x90, 0x00, 0x3a, 0x2e,
+            0x06, 0x7d,
+        ];
+        push_chunk(&mut png, b"IDAT", &big_zlib);
+        push_chunk(&mut png, b"IEND", &[]);
+        let err = decode_png(&png).unwrap_err();
+        assert!(err.contains("exceeds expected size"), "{err}");
+    }
 }

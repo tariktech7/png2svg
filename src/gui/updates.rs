@@ -100,12 +100,14 @@ impl EditorApp {
                         ));
                     }
                 }
-                // The downloaded copy waits for this process to end before it
-                // swaps the file, so leaving now is part of the install.
-                UpdateEvent::Installed(Ok(())) => std::process::exit(0),
-                UpdateEvent::Installed(Err(message)) => {
-                    self.update.busy = false;
-                    self.update.error = Some(message);
+                UpdateEvent::Downloaded(result) => {
+                    match result.and_then(|bytes| self.restart_for_update(ctx, &bytes)) {
+                        Ok(()) => std::process::exit(0),
+                        Err(message) => {
+                            self.update.busy = false;
+                            self.update.error = Some(message);
+                        }
+                    }
                 }
             }
         }
@@ -114,8 +116,30 @@ impl EditorApp {
         }
     }
 
-    /// Download the new version and hand the swap to it. Nothing is replaced
-    /// from here: the downloaded copy does that after this window closes.
+    fn restart_for_update(&mut self, ctx: &egui::Context, bytes: &[u8]) -> Result<(), String> {
+        if self.batch.as_ref().is_some_and(BatchUi::running) {
+            return Err("Finish the batch before installing the update.".into());
+        }
+        if self.loading.is_some() {
+            return Err("Wait for the picture to finish loading before installing the update.".into());
+        }
+        if let Some(editor) = &self.editor {
+            let clipboard_only = self.input.is_none() && self.project_path.is_none();
+            if editor.version() != self.kept_version || clipboard_only {
+                let project = self.collect_project().ok_or("Cannot read the current session.")?;
+                crate::project::save_autosave(&project)
+                    .map_err(|e| format!("Cannot save your session before restarting: {e}"))?;
+                self.saved_version = editor.version();
+            }
+        }
+        self.save_window(ctx);
+        let current = std::env::current_exe().map_err(|e| format!("Cannot find this program: {e}"))?;
+        let reopen = self.project_path.as_deref().or(self.input.as_deref());
+        crate::update::install_and_restart(bytes, &current, reopen)
+    }
+
+    /// Download in the background. The UI saves the latest state before it
+    /// hands off to the downloaded copy.
     pub(super) fn install_update(&mut self, ctx: &egui::Context) {
         let Some(release) = self.update.release.clone() else {
             return;
@@ -127,17 +151,9 @@ impl EditorApp {
         self.update.error = None;
         let (tx, rx) = std::sync::mpsc::channel();
         self.update_rx = Some(rx);
-        let current = std::env::current_exe().ok();
-        let reopen = self.input.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let result = match current {
-                Some(current) => {
-                    crate::update::install_and_restart(&release, &current, reopen.as_deref())
-                }
-                None => Err("cannot find this program's own file".to_string()),
-            };
-            let _ = tx.send(UpdateEvent::Installed(result));
+            let _ = tx.send(UpdateEvent::Downloaded(crate::update::download(&release)));
             ctx.request_repaint();
         });
     }
@@ -191,7 +207,7 @@ impl EditorApp {
                         } else {
                             ui.label(
                                 egui::RichText::new(format!(
-                                    "png2svg {} is ready. Your image and settings stay as they are.",
+                                    "png2svg {} is ready. The window will restart after the download.",
                                     version
                                 ))
                                 .size(11.5)

@@ -72,7 +72,7 @@ enum ViewMode {
 /// Result of the background update check, or of an install attempt.
 enum UpdateEvent {
     Checked(Option<crate::update::Release>),
-    Installed(Result<(), String>),
+    Downloaded(Result<Vec<u8>, String>),
 }
 
 /// What the window knows about updates. "Later" only hides the banner for this
@@ -98,11 +98,19 @@ struct BatchUi {
     /// Pictures that already had an SVG and were left alone.
     skipped: usize,
     overwrite: bool,
+    cfg: Config,
+    visible: bool,
     started: std::time::Instant,
     /// The picture being converted right now, on its worker thread.
-    rx: Option<std::sync::mpsc::Receiver<crate::batch::Done>>,
+    rx: Option<std::sync::mpsc::Receiver<Option<crate::batch::Done>>>,
     /// The summary was written to the status line already.
     finished: bool,
+}
+
+impl BatchUi {
+    fn running(&self) -> bool {
+        self.next < self.jobs.len() || self.rx.is_some()
+    }
 }
 
 /// Everything one full build produces.

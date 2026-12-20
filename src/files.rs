@@ -5,7 +5,7 @@
 //! star to the program, so png2svg has to do it, or the most obvious batch
 //! command fails on the one system the window runs on.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::cli::Config;
@@ -136,9 +136,11 @@ pub fn output_for(input: &Path, cfg: &Config) -> PathBuf {
             let below = cfg
                 .roots
                 .iter()
-                .filter(|r| !r.as_os_str().is_empty())
-                .find_map(|r| input.strip_prefix(r).ok())
-                .filter(|p| p.is_relative())
+                .find_map(|r| input.strip_prefix(r).ok().filter(|p| {
+                    p.is_relative() && p.components().all(|c| {
+                        matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir)
+                    })
+                }))
                 .or_else(|| input.file_name().map(Path::new))
                 .unwrap_or(input);
             dir.join(below)
@@ -170,6 +172,115 @@ pub fn outputs(cfg: &Config) -> Vec<(PathBuf, PathBuf)> {
             (input.clone(), out)
         })
         .collect()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct FileId {
+    volume: u32,
+    high: u32,
+    low: u32,
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn file_id(path: &Path) -> std::io::Result<FileId> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS,
+    };
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    // SAFETY: `file` owns the handle for the duration of the call, and `info`
+    // is a plain C output struct initialized to zero.
+    unsafe {
+        let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
+        if GetFileInformationByHandle(file.as_raw_handle() as isize, &mut info) == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(FileId {
+            volume: info.dwVolumeSerialNumber,
+            high: info.nFileIndexHigh,
+            low: info.nFileIndexLow,
+        })
+    }
+}
+
+#[cfg(not(windows))]
+fn file_id(_path: &Path) -> std::io::Result<FileId> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        "file identity by handle is only supported on Windows",
+    ))
+}
+
+/// Check the whole write plan before starting any worker. Existing hard links
+/// need a file identity in addition to the name used for new destinations.
+pub fn validate_outputs(cfg: &Config, work: &[(PathBuf, PathBuf)]) -> Result<(), String> {
+    let destinations = work.iter().map(|(_, output)| output)
+        .chain(cfg.preview.as_ref())
+        .chain(cfg.compare.as_ref());
+    let mut names = HashMap::new();
+    let mut files = HashMap::new();
+    let mut stdout = false;
+    for (path, output) in cfg.inputs.iter().map(|p| (p, false))
+        .chain(destinations.map(|p| (p, true)))
+    {
+        if is_stdio(path) {
+            if output && std::mem::replace(&mut stdout, true) {
+                return Err("only one result can go to standard output".into());
+            }
+            continue;
+        }
+        let identify_error = |e| format!("cannot identify {}: {e}", path.display());
+        let resolved = resolve_destination(path).map_err(identify_error)?;
+        let key = if cfg!(windows) {
+            resolved.to_string_lossy().to_lowercase().into()
+        } else {
+            resolved.into_os_string()
+        };
+        let identity = match file_id(path) {
+            Ok(id) => Some(id),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(identify_error(e)),
+        };
+        let conflict = names.get(&key)
+            .or_else(|| identity.as_ref().and_then(|id| files.get(id)));
+        if let (true, Some(other)) = (output, conflict) {
+            return Err(format!("output {} refers to the same file as {}", path.display(), other));
+        }
+        names.insert(key, path.display().to_string());
+        if let Some(id) = identity {
+            files.insert(id, path.display().to_string());
+        }
+    }
+    if stdout && (cfg.json || cfg.report) {
+        return Err("a result already goes to standard output; use file paths with --json or --report".into());
+    }
+    Ok(())
+}
+
+fn resolve_destination(path: &Path) -> std::io::Result<PathBuf> {
+    let absolute = std::path::absolute(path)?;
+    let mut existing = absolute.as_path();
+    loop {
+        match std::fs::canonicalize(existing) {
+            Ok(mut resolved) => {
+                let below = absolute.strip_prefix(existing).unwrap();
+                if !below.as_os_str().is_empty() {
+                    resolved.push(below);
+                }
+                return Ok(resolved);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && existing.parent().is_some() => {
+                existing = existing.parent().unwrap();
+            }
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -246,5 +357,26 @@ mod tests {
         cfg.inputs = ["logo.png", "logo.jpg", "LOGO.jpeg"].map(PathBuf::from).to_vec();
         let outs: Vec<String> = outputs(&cfg).iter().map(|(_, o)| o.display().to_string()).collect();
         assert_eq!(outs, ["logo.svg", "logo-jpg.svg", "LOGO-jpeg.svg"]);
+    }
+
+    #[test]
+    fn the_write_plan_rejects_input_links_and_shared_destinations() {
+        let scratch = Scratch::new("collision", &["source.png"]);
+        let source = scratch.0.join("source.png");
+        let link = scratch.0.join("alias.svg");
+        std::fs::hard_link(&source, &link).unwrap();
+        let mut cfg = Config {
+            inputs: vec![source.clone()],
+            output: Some(link),
+            ..Config::default()
+        };
+        assert!(validate_outputs(&cfg, &outputs(&cfg)).unwrap_err().contains("same file"));
+        assert_eq!(std::fs::read(&source).unwrap(), b"x");
+
+        cfg.output = Some(scratch.0.join("new/output.svg"));
+        cfg.preview = Some(scratch.0.join("./new/output.svg"));
+        assert!(validate_outputs(&cfg, &outputs(&cfg)).unwrap_err().contains("same file"));
+        cfg.preview = Some(scratch.0.join("new/preview.png"));
+        assert!(validate_outputs(&cfg, &outputs(&cfg)).is_ok());
     }
 }
