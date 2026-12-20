@@ -36,7 +36,7 @@ const os = require('os');
 
 const { AsyncLocalStorage } = require('async_hooks');
 
-const VERSION = '2.0.2';
+const VERSION = '2.0.3';
 /** Newest first. A client that asks for one of these gets it back. */
 const PROTOCOLS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 /** The first converter whose outlines are measured: fit errors are a fraction of a pixel. */
