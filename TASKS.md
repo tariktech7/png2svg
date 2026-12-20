@@ -17,7 +17,7 @@ Ziel: Beide analysieren getrennt Fehler und Schwachstellen; Claude entscheidet, 
 - [x] Claude geprüft: cargo test 349/349 grün, Release-Build grün, committet. Offen: Store-Manifest-Text (BMP/STL/3MF) und SHA256SUMS im Workflow nicht umgesetzt; Update-Neustart beim nächsten Release real testen.
 
 ### Offen aus früheren Arbeiten
-- [ ] winget: erster Pull Request bei microsoft/winget-pkgs (Manifest 2.0.2 liegt bereit), optional Secret `WINGET_TOKEN`.
+- [x] winget: erster Pull Request gestellt (2.0.3): https://github.com/microsoft/winget-pkgs/pull/512388. Nächster Schritt: Prüfung durch Microsoft abwarten; danach optional Secret `WINGET_TOKEN` für automatische Updates.
 - [ ] Nach Store-Freigabe: Update mit aktueller MSIX einreichen, Screenshot 3 gegen `target/store-shots/png2svg-3-photo.png` tauschen, README auf Store-Download umstellen.
 
 ## Erledigt
