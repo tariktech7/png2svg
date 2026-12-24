@@ -522,15 +522,14 @@ impl EditorApp {
         // its folder.
         let recent: Vec<PathBuf> = self.recent.iter().filter(|p| p.is_file()).take(5).cloned().collect();
         let more = if recent.is_empty() { 0.0 } else { 40.0 + 26.0 * recent.len() as f32 };
-        let card = egui::Rect::from_center_size(full.center(), egui::vec2(480.0, 250.0 + more));
+        let card = egui::Rect::from_center_size(full.center(), egui::vec2(480.0, 262.0 + more));
         let painter = ui.painter();
         painter.rect_filled(card, 18.0, PANEL);
         dashed_frame(painter, card.shrink(10.0), if response.hovered() { ACCENT } else { LINE });
         let mut ui = ui.child_ui(card.shrink(30.0), egui::Layout::top_down(egui::Align::Center));
         let ui = &mut ui;
-        let (mark, _) = ui.allocate_exact_size(egui::vec2(52.0, 52.0), egui::Sense::hover());
-        ui.painter().rect_filled(mark, 14.0, ACCENT);
-        draw_icon(ui.painter(), mark, Icon::Curve, egui::Color32::WHITE);
+        let (mark, _) = ui.allocate_exact_size(egui::vec2(64.0, 64.0), egui::Sense::hover());
+        draw_logo(ui, mark);
         ui.add_space(10.0);
         ui.label(egui::RichText::new("Drop a picture here").size(20.0).color(TEXT));
         ui.label(egui::RichText::new("PNG, JPEG or BMP becomes a clean SVG.").size(13.0).color(DIM));

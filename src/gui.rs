@@ -1660,17 +1660,19 @@ const SECTION_TITLES: [&str; 6] = ["Colours", "Kind of picture", "Shape", "Expor
 
 // -------------------------------------------------------------------- run ----
 
-/// 64 x 64 RGBA pixels, generated from assets/icon.ico. The window passes it to
-/// the taskbar button; the same icon is compiled into the executable, so
+/// The mark of the program, written by tools/make-icon.py. The window passes it
+/// to the taskbar button; the same icon is compiled into the executable, so
 /// Explorer shows it as well.
-const ICON_RGBA: &[u8] = include_bytes!("../assets/icon-64.rgba");
-const ICON_SIDE: usize = 64;
+const LOGO: &[u8] = include_bytes!("../assets/icon-256.png");
+/// The same without the loose pixels, for the title bar.
+const LOGO_SMALL: &[u8] = include_bytes!("../assets/icon-small.png");
 
 fn window_icon() -> egui::IconData {
+    let logo = crate::decode::decode_image(LOGO).unwrap_or(Image { width: 0, height: 0, pixels: Vec::new() });
     egui::IconData {
-        rgba: ICON_RGBA.to_vec(),
-        width: ICON_SIDE as u32,
-        height: ICON_SIDE as u32,
+        rgba: logo.pixels.iter().flat_map(|p| [p.r, p.g, p.b, p.a]).collect(),
+        width: logo.width as u32,
+        height: logo.height as u32,
     }
 }
 

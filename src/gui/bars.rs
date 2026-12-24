@@ -21,8 +21,7 @@ impl EditorApp {
             let bar = ui.max_rect();
             ui.horizontal_centered(|ui| {
                 let (mark, _) = ui.allocate_exact_size(egui::vec2(26.0, 26.0), egui::Sense::hover());
-                ui.painter().rect_filled(mark, 7.0, ACCENT);
-                draw_icon(ui.painter(), mark, Icon::Curve, egui::Color32::WHITE);
+                draw_logo(ui, mark);
                 ui.add_space(6.0);
                 ui.scope(|ui| {
                     flat_menu_style(ui);

@@ -7,8 +7,6 @@ use crate::image::Rgba;
 /// A drawn shape per tool: the default font has no icons.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Icon {
-    /// The mark of the program: a curve with a handle at each end.
-    Curve,
     /// A colour: a drop.
     Drop,
     /// One area: a dashed box.
@@ -61,13 +59,6 @@ pub(super) fn draw_icon(painter: &egui::Painter, rect: egui::Rect, icon: Icon, c
             .collect()
     };
     match icon {
-        Icon::Curve => {
-            let (a, b) = (p(-8.0, 6.0), p(8.0, -6.0));
-            painter.add(egui::Shape::line(curve([a, p(-2.0, 6.0), p(2.0, -6.0), b], 16), stroke));
-            for handle in [a, b] {
-                painter.rect_filled(egui::Rect::from_center_size(handle, egui::vec2(4.0, 4.0)), 1.0, colour);
-            }
-        }
         Icon::Drop => {
             let (tip, low) = (p(0.0, -9.5), p(0.0, 8.5));
             let mut line = curve([tip, p(2.0, -5.0), p(7.5, 0.0), p(6.5, 4.0)], 8);
@@ -90,6 +81,25 @@ pub(super) fn draw_icon(painter: &egui::Painter, rect: egui::Rect, icon: Icon, c
                 painter.rect_filled(egui::Rect::from_center_size(p(x, y), egui::vec2(7.6, 7.6)), 0.0, colour);
             }
         }
+    }
+}
+
+/// The mark of the program, made for exactly the pixels it covers.
+pub(super) fn draw_logo(ui: &egui::Ui, rect: egui::Rect) {
+    let side = ((rect.width() * ui.ctx().pixels_per_point()).round() as usize).max(1);
+    let id = egui::Id::new(("logo", side));
+    let kept = ui.data(|d| d.get_temp::<egui::TextureHandle>(id));
+    let tex = kept.or_else(|| {
+        let logo = crate::decode::decode_image(if side < 64 { LOGO_SMALL } else { LOGO }).ok()?;
+        let view = crate::preview::View { width: side, height: side, scale: side as f64 / logo.width as f64, x: 0.0, y: 0.0 };
+        let image = egui::ColorImage::from_rgba_unmultiplied([side, side], &crate::preview::sample(&logo, &view));
+        let tex = ui.ctx().load_texture("logo", image, egui::TextureOptions::LINEAR);
+        ui.data_mut(|d| d.insert_temp(id, tex.clone()));
+        Some(tex)
+    });
+    if let Some(tex) = tex {
+        let whole = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+        ui.painter().image(tex.id(), rect, whole, egui::Color32::WHITE);
     }
 }
 
