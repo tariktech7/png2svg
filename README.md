@@ -27,15 +27,17 @@ Like it? [Buy me a coffee](https://paypal.me/TarikCiftci)
 
 ## Install
 
-On Windows, run `png2svg-setup.exe` from the link below or `winget install tariktech7.png2svg` (once accepted). See [winget submission and testing](docs/WINGET.md).
+**[Microsoft Store](https://apps.microsoft.com/detail/9PLBSM523LWQ)**: signed by Microsoft, installs without a warning and keeps itself up to date. A new version arrives there a few days after it is out here.
 
-**[`png2svg-setup.exe`](https://github.com/tariktech7/png2svg/releases/latest/download/png2svg-setup.exe)** (recommended): per user, no administrator rights. It installs to `%LOCALAPPDATA%\Programs\png2svg`, adds png2svg to *Open with* for pictures without changing your default program, and uninstalls from *Settings → Apps*. A newer setup run over an older one updates it in place, also while png2svg is open.
+Or run `png2svg-setup.exe` from the link below, or `winget install tariktech7.png2svg` (once accepted). See [winget submission and testing](docs/WINGET.md).
+
+**[`png2svg-setup.exe`](https://github.com/tariktech7/png2svg/releases/latest/download/png2svg-setup.exe)**: per user, no administrator rights. It installs to `%LOCALAPPDATA%\Programs\png2svg`, adds png2svg to *Open with* for pictures without changing your default program, and uninstalls from *Settings → Apps*. A newer setup run over an older one updates it in place, also while png2svg is open.
 
 **[`png2svg-portable.zip`](https://github.com/tariktech7/png2svg/releases/latest/download/png2svg-portable.zip)**: unzip anywhere and start `png2svg.exe`.
 
 The program looks for a newer release once at start (a read of the public release list, nothing is sent) and offers *Install now* or *Later*.
 
-**"Windows protected your PC"?** Until the code signing through SignPath Foundation is in place ([policy](CODE_SIGNING.md)), the downloads here are unsigned, so Windows SmartScreen does not know them and asks first. Click *More info*, then *Run anyway*. Microsoft Defender finds nothing in them; you can check every file against the source, which is all here. The Microsoft Store version (submitted, coming soon) is signed by Microsoft and installs without that question.
+**"Windows protected your PC"?** Until the code signing through SignPath Foundation is in place ([policy](CODE_SIGNING.md)), the downloads here are unsigned, so Windows SmartScreen does not know them and asks first. Click *More info*, then *Run anyway*. Microsoft Defender finds nothing in them; you can check every file against the source, which is all here. The [Microsoft Store version](https://apps.microsoft.com/detail/9PLBSM523LWQ) is signed by Microsoft and installs without that question.
 
 <details>
 <summary>Setup switches for scripts and rollouts</summary>

@@ -30,10 +30,11 @@ Ziel: Beide analysieren getrennt Fehler und Schwachstellen; Claude entscheidet, 
 
 ### Offen aus früheren Arbeiten
 - [x] winget: erster Pull Request gestellt (2.0.3): https://github.com/microsoft/winget-pkgs/pull/512388. Nächster Schritt: Prüfung durch Microsoft abwarten; danach optional Secret `WINGET_TOKEN` für automatische Updates.
-- [ ] Nach Store-Freigabe: Update mit aktueller MSIX einreichen, Screenshot 3 gegen `target/store-shots/png2svg-3-photo.png` tauschen, README auf Store-Download umstellen.
+- [x] 2.0.0 ist im Store freigegeben; README verweist auf den Store. Nächster Schritt: nach der Freigabe prüfen, dass der Store 3.0.0 ausliefert.
+- [ ] winget-Antrag hängt: Microsofts Test meldet, dass die stille Installation nicht durchlief, und Tarik muss die Lizenzvereinbarung (CLA) selbst bestätigen. Nächster Schritt: Ursache suchen, Antrag auf 3.0.0 heben.
 
 ## Erledigt
 - [x] 3.0.0 auf GitHub veröffentlicht (2026-12-24): Lauf grün, Latest mit Setup, Portable-ZIP und exe, Prüfsumme und Version nachgeprüft.
-- [ ] 3.0.0 im Microsoft Store einreichen: Paket liegt in `target/store-3.0.0`. Nächster Schritt: Tarik meldet sich im Partner Center an.
+- [x] 3.0.0 im Microsoft Store eingereicht (2026-12-24): Paket validiert, Texte, fünf neue Bilder und Kacheln mit dem neuen Logo. Nächster Schritt: Zertifizierung abwarten (bis 3 Werktage).
 - [x] 2.0.3 veröffentlicht (2026-12-20): Workflow grün, Latest mit Setup, Portable-ZIP und exe. Nächster Schritt: MSIX 2.0.3 nach Store-Freigabe einreichen.
 - [x] 2.0.2 veröffentlicht (Updater-Fix), winget-Manifest validiert.
