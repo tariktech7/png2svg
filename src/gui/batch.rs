@@ -157,13 +157,14 @@ impl EditorApp {
         let running = b.running();
         let auto = if running { b.cfg.auto } else { self.auto_active() };
         let mut show = None;
+        let mut format = None;
         let folder = b.folder.clone();
         let screen = ctx.screen_rect();
         egui::Window::new("Batch")
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
-            .default_width(520.0)
+            .default_width(480.0)
             .default_pos(egui::pos2(
                 (screen.width() - 540.0) / 2.0,
                 (screen.height() - 420.0) / 2.0,
@@ -174,8 +175,9 @@ impl EditorApp {
                 );
                 ui.label(
                     egui::RichText::new(format!(
-                        "{} picture(s) \u{00b7} each SVG is written next to its image \u{00b7} {}",
+                        "{} picture(s) \u{00b7} each {} is written next to its picture \u{00b7} {}",
                         total,
+                        b.cfg.format.extension().to_uppercase(),
                         if auto {
                             "Auto picks the settings per picture"
                         } else {
@@ -187,10 +189,10 @@ impl EditorApp {
                 );
                 ui.add_space(8.0);
                 ui.add_enabled_ui(!running, |ui| {
-                    ui.checkbox(&mut overwrite, "Replace SVG files that already exist")
-                        .on_hover_text(
-                            "Off: a picture with an SVG is skipped, so nothing is lost by accident",
-                        );
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                    format = panel::format_tiles(ui, b.cfg.format);
+                    ui.checkbox(&mut overwrite, "Replace files that already exist")
+                        .on_hover_text("Off: a picture that has its file already is skipped, so nothing is lost by accident");
                 });
                 ui.add_space(6.0);
                 let share = if total == 0 {
@@ -201,16 +203,13 @@ impl EditorApp {
                 ui.add(
                     egui::ProgressBar::new(share)
                         .desired_width(ui.available_width())
+                        .fill(ACCENT)
                         .text(format!("{} / {}", done, total)),
                 );
                 ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(!running && total > 0, egui::Button::new("Start"))
-                        .on_hover_text("Convert every picture of the list")
-                        .clicked()
-                    {
-                        start = true;
-                    }
+                    let ready = !running && total > 0;
+                    let button = ui.add_enabled_ui(ready, |ui| strong_button(ui, "Start", 90.0)).inner;
+                    start = ready && button.on_hover_text("Convert every picture of the list").clicked();
                     if running {
                         let name = b
                             .jobs
@@ -220,7 +219,7 @@ impl EditorApp {
                             .unwrap_or_default();
                         ui.label(egui::RichText::new(name).size(11.0).color(DIM));
                     } else if let Some(r) = b.results.iter().find(|r| r.ok()) {
-                        if ui.button("Show in folder").clicked() {
+                        if quiet_button(ui, "Show in folder", 0.0).clicked() {
                             show = Some(r.output.clone());
                         }
                     }
@@ -267,6 +266,19 @@ impl EditorApp {
             });
         if let Some(path) = show {
             crate::dialog::reveal(&path);
+        }
+        if let Some(format) = format {
+            // Another format, other file names.
+            self.cfg.format = format;
+            let cfg = self.current_cfg();
+            if let Some(b) = self.batch.as_mut() {
+                let inputs: Vec<PathBuf> = b.jobs.iter().map(|job| job.input.clone()).collect();
+                b.jobs = crate::batch::jobs_for(&inputs, &cfg);
+                b.next = b.jobs.len();
+                b.results.clear();
+                b.skipped = 0;
+                b.cfg = cfg;
+            }
         }
         if let Some(b) = self.batch.as_mut() {
             b.overwrite = overwrite;

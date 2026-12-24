@@ -1,6 +1,7 @@
 //! The column on the right: colours first, then the few settings that matter.
 
 use super::*;
+use crate::image::Rgba;
 
 impl EditorApp {
     pub(super) fn side_panel(&mut self, ctx: &egui::Context) {
@@ -30,6 +31,7 @@ impl EditorApp {
                             self.palette_section(ui);
                             self.kind_section(ui);
                             self.shape_section(ui);
+                            self.make_section(ui);
                             self.export_section(ui);
                             self.print_section(ui);
                             self.check_section(ui);
@@ -67,7 +69,8 @@ impl EditorApp {
         for (title, text) in [
             ("Open a picture", "The settings are picked for it, and the SVG is there right away."),
             ("Tidy the colours", "Click a colour, Ctrl+click more, then merge or remove them."),
-            ("Export", "Ctrl+S writes the SVG next to the picture."),
+            ("Turn it into something", "A sticker with a cut line, a page to paint by numbers, or plain outlines."),
+            ("Export", "Ctrl+S writes the file next to the picture: SVG, PDF, PNG, DXF, EPS or ICO."),
         ] {
             ui.label(egui::RichText::new(title).size(13.0).color(TEXT));
             ui.label(egui::RichText::new(text).size(12.0).color(DIM));
@@ -206,36 +209,170 @@ impl EditorApp {
 
     fn export_section(&mut self, ui: &mut egui::Ui) {
         section(ui, "Export", true, |ui| {
-            stat_row(ui, "File size", &size_text(self.svg.len()), false);
-            stat_row(ui, "Paths", &self.geometry.rings.to_string(), false);
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+            if let Some(format) = format_tiles(ui, self.cfg.format) {
+                self.cfg.format = format;
+            }
+            ui.label(egui::RichText::new(self.cfg.format.purpose()).size(12.0).color(DIM));
+            self.format_options(ui);
+            ui.add_space(2.0);
             let wide = ui.available_width();
             let half = (wide - 6.0) / 2.0;
-            ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-            if strong_button(ui, "Export SVG", wide).on_hover_text("Next to the picture (Ctrl+S)").clicked() {
+            let name = format!("Export {}", self.format_name());
+            if strong_button(ui, &name, wide).on_hover_text("Next to the picture (Ctrl+S)").clicked() {
                 self.quick_export();
             }
             ui.horizontal(|ui| {
-                if quiet_button(ui, "Export as\u{2026}", half).on_hover_text("Ctrl+E").clicked() {
+                if quiet_button(ui, "Export as\u{2026}", half).on_hover_text("Choose the place and the name (Ctrl+E)").clicked() {
                     self.export();
                 }
-                if quiet_button(ui, "Copy SVG", half)
-                    .on_hover_text("As text, for an editor or a web page (Ctrl+Shift+C)")
+                if quiet_button(ui, "Copy", half)
+                    .on_hover_text("As a picture with transparency, for Word, a chat or an image editor (Ctrl+C)")
                     .clicked()
                 {
-                    let ctx = ui.ctx().clone();
-                    self.copy_svg(&ctx);
+                    self.copy_picture();
                 }
             });
-            ui.add_space(2.0);
-            let items = [
-                ("Readable", "Plain numbers, easy to edit by hand"),
-                ("Small", "Short relative numbers"),
-                ("Smallest", "Every shorthand there is. Looks the same."),
-            ];
-            if let Some(pick) = segmented(ui, &items, self.cfg.optimize as usize) {
-                self.cfg.optimize = pick as u8;
-                self.trace_cfg.optimize = self.cfg.optimize;
+            if quiet_button(ui, "Copy SVG", wide)
+                .on_hover_text("For Figma, Inkscape, an editor or a web page (Ctrl+Shift+C)")
+                .clicked()
+            {
+                let ctx = ui.ctx().clone();
+                self.copy_svg(&ctx);
+            }
+        });
+    }
+
+    /// What there is to say about the chosen format: its size, mostly.
+    fn format_options(&mut self, ui: &mut egui::Ui) {
+        use crate::export::Format;
+        let frame = self.art.frame;
+        match self.cfg.format {
+            Format::Svg => {
+                let items = [
+                    ("Readable", "Plain numbers, easy to edit by hand"),
+                    ("Small", "Short relative numbers"),
+                    ("Smallest", "Every shorthand there is. Looks the same."),
+                ];
+                if let Some(pick) = segmented(ui, &items, self.cfg.optimize as usize) {
+                    self.cfg.optimize = pick as u8;
+                    self.trace_cfg.optimize = self.cfg.optimize;
+                    self.render();
+                }
+                stat_row(ui, "File size", &size_text(self.svg.len()), false);
+                stat_row(ui, "Paths", &self.geometry.rings.to_string(), false);
+            }
+            Format::Png => {
+                let long = frame.width.max(frame.height).max(1) as f64;
+                let now = crate::export::png_scale(&self.art, &self.export_cfg());
+                let mut side = (long * now).round();
+                let hint = "The picture is drawn anew in this size, so it stays sharp";
+                if slider_row(ui, "Longer side", hint, &mut side, 16.0, 8192.0, 0, " px") {
+                    self.cfg.png_size = side.round() as usize;
+                }
+                ui.horizontal(|ui| {
+                    let quarter = (ui.available_width() - 18.0) / 4.0;
+                    for (name, size) in [("1:1", 0), ("1K", 1024), ("2K", 2048), ("4K", 4096)] {
+                        if choice(ui, name, self.cfg.png_size == size, quarter).clicked() {
+                            self.cfg.png_size = size;
+                        }
+                    }
+                });
+                let now = crate::export::png_scale(&self.art, &self.export_cfg());
+                let side = |n: usize| (n as f64 * now).round().max(1.0);
+                stat_row(ui, "Pixels", &format!("{} x {}", side(frame.width), side(frame.height)), false);
+            }
+            Format::Ico => stat_row(ui, "Sizes", "16, 24, 32, 48, 64, 128, 256", false),
+            _ => {
+                let mm = crate::export::mm_per_px(&self.art, &self.export_cfg());
+                let mut width = frame.width as f64 * mm;
+                if slider_row(ui, "Width", "How wide it is in the real world", &mut width, 5.0, 1000.0, 1, " mm") {
+                    self.cfg.width_mm = Some(width.max(0.1));
+                }
+                let height = width * frame.height as f64 / frame.width.max(1) as f64;
+                stat_row(ui, "Height", &format!("{height:.1} mm"), false);
+                if self.cfg.width_mm.is_some() && link(ui, "Back to the size of the picture").clicked() {
+                    self.cfg.width_mm = None;
+                }
+            }
+        }
+    }
+
+    /// The picture itself, or something made from it.
+    fn make_section(&mut self, ui: &mut egui::Ui) {
+        use crate::art::Make;
+        section(ui, "Turn it into", true, |ui| {
+            let before = self.cfg.art;
+            let art = &mut self.cfg.art;
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+            let half = (ui.available_width() - 6.0) / 2.0;
+            egui::Grid::new("makes").spacing([6.0, 6.0]).min_col_width(half).show(ui, |ui| {
+                for (i, (make, name, hint)) in [
+                    (Make::Picture, "Picture", "The picture as it is"),
+                    (Make::Sticker, "Sticker", "A border around it and a line for the cutting plotter"),
+                    (Make::Numbers, "Paint by numbers", "Numbered areas and the colours that go into them"),
+                    (Make::Outlines, "Outlines", "Only the lines, to colour in or to engrave"),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    if choice(ui, name, art.make == make, half).on_hover_text(hint).clicked() {
+                        art.make = make;
+                    }
+                    if i % 2 == 1 {
+                        ui.end_row();
+                    }
+                }
+            });
+            let mut clear = false;
+            match art.make {
+                Make::Picture => {}
+                Make::Sticker => {
+                    slider_row(ui, "Border", "In percent of the longer side", &mut art.border, 0.0, 15.0, 1, " %");
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut art.cut_line, egui::RichText::new("Cut line").size(12.5)).on_hover_text(
+                            "A magenta line named CutContour, the way print shops and cutting programs look for it. \
+                             Not in a PNG or ICO.",
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let c = art.border_color;
+                            let mut rgb = [c.r, c.g, c.b];
+                            if ui.color_edit_button_srgb(&mut rgb).on_hover_text("The colour of the border").changed() {
+                                art.border_color = Rgba::new(rgb[0], rgb[1], rgb[2], 255);
+                            }
+                            ui.label(egui::RichText::new("Border colour").size(12.5).color(TEXT));
+                        });
+                    });
+                    let ed = self.editor.as_ref().map_or(0, |e| e.width * e.height);
+                    if self.swatches().list.iter().map(|s| s.1).sum::<usize>() == ed {
+                        let text = "The border follows what is not transparent, and nothing is yet.";
+                        ui.label(egui::RichText::new(text).size(12.0).color(WARN));
+                        clear = quiet_button(ui, "Remove the background", ui.available_width()).clicked();
+                    }
+                }
+                Make::Numbers => {
+                    let mut detail = art.detail as f64;
+                    let hint = "Left: few large areas. Right: many small ones.";
+                    if slider_row(ui, "Detail", hint, &mut detail, 1.0, 5.0, 0, "") {
+                        art.detail = detail.round().clamp(1.0, 5.0) as u8;
+                    }
+                    let mut paints = art.paints as f64;
+                    let hint = "The most colours to paint with. Those that look alike become one.";
+                    if slider_row(ui, "Colours to paint", hint, &mut paints, 2.0, 64.0, 0, "") {
+                        art.paints = paints.round().clamp(2.0, 64.0) as u8;
+                    }
+                }
+                Make::Outlines => {
+                    let text = "Every border once, so a laser goes over it only one time.";
+                    ui.label(egui::RichText::new(text).size(12.0).color(DIM));
+                }
+            }
+            if self.cfg.art != before {
+                self.trace_cfg.art = self.cfg.art;
                 self.render();
+            }
+            if clear {
+                self.remove_background();
             }
         });
     }
@@ -278,14 +415,14 @@ impl EditorApp {
                     self.open_preview();
                 }
                 if quiet_button(ui, "Export STL\u{2026}", half).on_hover_text("One colour, any slicer").clicked() {
-                    self.export_stl();
+                    self.export_solid(false);
                 }
             });
             if quiet_button(ui, "Export 3MF with colours\u{2026}", wide)
                 .on_hover_text("One part per colour: the slicer knows the colours")
                 .clicked()
             {
-                self.export_3mf();
+                self.export_solid(true);
             }
         });
     }
@@ -332,6 +469,25 @@ impl EditorApp {
             });
         });
     }
+}
+
+/// The formats a page can have, as tiles. Returns the one that was picked.
+pub(super) fn format_tiles(ui: &mut egui::Ui, now: crate::export::Format) -> Option<crate::export::Format> {
+    use crate::export::Format;
+    let mut picked = None;
+    let third = (ui.available_width() - 12.0) / 3.0;
+    egui::Grid::new("formats").spacing([6.0, 6.0]).min_col_width(third).show(ui, |ui| {
+        for (i, f) in [Format::Svg, Format::Pdf, Format::Png, Format::Dxf, Format::Eps, Format::Ico].into_iter().enumerate() {
+            let name = f.extension().to_uppercase();
+            if choice(ui, &name, f == now, third).on_hover_text(f.purpose()).clicked() && f != now {
+                picked = Some(f);
+            }
+            if i == 2 {
+                ui.end_row();
+            }
+        }
+    });
+    picked
 }
 
 pub(super) fn size_text(bytes: usize) -> String {

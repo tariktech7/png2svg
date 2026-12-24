@@ -3,13 +3,10 @@
 use super::*;
 use crate::export::Format;
 
-/// Long enough on a thread of its own to say so.
-const QUIET_BYTES: usize = 4 << 20;
-
 impl EditorApp {
     /// The settings a file is written with: those of the trace, and what the
     /// window says about the file.
-    fn export_cfg(&self) -> Config {
+    pub(super) fn export_cfg(&self) -> Config {
         Config {
             format: self.cfg.format,
             png_size: self.cfg.png_size,
@@ -73,27 +70,49 @@ impl EditorApp {
         self.write_file(path);
     }
 
-    /// Write on a worker thread: a poster takes seconds.
-    pub(super) fn write_file(&mut self, path: PathBuf) {
+    fn write_file(&mut self, path: PathBuf) {
         self.finish_drawing();
         let (art, cfg) = (self.art.clone(), self.export_cfg());
         let svg = (cfg.format == Format::Svg).then(|| self.svg.clone());
         let title = self.document_name();
-        let (tx, rx) = std::sync::mpsc::channel();
-        let shown = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        self.note(format!("Writing {shown}\u{2026}"));
-        std::thread::spawn(move || {
+        self.write_with(path, move || {
             let bytes = match svg {
                 Some(svg) => svg.into_bytes(),
                 None => crate::export::write(&art, cfg.format, &cfg, &title),
             };
-            let done = std::fs::write(&path, bytes).map_err(|e| format!("Cannot write {}: {}", path.display(), e));
-            let _ = tx.send(done.map(|()| path));
+            let size = panel::size_text(bytes.len());
+            Ok((bytes, size))
+        });
+    }
+
+    /// Make a file and write it on a worker thread: a poster takes seconds.
+    /// The work returns the bytes and what there is to say about them.
+    pub(super) fn write_with(
+        &mut self,
+        path: PathBuf,
+        work: impl FnOnce() -> Result<(Vec<u8>, String), String> + Send + 'static,
+    ) {
+        self.finish_writing();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.note(format!("Writing {}\u{2026}", path.file_name().unwrap_or_default().to_string_lossy()));
+        std::thread::spawn(move || {
+            let done = work().and_then(|(bytes, note)| {
+                std::fs::write(&path, bytes).map_err(|e| format!("Cannot write {}: {}", path.display(), e))?;
+                Ok((path, note))
+            });
+            let _ = tx.send(done);
         });
         self.writing = Some(rx);
         // A small file is there before the next frame.
         let wait = if cfg!(test) { 60_000 } else { 40 };
         self.collect_writing(std::time::Duration::from_millis(wait));
+    }
+
+    /// Nothing may end while a file is half written.
+    pub(super) fn finish_writing(&mut self) {
+        while self.writing.is_some() {
+            self.collect_writing(std::time::Duration::from_millis(200));
+        }
     }
 
     pub(super) fn poll_writing(&mut self, ctx: &egui::Context) {
@@ -107,8 +126,8 @@ impl EditorApp {
         use std::sync::mpsc::RecvTimeoutError;
         let Some(rx) = &self.writing else { return };
         match rx.recv_timeout(wait) {
-            Ok(Ok(path)) => {
-                self.note(format!("Wrote {}", path.display()));
+            Ok(Ok((path, note))) => {
+                self.note(format!("Wrote {} \u{00b7} {note}", path.display()));
                 if !self.written.contains(&path) {
                     self.written.push(path.clone());
                 }

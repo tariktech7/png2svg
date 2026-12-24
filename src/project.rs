@@ -27,8 +27,10 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use crate::art::Make;
 use crate::cli::{Config, FitMode};
 use crate::editor::Origin;
+use crate::export::Format;
 use crate::image::Rgba;
 use crate::preset::PresetKind;
 use crate::quantize::Mode;
@@ -36,9 +38,10 @@ use crate::quantize::Mode;
 const MAGIC: &[u8; 4] = b"PSPJ";
 /// 2 added the seam cover and the simplify tolerance to the settings block,
 /// 3 added the gradient switch, 4 measures the curve error against the real
-/// border, 5 keeps what the picture was before the edits. Older files still
-/// load, with the values they do not have at their defaults.
-const VERSION: u16 = 5;
+/// border, 5 keeps what the picture was before the edits, 6 adds what is made
+/// of it and the format it is exported in. Older files still load, with the
+/// values they do not have at their defaults.
+const VERSION: u16 = 6;
 
 /// One saved session.
 #[derive(Clone)]
@@ -279,6 +282,15 @@ fn write_settings(out: &mut Vec<u8>, cfg: &Config, upscale: u32, denoise: f64) {
     out.extend_from_slice(&cfg.seam_cover.to_le_bytes());
     out.extend_from_slice(&0f64.to_le_bytes()); // a setting of the old tracer
     out.push(if cfg.gradients { 1 } else { 0 });
+    let place = |found: Option<usize>| found.unwrap_or(0) as u8;
+    out.push(place(Format::ALL.iter().position(|f| *f == cfg.format)));
+    out.extend_from_slice(&(cfg.png_size as u32).to_le_bytes());
+    out.extend_from_slice(&cfg.width_mm.unwrap_or(0.0).to_le_bytes());
+    let art = &cfg.art;
+    out.push(place(Make::ALL.iter().position(|m| *m == art.make)));
+    out.extend_from_slice(&art.border.to_le_bytes());
+    let c = art.border_color;
+    out.extend_from_slice(&[c.r, c.g, c.b, c.a, art.cut_line as u8, art.detail, art.paints]);
 }
 
 fn read_settings(r: &mut Reader<'_>, version: u16) -> Result<(Config, u32, f64), String> {
@@ -324,6 +336,19 @@ fn read_settings(r: &mut Reader<'_>, version: u16) -> Result<(Config, u32, f64),
         (0.0, 0.0)
     };
     let gradients = if version >= 3 { r.u8()? != 0 } else { false };
+    let mut made = Config::default();
+    if version >= 6 {
+        made.format = Format::ALL.get(r.u8()? as usize).copied().unwrap_or_default();
+        made.png_size = (r.u32()? as usize).min(crate::export::MAX_SIDE);
+        made.width_mm = Some(r.f64()?).filter(|w| (0.1..=10_000.0).contains(w));
+        made.art.make = Make::ALL.get(r.u8()? as usize).copied().unwrap_or_default();
+        made.art.border = Some(r.f64()?).filter(|b| (0.0..=50.0).contains(b)).unwrap_or(made.art.border);
+        let c = r.take(4)?;
+        made.art.border_color = Rgba::new(c[0], c[1], c[2], c[3]);
+        made.art.cut_line = r.u8()? != 0;
+        made.art.detail = r.u8()?.clamp(1, 5);
+        made.art.paints = r.u8()?.clamp(2, 64);
+    }
 
     if !corner_deg.is_finite() || !(0.0..=180.0).contains(&corner_deg) {
         return Err("invalid corner angle in the project".to_string());
@@ -344,7 +369,7 @@ fn read_settings(r: &mut Reader<'_>, version: u16) -> Result<(Config, u32, f64),
         return Err("invalid denoise value in the project".to_string());
     }
 
-    let mut cfg = Config::default();
+    let mut cfg = made;
     cfg.corner_deg = corner_deg;
     // Up to version 3 this was the distance to a pixel staircase, ten times the
     // numbers of today.
@@ -468,6 +493,15 @@ mod tests {
         cfg.corner_deg = 80.0;
         cfg.seam_cover = 0.4;
         cfg.gradients = true;
+        cfg.format = Format::Dxf;
+        cfg.png_size = 4000;
+        cfg.width_mm = Some(85.5);
+        cfg.art.make = Make::Sticker;
+        cfg.art.border = 7.5;
+        cfg.art.border_color = Rgba::new(1, 2, 3, 255);
+        cfg.art.cut_line = false;
+        cfg.art.detail = 5;
+        cfg.art.paints = 12;
         cfg.fit = FitMode::Polygon;
         cfg.palette = vec![Rgba { r: 9, g: 8, b: 7, a: 255 }];
         cfg.preset = Some(PresetKind::Logo);
@@ -506,6 +540,8 @@ mod tests {
         assert!((back.denoise - 0.75).abs() < 1e-9);
         assert!((back.cfg.seam_cover - 0.4).abs() < 1e-9);
         assert!(back.cfg.gradients, "the gradient switch survives");
+        assert_eq!((back.cfg.format, back.cfg.png_size, back.cfg.width_mm), (Format::Dxf, 4000, Some(85.5)));
+        assert_eq!(back.cfg.art, p.cfg.art);
     }
 
     /// What was there before the edits comes back as well: the borders are

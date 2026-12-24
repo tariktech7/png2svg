@@ -7,6 +7,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::export::Format;
+
 /// The smallest window the app runs in, in points.
 pub const MIN_WIDTH: f32 = 800.0;
 pub const MIN_HEIGHT: f32 = 560.0;
@@ -37,6 +39,8 @@ pub struct WindowState {
     pub closed_sections: Vec<String>,
     /// The files opened last, newest first.
     pub recent: Vec<PathBuf>,
+    /// The format the last export was written in.
+    pub format: Format,
 }
 
 /// How many files the window remembers.
@@ -53,6 +57,7 @@ impl Default for WindowState {
             panel_width: START_PANEL_WIDTH,
             closed_sections: Vec::new(),
             recent: Vec::new(),
+            format: Format::Svg,
         }
     }
 }
@@ -106,6 +111,9 @@ impl WindowState {
                         }
                     }
                 }
+                "format" => {
+                    state.format = Format::from_name(value).filter(|f| !f.is_solid()).unwrap_or_default();
+                }
                 "closed" => {
                     state.closed_sections = value
                         .split(',')
@@ -145,6 +153,7 @@ impl WindowState {
             ));
         }
         text.push_str(&format!("maximized={}\n", if self.maximized { 1 } else { 0 }));
+        text.push_str(&format!("format={}\n", self.format.extension()));
         text.push_str(&format!(
             "panel={}\n",
             self.panel_width.clamp(MIN_PANEL_WIDTH, MAX_PANEL_WIDTH).round() as i64
@@ -238,6 +247,7 @@ mod tests {
             panel_width: 402.0,
             closed_sections: vec!["Quality".to_string(), "3D print".to_string()],
             recent: vec![PathBuf::from("C:\\art #2\\logo.png"), PathBuf::from("b.jpg")],
+            format: Format::Pdf,
         };
         assert_eq!(WindowState::parse(&state.to_text()), state);
     }
@@ -319,6 +329,7 @@ mod tests {
             panel_width: 320.0,
             closed_sections: vec!["Palette".to_string()],
             recent: Vec::new(),
+            format: Format::Svg,
         };
         save_at(&file, &state).unwrap();
         assert_eq!(load_at(&file), state);

@@ -192,7 +192,7 @@ fn a_loaded_picture_paints_both_halves() {
     assert!(app.svg.starts_with("<?xml"), "the SVG is written");
     let texts = frame_texts(&mut app, &ctx, Vec::new());
     assert!(texts.iter().any(|t| t.contains("Original")), "{texts:?}");
-    assert!(texts.iter().any(|t| t == "SVG"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "Result"), "{texts:?}");
 }
 
 /// The batch window runs real files, one per frame, and says what happened.
@@ -445,51 +445,6 @@ fn a_double_click_on_the_panel_edge_restores_the_start_width() {
     );
 }
 
-/// A moved point must rebuild the model, even when the number of areas
-/// stays the same: the old key counted only layers and rings, so the
-/// preview could keep an older shape.
-#[test]
-fn the_preview_key_follows_a_moved_point() {
-    let bytes = std::fs::read("testdata/logo.png").expect("testdata/logo.png");
-    let img = crate::decode::decode_image(&bytes).expect("decode");
-    let mut app = EditorApp::blank(&egui::Context::default());
-    app.apply_built(built(&img, 1));
-    let before = app.preview_mesh_key();
-    let areas: usize = app.layers.iter().map(|l| l.rings.len()).sum();
-
-    // One point of the first area moves by half a pixel; nothing else does.
-    let nudge = |app: &mut EditorApp, by: f64| {
-        let layer = Arc::make_mut(&mut app.layers).first_mut().expect("a layer");
-        match layer.rings.first_mut().expect("a ring") {
-            crate::svg::Ring::Polygon(points) => points[0].0 += by,
-            crate::svg::Ring::Cubic(curves) => curves[0][0].x += by,
-        }
-    };
-    nudge(&mut app, 0.5);
-    assert_eq!(
-        app.layers.iter().map(|l| l.rings.len()).sum::<usize>(),
-        areas,
-        "the count stays the same, only the shape changed"
-    );
-    assert_ne!(
-        app.preview_mesh_key(),
-        before,
-        "a moved point must give a new key"
-    );
-
-    // Moving it back gives the first key again.
-    nudge(&mut app, -0.5);
-    assert_eq!(app.preview_mesh_key(), before);
-
-    // A new colour on one area changes the model too.
-    Arc::make_mut(&mut app.layers)[0].color = crate::image::Rgba::new(1, 2, 3, 255);
-    assert_ne!(
-        app.preview_mesh_key(),
-        before,
-        "a new colour rebuilds the model"
-    );
-}
-
 /// The open preview follows the shape while the user works on it: one
 /// point moves, the next frame shows the new model.
 #[test]
@@ -683,7 +638,7 @@ fn a_loaded_picture_becomes_one_stl_object() {
     let dir = std::env::temp_dir().join(format!("png2svg-gui-stl-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("logo.stl");
-    crate::stl::write(&path, &tris).unwrap();
+    std::fs::write(&path, crate::stl::encode(&tris)).unwrap();
     let len = std::fs::metadata(&path).unwrap().len() as usize;
     assert_eq!(len, 84 + tris.len() * 50, "a binary STL: header, count, faces");
     let _ = std::fs::remove_dir_all(&dir);
@@ -728,6 +683,7 @@ fn a_maximized_close_keeps_the_shape_the_user_chose() {
         panel_width: crate::window::START_PANEL_WIDTH,
         closed_sections: vec!["Shape".to_string()],
         recent: Vec::new(),
+        format: crate::export::Format::Png,
     };
     let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1920.0, 1040.0));
     let state = window_state(Some(screen), Some(screen), Some(true), previous);
@@ -1126,4 +1082,38 @@ fn a_saved_session_comes_back_as_it_was() {
     let mut again = EditorApp::blank(&egui::Context::default());
     again.apply_project(crate::project::Project::decode(&bytes).unwrap());
     assert_eq!(again.svg, app.svg);
+}
+
+/// A sticker in the window is a sticker in every file, and the 3D print stays
+/// what it was.
+#[test]
+fn a_sticker_is_shown_and_written() {
+    let bytes = std::fs::read("testdata/logo.png").expect("testdata/logo.png");
+    let img = crate::decode::decode_image(&bytes).expect("decode");
+    let dir = std::env::temp_dir().join(format!("png2svg-sticker-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut app = EditorApp::blank(&egui::Context::default());
+    app.apply_built(built(&img, 1));
+    app.input = Some(dir.join("logo.png"));
+    let plain = app.svg.clone();
+    app.remove_background();
+    app.cfg.art.make = crate::art::Make::Sticker;
+    app.trace_cfg.art = app.cfg.art;
+    app.render();
+    assert!(app.svg.contains("CutContour"), "the line to cut along");
+    assert_eq!((app.art.ground, app.art.layers.len()), (1, app.layers.len() + 1));
+    app.cfg.format = crate::export::Format::Png;
+    app.quick_export();
+    // Not over the picture it came from.
+    let png = std::fs::read(dir.join("logo-new.png")).unwrap();
+    let made = crate::decode::decode_image(&png).unwrap();
+    assert_eq!((made.width, made.height), (app.art.frame.width, app.art.frame.height));
+
+    // Back to the picture, with its background.
+    app.cfg.art.make = crate::art::Make::Picture;
+    app.trace_cfg.art = app.cfg.art;
+    app.undo();
+    app.render();
+    assert_eq!(app.svg, plain);
+    let _ = std::fs::remove_dir_all(&dir);
 }

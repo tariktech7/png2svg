@@ -69,7 +69,7 @@ impl Format {
             Format::Pdf => "For print shops. Keeps curves and gradients",
             Format::Eps => "For stock sites and older print software",
             Format::Dxf => "For laser cutters, CNC, CAD and Silhouette Studio",
-            Format::Png => "A picture in any size, with transparency",
+            Format::Png => "A picture in any size, always sharp",
             Format::Ico => "A Windows icon or favicon with seven sizes",
             Format::Stl => "A solid for the 3D printer",
             Format::Mf3 => "A solid for the 3D printer, with its colours",
@@ -214,6 +214,8 @@ fn png(art: &Art, cfg: &Config) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::image::Rgba;
+    use crate::svg::Ring;
 
     #[test]
     fn a_file_name_names_its_format() {
@@ -222,5 +224,92 @@ mod tests {
         }
         assert_eq!(Format::of_path(std::path::Path::new("logo")), None);
         assert_eq!(Format::of_path(std::path::Path::new("logo.txt")), None);
+    }
+    /// A red square with a cut line around it.
+    fn page() -> Art {
+        let ring = |a: f64, b: f64| Ring::Polygon(vec![(a, a), (b, a), (b, b), (a, b)]);
+        let layer = Layer {
+            color: Rgba::new(255, 0, 0, 255),
+            rings: vec![ring(10.0, 90.0)],
+            seams: Vec::new(),
+            buried: Vec::new(),
+            shades: Vec::new(),
+        };
+        let mut art = Art::plain(Arc::new(vec![layer]), 100, 100);
+        art.lines.push(crate::art::Line {
+            path: ring(5.0, 95.0),
+            closed: true,
+            width: 0.5,
+            color: crate::art::CUT,
+            cut: true,
+        });
+        art
+    }
+
+    fn cfg(format: Format) -> Config {
+        Config { format, width_mm: Some(50.0), ..Config::default() }
+    }
+
+    #[test]
+    fn a_pdf_finds_its_own_parts() {
+        let bytes = write(&page(), Format::Pdf, &cfg(Format::Pdf), "a (b) \u{e4}");
+        assert!(bytes.starts_with(b"%PDF-1.") && bytes.ends_with(b"%%EOF\n"));
+        // One byte, one character, or the offsets would not fit.
+        let text: String = bytes.iter().map(|&b| if b < 128 { b as char } else { '?' }).collect();
+        let at = |s: &str| text.rfind(s).unwrap_or_else(|| panic!("no {s}"));
+        let start: usize = text[at("startxref") + 9..].split_whitespace().next().unwrap().parse().unwrap();
+        assert!(text[start..].starts_with("xref"));
+        let table: Vec<&str> = text[start..].lines().skip(3).take_while(|l| l.ends_with("n ")).collect();
+        assert!(table.len() >= 4);
+        for (i, line) in table.iter().enumerate() {
+            let offset: usize = line[..10].parse().unwrap();
+            assert!(text[offset..].starts_with(&format!("{} 0 obj", i + 1)), "object {}", i + 1);
+        }
+        assert!(text.contains("CutContour"), "print shops look for that name");
+        // 50 mm are 141.732 points.
+        assert!(text.contains("/MediaBox [0 0 141.732 141.732]"), "{}", &text[..600.min(text.len())]);
+    }
+
+    #[test]
+    fn an_eps_says_how_big_it_is() {
+        let text = String::from_utf8(write(&page(), Format::Eps, &cfg(Format::Eps), "x")).unwrap();
+        assert!(text.starts_with("%!PS-Adobe-3.0 EPSF-3.0\n"));
+        assert!(text.contains("%%BoundingBox: 0 0 142 142\n"));
+        assert!(text.trim_end().ends_with("%%EOF"));
+    }
+
+    #[test]
+    fn a_dxf_holds_the_cut_line_in_its_own_layer() {
+        let text = String::from_utf8(write(&page(), Format::Dxf, &cfg(Format::Dxf), "x")).unwrap();
+        let lines: Vec<&str> = text.lines().map(str::trim).collect();
+        assert_eq!(lines.len() % 2, 0, "codes and values take turns");
+        assert_eq!(lines[lines.len() - 1], "EOF");
+        assert!(lines.contains(&"CUT"));
+    }
+
+    #[test]
+    fn a_png_has_the_size_that_was_asked_for() {
+        let mut cfg = cfg(Format::Png);
+        cfg.png_size = 250;
+        let img = crate::decode::decode_image(&write(&page(), Format::Png, &cfg, "x")).unwrap();
+        assert_eq!((img.width, img.height), (250, 250));
+        assert_eq!(img.pixels[125 * 250 + 125], Rgba::new(255, 0, 0, 255));
+        assert_eq!(img.pixels[0].a, 0, "nothing is there");
+        assert_eq!(img.pixels[125 * 250 + 12].a, 0, "and a cut line is not printed");
+    }
+
+    #[test]
+    fn an_icon_has_seven_sizes() {
+        let bytes = write(&page(), Format::Ico, &cfg(Format::Ico), "x");
+        assert_eq!(bytes[..6], [0, 0, 1, 0, 7, 0]);
+        let mut end = 6 + 7 * 16;
+        for entry in bytes[6..end].chunks_exact(16) {
+            let word = |i: usize| u32::from_le_bytes(entry[i..i + 4].try_into().unwrap()) as usize;
+            assert_eq!(word(12), end, "the pictures follow each other");
+            end += word(8);
+        }
+        assert_eq!(end, bytes.len());
+        let img = crate::decode::decode_image(&bytes).unwrap();
+        assert_eq!((img.width, img.height), (256, 256));
     }
 }

@@ -23,7 +23,6 @@
 //! Nothing is written when a ring is open or degenerate: a leaking mesh is
 //! worse than a clear error.
 
-use std::path::Path;
 
 use crate::curve::Cubic;
 use crate::svg::{Layer, Ring};
@@ -80,7 +79,7 @@ impl BackSide {
 }
 
 /// Everything the mesh needs. The sizes are already resolved by the caller.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Options {
     /// Printed width of the picture, in millimetres.
     pub width_mm: f64,
@@ -1366,11 +1365,6 @@ pub fn build_coloured_with_base(
     Ok((mesh.tris, colours, report))
 }
 
-/// Write a binary STL. A slicer reads it as one object with several surfaces.
-pub fn write(path: &Path, tris: &[Triangle]) -> std::io::Result<()> {
-    std::fs::write(path, encode(tris))
-}
-
 /// The bytes of a binary STL: an 80-byte header, a count, then 50 bytes per
 /// triangle.
 pub fn encode(tris: &[Triangle]) -> Vec<u8> {
@@ -1763,15 +1757,10 @@ mod tests {
     fn the_written_file_has_a_binary_stl_header() {
         let layers = vec![layer(vec![square(0.0, 0.0, 10.0, 10.0)])];
         let (tris, report) = build(&layers, 10, 10, &opts()).unwrap();
-        let dir = std::env::temp_dir().join(format!("png2svg-stl-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("one.stl");
-        write(&path, &tris).unwrap();
-        let bytes = std::fs::read(&path).unwrap();
+        let bytes = encode(&tris);
         assert_eq!(bytes.len(), 84 + report.triangles * 50);
         let count = u32::from_le_bytes(bytes[80..84].try_into().unwrap()) as usize;
         assert_eq!(count, report.triangles);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

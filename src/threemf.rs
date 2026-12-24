@@ -67,11 +67,6 @@ pub fn encode(parts: &[Part], title: &str) -> Vec<u8> {
     ])
 }
 
-/// Write the package to disk.
-pub fn write(path: &std::path::Path, parts: &[Part], title: &str) -> std::io::Result<()> {
-    std::fs::write(path, encode(parts, title))
-}
-
 /// The model itself: materials, one object per part, and one object that holds
 /// them all, so the print stays a single object on the plate.
 fn model_xml(parts: &[Part], title: &str) -> String {

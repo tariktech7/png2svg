@@ -2,37 +2,26 @@
 
 use super::*;
 
-impl EditorApp {
-    /// Silhouette base for a picture with transparency (removed background),
-    /// matching CLI `main.rs`. `None` keeps the full rectangular plate.
-    fn print_base(&self, ed: &Editor, w: usize, h: usize) -> Option<Vec<Vec<(f64, f64)>>> {
-        ed.labels.iter().any(|&l| l < 0).then(|| {
-            crate::stl::silhouette_rings(&crate::pipeline::silhouette(
-                &ed.labels,
-                &ed.palette,
-                w,
-                h,
-                self.source.as_deref(),
-                &self.trace_cfg,
-            ))
-        })
-    }
+/// A solid: its triangles, a colour for each, and what there is to say.
+pub(super) type Solid = (Vec<crate::stl::Triangle>, Vec<[u8; 3]>, crate::stl::Report);
+pub(super) type Built3d = Result<(Solid, crate::meshcheck::Check), String>;
 
-    /// Write the print as a 3MF: the same solid, one part per colour, so the
-    /// slicer knows which colour goes where without any painting.
-    pub(super) fn export_3mf(&mut self) {
-        self.finish_drawing();
-        let Some(ed) = &self.editor else { return };
-        let (w, h) = (ed.width, ed.height);
-        let stem = self
-            .input
-            .as_ref()
-            .and_then(|p| p.file_stem())
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "png2svg".to_string());
-        let Some(path) = crate::dialog::save_3mf(&format!("{}.3mf", stem)) else {
-            return;
-        };
+/// What a model is built from. Holding on to the layers is what makes comparing
+/// their address enough: nobody can write into them while this is here.
+#[derive(Clone)]
+pub(super) struct Print {
+    layers: Arc<Vec<crate::svg::Layer>>,
+    options: crate::stl::Options,
+}
+
+impl Print {
+    pub(super) fn same(&self, other: &Print) -> bool {
+        Arc::ptr_eq(&self.layers, &other.layers) && self.options == other.options
+    }
+}
+
+impl EditorApp {
+    fn print(&self) -> Print {
         let (width_mm, height_mm) = self.print_size();
         let options = crate::stl::Options {
             width_mm,
@@ -41,99 +30,50 @@ impl EditorApp {
             step_mm: crate::stl::DEFAULT_STEP_MM,
             back: self.stl_back,
         };
-        // A picture with a removed background prints as its own outline.
-        let base = self.print_base(ed, w, h);
-        let outcome = crate::stl::build_coloured_with_base(
-            &self.layers,
-            base.as_deref(),
-            w,
-            h,
-            &options,
-        )
-        .and_then(
-            |(tris, colours, report)| {
-                let parts = crate::threemf::parts_from(&tris, &colours);
-                crate::threemf::write(&path, &parts, &stem)
-                    .map(|_| (report, parts.len()))
-                    .map_err(|e| format!("Cannot write {}: {}", path.display(), e))
-            },
-        );
-        match outcome {
-            Ok((report, parts)) => {
-                let name = path
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned();
-                self.note(format!(
-                    "{} \u{00b7} {:.1} x {:.1} x {:.2} mm \u{00b7} {} parts",
-                    name,
-                    report.width_mm,
-                    report.height_mm,
-                    report.total_mm(),
-                    parts
-                ));
-                self.toast = Some((path.clone(), std::time::Instant::now()));
-            }
-            Err(message) => self.fail(message),
-        }
+        Print { layers: self.layers.clone(), options }
     }
 
-    /// The settings and the picture the printed model is built from, as one
-    /// number: the preview rebuilds only when it changes.
-    pub(super) fn preview_mesh_key(&self) -> u64 {
-        use std::hash::Hash;
-        use std::hash::Hasher;
-        #[inline]
-        fn hash_f64(v: f64, h: &mut impl Hasher) {
-            // The bits, not the value: -0.0 and 0.0 are the same point, but a
-            // changed coordinate must always give another fingerprint.
-            v.to_bits().hash(h);
-        }
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        self.stl_thickness.to_bits().hash(&mut h);
-        self.stl_width.to_bits().hash(&mut h);
-        self.stl_height.to_bits().hash(&mut h);
-        self.stl_keep.hash(&mut h);
-        let (w, hh) = self.print_size();
-        w.to_bits().hash(&mut h);
-        hh.to_bits().hash(&mut h);
-        (self.stl_back as u8).hash(&mut h);
-        self.layers.len().hash(&mut h);
-        for layer in self.layers.iter() {
-            // The colour of a ring is part of the model, and so is every point:
-            // a picture can keep the same number of areas and still move one
-            // point, and the preview must not show the old shape then.
-            layer.color.r.hash(&mut h);
-            layer.color.g.hash(&mut h);
-            layer.color.b.hash(&mut h);
-            layer.color.a.hash(&mut h);
-            layer.shades.len().hash(&mut h);
-            layer.rings.len().hash(&mut h);
-            for ring in &layer.rings {
-                match ring {
-                    crate::svg::Ring::Polygon(points) => {
-                        0u8.hash(&mut h);
-                        points.len().hash(&mut h);
-                        for (x, y) in points {
-                            hash_f64(*x, &mut h);
-                            hash_f64(*y, &mut h);
-                        }
-                    }
-                    crate::svg::Ring::Cubic(curves) => {
-                        1u8.hash(&mut h);
-                        curves.len().hash(&mut h);
-                        for curve in curves {
-                            for point in curve {
-                                hash_f64(point.x, &mut h);
-                                hash_f64(point.y, &mut h);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        h.finish()
+    /// The work of building the solid, for a worker thread. A picture with a
+    /// removed background prints as its own outline, like on the command line.
+    fn solid(&self) -> Option<impl FnOnce() -> Result<Solid, String> + Send + 'static> {
+        let ed = self.editor.as_ref()?;
+        let (w, h) = (ed.width, ed.height);
+        let bare = ed.labels.iter().any(|&l| l < 0);
+        let map = bare.then(|| (ed.labels.clone(), ed.palette.clone(), self.source.clone(), self.trace_cfg.clone()));
+        let print = self.print();
+        Some(move || {
+            let base = map.map(|(labels, palette, source, cfg)| {
+                let rings = crate::pipeline::silhouette(&labels, &palette, w, h, source.as_deref(), &cfg);
+                crate::stl::silhouette_rings(&rings)
+            });
+            crate::stl::build_coloured_with_base(&print.layers, base.as_deref(), w, h, &print.options)
+        })
+    }
+
+    /// Write the print as a 3MF, one part per colour, so the slicer knows which
+    /// colour goes where without any painting, or as an STL of one object.
+    pub(super) fn export_solid(&mut self, colours: bool) {
+        self.finish_drawing();
+        let Some(solid) = self.solid() else { return };
+        let stem = self.input.as_ref().and_then(|p| p.file_stem());
+        let stem = stem.map_or("png2svg".to_string(), |s| s.to_string_lossy().into_owned());
+        let path = if colours {
+            crate::dialog::save_3mf(&format!("{stem}.3mf"))
+        } else {
+            crate::dialog::save_stl(&format!("{stem}.stl"))
+        };
+        let Some(path) = path else { return };
+        self.write_with(path, move || {
+            let (tris, paint, report) = solid()?;
+            let (bytes, count) = if colours {
+                let parts = crate::threemf::parts_from(&tris, &paint);
+                (crate::threemf::encode(&parts, &stem), format!("{} parts", parts.len()))
+            } else {
+                (crate::stl::encode(&tris), format!("{} triangles", tris.len()))
+            };
+            let size = format!("{:.1} x {:.1} x {:.2} mm", report.width_mm, report.height_mm, report.total_mm());
+            Ok((bytes, format!("{size} \u{00b7} {count}")))
+        });
     }
 
     /// Open the preview with the model the panel describes right now.
@@ -145,49 +85,52 @@ impl EditorApp {
             colours: Vec::new(),
             report: crate::stl::Report::default(),
             error: None,
-            mesh_key: 0,
+            print: self.print(),
+            building: None,
             image_key: 0,
             tex: None,
             dragging: false,
             check: crate::meshcheck::Check::default(),
         });
         self.rebuild_preview();
+        self.collect_preview(std::time::Duration::from_millis(if cfg!(test) { 60_000 } else { 60 }));
     }
 
     /// Build the mesh the preview shows. The layers are already in the window,
     /// so this is the same work as the export, without writing a file.
-    pub(super) fn rebuild_preview(&mut self) {
-        let Some(ed) = &self.editor else { return };
-        let (w, h) = (ed.width, ed.height);
-        let (width_mm, height_mm) = self.print_size();
-        let options = crate::stl::Options {
-            width_mm,
-            height_mm,
-            thickness_mm: self.stl_thickness,
-            step_mm: crate::stl::DEFAULT_STEP_MM,
-            back: self.stl_back,
-        };
-        let key = self.preview_mesh_key();
-        let base = self.print_base(ed, w, h);
-        let built = crate::stl::build_coloured_with_base(
-            &self.layers,
-            base.as_deref(),
-            w,
-            h,
-            &options,
-        );
+    fn rebuild_preview(&mut self) {
+        let Some(solid) = self.solid() else { return };
+        let print = self.print();
         let Some(p) = self.preview.as_mut() else { return };
-        p.mesh_key = key;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            // The check runs with the build: it is cheap, and a user who opens
+            // the preview should not have to ask for the facts.
+            let _ = tx.send(solid().map(|s| {
+                let check = crate::meshcheck::check(&s.0);
+                (s, check)
+            }));
+        });
+        p.print = print;
+        p.building = Some(rx);
+    }
+
+    fn collect_preview(&mut self, wait: std::time::Duration) {
+        use std::sync::mpsc::RecvTimeoutError;
+        let Some(p) = self.preview.as_mut() else { return };
+        let Some(rx) = &p.building else { return };
+        let built = match rx.recv_timeout(wait) {
+            Err(RecvTimeoutError::Timeout) => return,
+            Err(RecvTimeoutError::Disconnected) => Err("The model could not be built.".to_string()),
+            Ok(built) => built,
+        };
+        p.building = None;
         p.image_key = 0;
+        p.error = None;
         match built {
-            Ok((tris, colours, report)) => {
-                // The check runs with the build: it is cheap, and a user who
-                // opens the preview should not have to ask for the facts.
-                p.check = crate::meshcheck::check(&tris);
-                p.tris = tris;
-                p.colours = colours;
-                p.report = report;
-                p.error = None;
+            Ok((solid, check)) => {
+                (p.tris, p.colours, p.report) = solid;
+                p.check = check;
             }
             Err(message) => {
                 p.tris.clear();
@@ -212,72 +155,14 @@ impl EditorApp {
         crate::stl::resolve_size(w, h, Some(self.stl_width), None)
     }
 
-    /// Write the traced layers as an STL. The layers are already in the window,
-    /// so this needs no second trace.
-    pub(super) fn export_stl(&mut self) {
-        self.finish_drawing();
-        let Some(ed) = &self.editor else { return };
-        let (w, h) = (ed.width, ed.height);
-        let stem = self
-            .input
-            .as_ref()
-            .and_then(|p| p.file_stem())
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "png2svg".to_string());
-        let Some(path) = crate::dialog::save_stl(&format!("{}.stl", stem)) else {
-            return;
-        };
-        let (width_mm, height_mm) = self.print_size();
-        let options = crate::stl::Options {
-            width_mm,
-            height_mm,
-            thickness_mm: self.stl_thickness,
-            step_mm: crate::stl::DEFAULT_STEP_MM,
-            back: self.stl_back,
-        };
-        let base = self.print_base(ed, w, h);
-        let outcome = crate::stl::build_coloured_with_base(
-            &self.layers,
-            base.as_deref(),
-            w,
-            h,
-            &options,
-        )
-        .and_then(|(tris, _colours, report)| {
-            crate::stl::write(&path, &tris)
-                .map(|_| report)
-                .map_err(|e| format!("Cannot write {}: {}", path.display(), e))
-        });
-        match outcome {
-            Ok(report) => {
-                let name = path
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned();
-                self.note(format!(
-                    "{} \u{00b7} {:.1} x {:.1} x {:.2} mm \u{00b7} {} triangles",
-                    name,
-                    report.width_mm,
-                    report.height_mm,
-                    report.total_mm(),
-                    report.triangles
-                ));
-                self.toast = Some((path.clone(), std::time::Instant::now()));
-            }
-            Err(message) => self.fail(message),
-        }
-    }
-
     /// The print in a 3D space: drag to turn it, scroll to zoom.
     pub(super) fn preview_window(&mut self, ctx: &egui::Context) {
-        if self.preview.is_none() {
-            return;
-        }
+        let Some(p) = &self.preview else { return };
         // The panel may have changed since the window opened.
-        if self.preview.as_ref().map(|p| p.mesh_key) != Some(self.preview_mesh_key()) {
+        if p.building.is_none() && !p.print.same(&self.print()) {
             self.rebuild_preview();
         }
+        self.collect_preview(std::time::Duration::from_millis(if cfg!(test) { 60_000 } else { 0 }));
         let Some(p) = self.preview.as_mut() else { return };
         let mut open = true;
         let mut reset = false;
@@ -324,7 +209,14 @@ impl EditorApp {
                         }
                     });
                 });
+                if p.building.is_some() {
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(60));
+                }
                 if p.error.is_some() {
+                    return;
+                }
+                if p.tris.is_empty() {
+                    ui.centered_and_justified(|ui| ui.spinner());
                     return;
                 }
                 ui.add_space(4.0);

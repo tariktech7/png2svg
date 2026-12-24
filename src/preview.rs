@@ -51,7 +51,11 @@ pub fn draw(layers: &[Layer], view: &View) -> Vec<u8> {
 
 /// A page with its lines, the cut line too.
 pub fn draw_art(art: &Art, view: &View) -> Vec<u8> {
-    draw_all(&art.layers, art.ground, &art.lines, view)
+    let out = draw_all(&art.layers, art.ground, &art.lines, view);
+    if art.paper {
+        return on_ground(&out, Rgba::new(255, 255, 255, 255));
+    }
+    out
 }
 
 /// The whole page in strips of a few megapixels, from top to bottom, so that a

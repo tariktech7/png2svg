@@ -603,6 +603,7 @@ WHAT TO MAKE OF THE PICTURE:
         --border-color <COLOR>  its colour (default white)
         --no-cut-line        only the border, no line to cut along
         --detail <1..5>      how fine the areas to paint are (default 3)
+        --paints <N>         the most colours to paint with, 2..64 (default 24)
 
 COLOUR REDUCTION:
         --mode <color|bw>    'color' = palette tracing, 'bw' = single ink colour
@@ -877,6 +878,7 @@ pub const OPTIONS: &[(&str, &str)] = &[
     ("--border-color", "COLOR"),
     ("--no-cut-line", ""),
     ("--detail", "1 2 3 4 5"),
+    ("--paints", "N"),
     ("--stl", ""),
     ("--3mf", ""),
     ("--thickness-mm", "N"),
@@ -1542,6 +1544,13 @@ pub fn parse(args: Vec<String>) -> Result<Config, CliError> {
                     return Err(CliError::Message("--detail must be 1..5".into()));
                 }
                 cfg.art.detail = v;
+            }
+            "--paints" => {
+                let v: u8 = number!(u8);
+                if !(2..=64).contains(&v) {
+                    return Err(CliError::Message("--paints must be 2..64".into()));
+                }
+                cfg.art.paints = v;
             }
             "--thickness-mm" | "--thickness" => {
                 let v: f64 = number!(f64);

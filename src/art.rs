@@ -55,6 +55,8 @@ pub struct Options {
     pub cut_line: bool,
     /// How fine the areas of a page to paint are, 1..=5.
     pub detail: u8,
+    /// The most colours such a page asks for.
+    pub paints: u8,
 }
 
 impl Default for Options {
@@ -65,6 +67,7 @@ impl Default for Options {
             border_color: Rgba::new(255, 255, 255, 255),
             cut_line: true,
             detail: 3,
+            paints: 24,
         }
     }
 }
@@ -106,19 +109,21 @@ pub struct Art {
     pub ground: usize,
     /// On top of the layers.
     pub lines: Vec<Line>,
+    /// A drawing on white paper, where the page is turned into pixels.
+    pub paper: bool,
     pub frame: Frame,
 }
 
 impl Art {
     /// The picture as it was traced.
     pub fn plain(layers: Arc<Vec<Layer>>, width: usize, height: usize) -> Art {
-        Art { layers, ground: 0, lines: Vec::new(), frame: Frame { x: 0, y: 0, width, height } }
+        Art { layers, ground: 0, lines: Vec::new(), paper: false, frame: Frame { x: 0, y: 0, width, height } }
     }
 
     /// Without the lines that are only there to cut along.
     pub fn printed(&self) -> Art {
         let lines = self.lines.iter().filter(|l| !l.cut).cloned().collect();
-        Art { layers: self.layers.clone(), ground: self.ground, lines, frame: self.frame }
+        Art { layers: self.layers.clone(), lines, ..*self }
     }
 
     /// The whole page, `scale` output pixels per pixel of the trace.
@@ -174,7 +179,7 @@ pub fn sticker(layers: &[Layer], w: usize, h: usize, o: &Options) -> Art {
     all.extend_from_slice(layers);
     let line = |c| Line { path: Ring::Cubic(c), closed: true, width: long / 700.0, color: CUT, cut: true };
     let lines = if o.cut_line { contour.into_iter().map(line).collect() } else { Vec::new() };
-    Art { layers: Arc::new(all), ground, lines, frame }
+    Art { layers: Arc::new(all), ground, lines, paper: false, frame }
 }
 
 /// The outline of the drawing, `width` pixels away from it. Holes are closed
@@ -262,13 +267,17 @@ pub fn numbers(labels: &[i32], palette: &[Rgba], w: usize, h: usize, o: &Options
     // Work at a size where the smallest area is a handful of pixels wide.
     let shrink = (long / COARSE).max(1.0);
     let (rw, rh) = (((w as f64 / shrink) as usize).max(1), ((h as f64 / shrink) as usize).max(1));
-    let small: Vec<i32> = (0..rw * rh)
+    let mut small: Vec<i32> = (0..rw * rh)
         .map(|i| {
             let (x, y) = (i % rw, i / rw);
             let to = |v: usize, n: usize| (((v as f64 + 0.5) * shrink) as usize).min(n - 1);
             labels[to(y, h) * w + to(x, w)]
         })
         .collect();
+    let mut cover = vec![0usize; palette.len()];
+    small.iter().filter(|&&l| l >= 0).for_each(|&l| cover[l as usize] += 1);
+    let (into, _) = crate::editor::most_alike(palette, &cover, o.paints as usize);
+    small.iter_mut().filter(|l| **l >= 0).for_each(|l| *l = into[*l as usize]);
     let share = [0.020, 0.014, 0.010, 0.007, 0.005][o.detail.clamp(1, 5) as usize - 1];
     let least = (rw.max(rh) as f64 * share).max(3.0) as f32;
     let map = simple_areas(small, rw, rh, palette.len(), least);
@@ -348,7 +357,7 @@ pub fn numbers(labels: &[i32], palette: &[Rgba], w: usize, h: usize, o: &Options
         width: w + 2 * air as usize,
         height: (bottom + 2.0 * air).ceil() as usize,
     };
-    Art { layers: Arc::new(layers), ground: 0, lines, frame }
+    Art { layers: Arc::new(layers), ground: 0, lines, paper: true, frame }
 }
 
 /// Only the borders between the areas, each of them once.
@@ -363,7 +372,7 @@ pub fn outlines(graph: &Graph, fit: &Fit, w: usize, h: usize) -> Art {
     // Half of the outermost line would be cut off.
     let air = width.ceil() as i64;
     let frame = Frame { x: -air, y: -air, width: w + 2 * air as usize, height: h + 2 * air as usize };
-    Art { layers: Arc::default(), ground: 0, lines, frame }
+    Art { layers: Arc::default(), ground: 0, lines, paper: true, frame }
 }
 
 /// Every area at least about `least` pixels wide, with calm borders.
@@ -571,4 +580,95 @@ fn rounded(x: f64, y: f64, w: f64, h: f64, r: f64) -> Vec<Cubic> {
     let (last, first) = (out[out.len() - 1][3], out[0][0]);
     out.extend(corners(&[(last.x, last.y), (first.x, first.y)]));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RED: Rgba = Rgba::new(220, 30, 30, 255);
+    const BLUE: Rgba = Rgba::new(30, 30, 220, 255);
+
+    /// A square from 20 to 60 in a picture of 100.
+    fn square() -> Vec<Layer> {
+        let ring = Ring::Polygon(vec![(20.0, 20.0), (60.0, 20.0), (60.0, 60.0), (20.0, 60.0)]);
+        vec![Layer { color: RED, rings: vec![ring], seams: Vec::new(), buried: Vec::new(), shades: Vec::new() }]
+    }
+
+    fn bounds(ring: &Ring) -> [f64; 4] {
+        let Ring::Cubic(curves) = ring else { panic!("a contour is made of curves") };
+        curves.iter().flatten().fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |b, p| {
+            [b[0].min(p.x), b[1].min(p.y), b[2].max(p.x), b[3].max(p.y)]
+        })
+    }
+
+    #[test]
+    fn a_sticker_has_its_border_all_around() {
+        let o = Options { make: Make::Sticker, border: 5.0, ..Options::default() };
+        let art = sticker(&square(), 100, 100, &o);
+        assert_eq!((art.ground, art.layers.len(), art.lines.len()), (1, 2, 1));
+        assert!(art.lines[0].cut && art.lines[0].closed);
+        let b = bounds(&art.lines[0].path);
+        for (got, want) in b.into_iter().zip([15.0, 15.0, 65.0, 65.0]) {
+            assert!((got - want).abs() < 0.6, "five pixels away on every side: {b:?}");
+        }
+        let f = art.frame;
+        assert!(f.x < 15 && f.y < 15 && f.x + f.width as i64 > 65, "the page holds all of it: {f:?}");
+        assert!(art.printed().lines.is_empty(), "nobody prints the cut line");
+
+        let bare = sticker(&square(), 100, 100, &Options { cut_line: false, ..o });
+        assert!(bare.lines.is_empty() && bare.ground == 1);
+    }
+
+    #[test]
+    fn a_sticker_of_nothing_is_the_picture() {
+        let art = sticker(&[], 40, 30, &Options { make: Make::Sticker, ..Options::default() });
+        assert_eq!((art.frame, art.lines.len()), (Frame { x: 0, y: 0, width: 40, height: 30 }, 0));
+    }
+
+    /// Half red, half blue, with a speck nobody could paint.
+    fn halves() -> Vec<i32> {
+        let mut labels: Vec<i32> = (0..200 * 100).map(|i| (i % 200 >= 100) as i32).collect();
+        labels[50 * 200 + 30] = 1;
+        labels
+    }
+
+    #[test]
+    fn a_page_to_paint_names_every_colour_once() {
+        let o = Options { make: Make::Numbers, ..Options::default() };
+        let art = numbers(&halves(), &[RED, BLUE], 200, 100, &o);
+        let swatches: Vec<Rgba> = art.layers.iter().map(|l| l.color).collect();
+        assert_eq!(swatches.len(), 2, "{swatches:?}");
+        assert!(art.paper && art.frame.height > 100, "the colours stand below the picture");
+        // Two areas, two swatches: a 1 and a 2 for each, and no third number.
+        let small = art.lines.iter().filter(|l| {
+            let b = bounds(&l.path);
+            b[2] - b[0] < 8.0 && b[3] < 100.0
+        });
+        assert_eq!(small.count(), 2, "one number in each area, none for the speck");
+    }
+
+    #[test]
+    fn colours_that_look_alike_share_a_pot() {
+        let near = Rgba::new(214, 34, 32, 255);
+        let labels: Vec<i32> = (0..300 * 100).map(|i| (i % 300 / 100) as i32).collect();
+        let o = Options { make: Make::Numbers, paints: 2, ..Options::default() };
+        let art = numbers(&labels, &[RED, near, BLUE], 300, 100, &o);
+        assert_eq!(art.layers.len(), 2);
+        assert!(art.layers.iter().any(|l| l.color == BLUE), "the one that differs stays");
+    }
+
+    #[test]
+    fn outlines_are_drawn_once() {
+        let labels: Vec<i32> = (0..60 * 60).map(|i| (i % 60 >= 30) as i32).collect();
+        let graph = Graph::new(&labels, &[RED, BLUE], 60, 60, None);
+        let art = outlines(&graph, &Fit { corner: 1.4, error: 0.2 }, 60, 60);
+        // The border in the middle and one around each half.
+        let middle = art.lines.iter().filter(|l| {
+            let b = bounds(&l.path);
+            (b[0] - 30.0).abs() < 0.1 && (b[2] - 30.0).abs() < 0.1
+        });
+        assert_eq!(middle.count(), 1);
+        assert!(art.layers.is_empty() && art.paper);
+    }
 }

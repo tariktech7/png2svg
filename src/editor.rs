@@ -103,6 +103,44 @@ pub struct Editor {
     version: u64,
 }
 
+/// Which colour takes the place of each one when only `target` may be left:
+/// those that look most alike become one, and a small area gives way before a
+/// large one. Also says how many went.
+pub fn most_alike(palette: &[Rgba], areas: &[usize], target: usize) -> (Vec<i32>, usize) {
+    struct Group {
+        label: i32,
+        seen: Seen,
+        area: f32,
+    }
+    let mut groups: Vec<Group> = areas
+        .iter()
+        .enumerate()
+        .filter(|a| *a.1 > 0)
+        .map(|(l, &a)| Group { label: l as i32, seen: seen(palette[l]), area: a as f32 })
+        .collect();
+    let mut into: Vec<i32> = (0..palette.len() as i32).collect();
+    let before = groups.len();
+    while groups.len() > target.max(1) {
+        let mut best = (f32::MAX, 0, 1);
+        for a in 0..groups.len() {
+            for b in a + 1..groups.len() {
+                let (p, q) = (&groups[a], &groups[b]);
+                let cost = far2(&p.seen, &q.seen) * p.area * q.area / (p.area + q.area);
+                if cost < best.0 {
+                    best = (cost, a, b);
+                }
+            }
+        }
+        let (_, a, b) = best;
+        let (keep, gone) = if groups[a].area >= groups[b].area { (a, b) } else { (b, a) };
+        groups[keep].area += groups[gone].area;
+        let (from, to) = (groups[gone].label, groups[keep].label);
+        into.iter_mut().filter(|l| **l == from).for_each(|l| *l = to);
+        groups.swap_remove(gone);
+    }
+    (into, before - groups.len())
+}
+
 impl Editor {
     pub fn new(q: &Quantized) -> Self {
         let mut ed = Editor {
@@ -380,42 +418,9 @@ impl Editor {
     }
 
     /// Merge the colours that look most alike until `target` are left, as one
-    /// undo step. A small area gives way before a large one. Returns how many
-    /// colours went.
+    /// undo step. Returns how many colours went.
     pub fn reduce_to(&mut self, target: usize) -> usize {
-        struct Group {
-            label: i32,
-            seen: Seen,
-            area: f32,
-        }
-        let mut groups: Vec<Group> = self
-            .label_areas()
-            .iter()
-            .enumerate()
-            .filter(|a| *a.1 > 0)
-            .map(|(l, &a)| Group { label: l as i32, seen: seen(self.palette[l]), area: a as f32 })
-            .collect();
-        let mut into: Vec<i32> = (0..self.palette.len() as i32).collect();
-        let before = groups.len();
-        while groups.len() > target.max(1) {
-            let mut best = (f32::MAX, 0, 1);
-            for a in 0..groups.len() {
-                for b in a + 1..groups.len() {
-                    let (p, q) = (&groups[a], &groups[b]);
-                    let cost = far2(&p.seen, &q.seen) * p.area * q.area / (p.area + q.area);
-                    if cost < best.0 {
-                        best = (cost, a, b);
-                    }
-                }
-            }
-            let (_, a, b) = best;
-            let (keep, gone) = if groups[a].area >= groups[b].area { (a, b) } else { (b, a) };
-            groups[keep].area += groups[gone].area;
-            let (from, to) = (groups[gone].label, groups[keep].label);
-            into.iter_mut().filter(|l| **l == from).for_each(|l| *l = to);
-            groups.swap_remove(gone);
-        }
-        let gone = before - groups.len();
+        let (into, gone) = most_alike(&self.palette, &self.label_areas(), target);
         if gone > 0 {
             self.relabel("Fewer colours", |_, l| if l >= 0 { into[l as usize] } else { l });
         }

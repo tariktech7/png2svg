@@ -275,7 +275,7 @@ pub struct EditorApp {
     /// The page made of it: the picture itself, a sticker, a page to paint.
     art: Arc<Art>,
     /// A file being written on a worker thread.
-    writing: Option<std::sync::mpsc::Receiver<Result<PathBuf, String>>>,
+    writing: Option<std::sync::mpsc::Receiver<Result<(PathBuf, String), String>>>,
     /// 3D print: body thickness, printed size and the back of the model.
     stl_thickness: f64,
     stl_width: f64,
@@ -319,7 +319,9 @@ struct Preview {
     /// Why the model could not be built, if it could not.
     error: Option<String>,
     /// The settings and the picture the mesh was built from.
-    mesh_key: u64,
+    print: print::Print,
+    /// A mesh on its way.
+    building: Option<std::sync::mpsc::Receiver<print::Built3d>>,
     /// The camera and size the last image was drawn for.
     image_key: u64,
     tex: Option<egui::TextureHandle>,
@@ -340,6 +342,7 @@ impl EditorApp {
         let remembered = crate::window::load();
         app.closed_sections = remembered.closed_sections;
         app.recent = remembered.recent;
+        app.cfg.format = remembered.format;
         app.seed_sections(&cc.egui_ctx);
         if let Some(path) = input {
             app.open_path(&path);
@@ -1123,6 +1126,7 @@ impl EditorApp {
         state.panel_width = self.panel_width;
         state.closed_sections = self.folded_now(ctx);
         state.recent = self.recent.clone();
+        state.format = self.cfg.format;
         crate::window::save(&state);
     }
 
@@ -1328,6 +1332,19 @@ impl EditorApp {
                 "zoom" => self.zoom_to(self.zoom * n),
                 "print" => self.open_preview(),
                 "help" => self.show_help = true,
+                "make" => {
+                    self.cfg.art.make = crate::art::Make::from_name(value).unwrap_or_default();
+                    self.trace_cfg.art = self.cfg.art;
+                    self.render();
+                }
+                "format" => self.cfg.format = crate::export::Format::from_name(value).unwrap_or_default(),
+                "fold" => SECTION_TITLES.iter().take(n as usize).for_each(|t| {
+                    self.closed_sections.push(t.to_string());
+                }),
+                "batch" => {
+                    let files: Vec<PathBuf> = self.input.iter().cloned().collect();
+                    self.open_batch(&files);
+                }
                 _ => eprintln!("shot: what is {word}?"),
             }
         }
@@ -1348,6 +1365,10 @@ impl EditorApp {
         }
         if self.shot_frames == 2 && self.editor.is_some() {
             self.pose(&std::env::var("PNG2SVG_SHOT_POSE").unwrap_or_default());
+            self.seed_sections(ctx);
+        }
+        if self.drawing.is_some() || self.lenses.iter().any(|l| l.busy()) {
+            self.shot_frames = self.shot_frames.min(4);
         }
         if self.shot_frames < 8 || self.loading.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(120));
@@ -1405,6 +1426,7 @@ impl EditorApp {
         // A deliberate close keeps the copy when work is not saved, so the next
         // start can offer it; a saved project already has its own file.
         if ctx.input(|i| i.viewport().close_requested()) {
+            self.finish_writing();
             self.save_window(ctx);
             let version = self.editor.as_ref().map(|e| e.version()).unwrap_or(0);
             if version != self.saved_version {

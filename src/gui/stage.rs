@@ -43,6 +43,11 @@ impl Lens {
         self.content += 1;
     }
 
+    /// Is a sharp picture on its way?
+    pub fn busy(&self) -> bool {
+        self.job.is_some()
+    }
+
     /// Is the sharp picture the one to show now?
     #[cfg(test)]
     pub fn settled(&self) -> bool {
@@ -247,7 +252,11 @@ impl EditorApp {
         for (l, area) in self.swatches().list.clone() {
             sum = (sum.0 + self.colour_of(l).luma() * area as f64, sum.1 + area);
         }
-        let light = sum.1 > 0 && sum.0 / (sum.1 as f64) < 95.0;
+        let mut light = sum.1 > 0 && sum.0 / (sum.1 as f64) < 95.0;
+        if self.cfg.art.make == crate::art::Make::Sticker {
+            // There its border is what has to stand out.
+            light = self.cfg.art.border_color.luma() < 95.0;
+        }
         if self.board.as_ref().map_or(true, |b| b.0 != light) {
             let (a, b) = if light { (228, 206) } else { (38, 47) };
             let pixels = [a, b, b, a].map(egui::Color32::from_gray).to_vec();

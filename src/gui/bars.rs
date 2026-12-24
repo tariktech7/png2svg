@@ -32,8 +32,8 @@ impl EditorApp {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let open = self.editor.is_some();
                     ui.add_enabled_ui(open, |ui| {
-                        if strong_button(ui, "Export SVG", 0.0)
-                            .on_hover_text("Write the SVG next to the picture (Ctrl+S)")
+                        if strong_button(ui, &format!("Export {}", self.format_name()), 0.0)
+                            .on_hover_text("Write the file next to the picture (Ctrl+S)")
                             .clicked()
                         {
                             self.quick_export();
@@ -60,7 +60,7 @@ impl EditorApp {
                     }
                     let modes = [ViewMode::Result, ViewMode::Split, ViewMode::Side, ViewMode::Original];
                     let items = [
-                        ("SVG", "Only the result (1)"),
+                        ("Result", "Only the result (1)"),
                         ("Split", "Original and result with a seam to drag (2)"),
                         ("Side by side", "Original left, result right (3)"),
                         ("Original", "The picture as it came (4). Hold O for a quick look."),
@@ -127,7 +127,7 @@ impl EditorApp {
                 ui.close_menu();
                 self.paste();
             }
-            let hint = "Pick several pictures; each one becomes an SVG next to it";
+            let hint = "Pick several pictures; each one becomes a file next to it";
             if menu_item(ui, "Convert many\u{2026}", "", hint, true) {
                 ui.close_menu();
                 self.pick_batch_files();
@@ -143,15 +143,20 @@ impl EditorApp {
                 self.save_project_as();
             }
             ui.separator();
-            if menu_item(ui, "Export SVG", "Ctrl+S", "Write the SVG next to the picture", open) {
+            let name = format!("Export {}", self.format_name());
+            if menu_item(ui, &name, "Ctrl+S", "Write the file next to the picture", open) {
                 ui.close_menu();
                 self.quick_export();
             }
-            if menu_item(ui, "Export SVG as\u{2026}", "Ctrl+E", "Choose where the SVG goes", open) {
+            if menu_item(ui, "Export as\u{2026}", "Ctrl+E", "SVG, PDF, PNG, DXF, EPS or ICO, wherever you like", open) {
                 ui.close_menu();
                 self.export();
             }
-            if menu_item(ui, "Copy SVG", "Ctrl+Shift+C", "The SVG as text, for an editor or a web page", open) {
+            if menu_item(ui, "Copy picture", "Ctrl+C", "With transparency, for Word, a chat or an image editor", open) {
+                ui.close_menu();
+                self.copy_picture();
+            }
+            if menu_item(ui, "Copy SVG", "Ctrl+Shift+C", "For Figma, Inkscape, an editor or a web page", open) {
                 let ctx = ui.ctx().clone();
                 ui.close_menu();
                 self.copy_svg(&ctx);
@@ -202,7 +207,7 @@ impl EditorApp {
         ui.menu_button("View", |ui| {
             ui.set_min_width(250.0);
             for (mode, label, key) in [
-                (ViewMode::Result, "SVG", "1"),
+                (ViewMode::Result, "Result", "1"),
                 (ViewMode::Split, "Split", "2"),
                 (ViewMode::Side, "Side by side", "3"),
                 (ViewMode::Original, "Original", "4"),
@@ -359,13 +364,13 @@ impl EditorApp {
                 &[
                     ("scroll", "zoom around the pointer"),
                     ("drag", "move the picture (right button: always)"),
-                    ("1 2 3 4", "SVG, split, side by side, original"),
+                    ("1 2 3 4", "result, split, side by side, original"),
                     ("hold O", "a quick look at the original"),
                     ("left / right", "move the seam of the split view"),
                     ("+ / \u{2212} / 0", "zoom in / out / fit"),
                     ("ctrl + O / V", "open / paste a picture"),
                     ("ctrl + S / E", "export / export as"),
-                    ("ctrl + shift + C", "copy the SVG as text"),
+                    ("ctrl + C", "copy the picture, with shift: the SVG"),
                     ("ctrl + shift + S", "save the project"),
                 ],
             ),
@@ -427,7 +432,7 @@ impl EditorApp {
         let pressed = |key| ctx.input(|i| i.key_pressed(key));
         // A key typed into a value box belongs to the box.
         let typing = ctx.wants_keyboard_input();
-        let (mut paste, mut copy, mut question) = (false, false, false);
+        let (mut paste, mut copy, mut copy_svg, mut question) = (false, false, false, false);
         ctx.input(|i| {
             for event in &i.events {
                 match event {
@@ -437,7 +442,7 @@ impl EditorApp {
                         paste |= !pressed && !self.v_down;
                         self.v_down = *pressed;
                     }
-                    egui::Event::Copy => copy = shift,
+                    egui::Event::Copy => (copy, copy_svg) = (!shift, shift),
                     egui::Event::Text(text) => question |= text == "?",
                     _ => {}
                 }
@@ -462,8 +467,12 @@ impl EditorApp {
             self.paste();
             return;
         }
-        if copy {
+        if copy_svg {
             self.copy_svg(ctx);
+            return;
+        }
+        if copy && self.editor.is_some() {
+            self.copy_picture();
             return;
         }
         if ctrl {
