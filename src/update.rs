@@ -31,6 +31,8 @@ pub struct Release {
     pub version: String,
     /// Direct download of the program file.
     pub url: String,
+    /// The SHA-256 GitHub took when the file was uploaded, in hex.
+    pub sha256: Option<String>,
 }
 
 // ---------------------------------------------------------------- versions ---
@@ -316,14 +318,15 @@ pub fn release_from_json(json: &str) -> Option<Release> {
     if version.split('.').count() != 3 {
         return None;
     }
-    let url = response
+    let asset = response
         .get("assets")?
         .as_array()?
         .iter()
-        .find(|asset| asset.get("name").and_then(Json::as_str) == Some(ASSET_NAME))?
-        .get("browser_download_url")?
-        .as_str()?;
-    Some(Release { version: version.into(), url: url.into() })
+        .find(|asset| asset.get("name").and_then(Json::as_str) == Some(ASSET_NAME))?;
+    let url = asset.get("browser_download_url")?.as_str()?;
+    let digest = asset.get("digest").and_then(Json::as_str);
+    let sha256 = digest.and_then(|d| d.strip_prefix("sha256:")).map(str::to_ascii_lowercase);
+    Some(Release { version: version.into(), url: url.into(), sha256 })
 }
 
 // -------------------------------------------------------------------- HTTP ---
@@ -659,7 +662,57 @@ pub fn download(release: &Release) -> Result<Vec<u8>, String> {
     if !windows_program(&bytes) {
         return Err("the download is not a Windows program".into());
     }
+    if release.sha256.as_ref().is_some_and(|want| *want != sha256(&bytes)) {
+        return Err("the download is damaged: its checksum is another one".into());
+    }
     Ok(bytes)
+}
+
+/// SHA-256 (FIPS 180-4), in hex.
+fn sha256(bytes: &[u8]) -> String {
+    // The constants are the fractions of square and cube roots of the primes.
+    let primes = (2u32..).filter(|n| (2..*n).take_while(|d| d * d <= *n).all(|d| n % d != 0));
+    let primes: Vec<u128> = primes.take(64).map(u128::from).collect();
+    let root = |n: u128, power: u32| {
+        let (mut low, mut high) = (0u128, 1u128 << 40);
+        while high - low > 1 {
+            let mid = (low + high) / 2;
+            if mid.pow(power) <= n << (32 * power) { low = mid } else { high = mid }
+        }
+        low as u32
+    };
+    let k: Vec<u32> = primes.iter().map(|&p| root(p, 3)).collect();
+    let mut state: Vec<u32> = primes[..8].iter().map(|&p| root(p, 2)).collect();
+
+    let whole = bytes.len() / 64 * 64;
+    let mut tail = bytes[whole..].to_vec();
+    tail.push(0x80);
+    tail.resize(if tail.len() > 56 { 120 } else { 56 }, 0);
+    tail.extend_from_slice(&(bytes.len() as u64 * 8).to_be_bytes());
+    for block in bytes[..whole].chunks_exact(64).chain(tail.chunks_exact(64)) {
+        let mut w = [0u32; 64];
+        for (w, b) in w.iter_mut().zip(block.chunks_exact(4)) {
+            *w = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+        }
+        for i in 16..64 {
+            let (a, b) = (w[i - 15], w[i - 2]);
+            let s0 = a.rotate_right(7) ^ a.rotate_right(18) ^ (a >> 3);
+            let s1 = b.rotate_right(17) ^ b.rotate_right(19) ^ (b >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let mut s = [0u32; 8];
+        s.copy_from_slice(&state);
+        for i in 0..64 {
+            let [a, b, c, d, e, f, g, h] = s;
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let one = h.wrapping_add(s1).wrapping_add((e & f) ^ (!e & g)).wrapping_add(k[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let two = s0.wrapping_add((a & b) ^ (a & c) ^ (b & c));
+            s = [one.wrapping_add(two), a, b, c, d.wrapping_add(one), e, f, g];
+        }
+        state.iter_mut().zip(s).for_each(|(a, b)| *a = a.wrapping_add(b));
+    }
+    state.iter().map(|v| format!("{v:08x}")).collect()
 }
 
 fn windows_program(bytes: &[u8]) -> bool {
@@ -867,6 +920,20 @@ pub fn cleanup() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_checksum_is_the_one_everybody_gets() {
+        assert_eq!(sha256(b""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+        assert_eq!(sha256(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert_eq!(sha256(&[b'a'; 1_000_000]), "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
+    }
+
+    #[test]
+    fn a_release_brings_its_checksum() {
+        let json = r#"{"tag_name":"v9.0.0","assets":[{"name":"png2svg.exe","digest":"sha256:AB12",
+            "browser_download_url":"https://example.test/png2svg.exe"}]}"#;
+        assert_eq!(release_from_json(json).unwrap().sha256.as_deref(), Some("ab12"));
+    }
 
     #[test]
     fn versions_parse_with_and_without_a_leading_v() {

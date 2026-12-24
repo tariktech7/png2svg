@@ -240,9 +240,11 @@ async function main() {
           const buf = fs.readFileSync(mfPath);
           check('the 3MF is a zip package', buf.slice(0, 2).toString('latin1') === 'PK',
             JSON.stringify(buf.slice(0, 2).toString('latin1')));
-          const xml = buf.toString('utf8');
-          check('the 3MF holds the model part', xml.includes('3D/3dmodel.model'));
-          check('every part carries a material', /<base name=/.test(xml) && /pindex="\d+"/.test(xml));
+          check('the 3MF holds the model part', buf.includes('3D/3dmodel.model'));
+          const facts = mf.result.structuredContent || {};
+          check('every part carries a material and has a size',
+            facts.parts > 1 && facts.colours >= facts.parts && facts.triangles > 0 && facts.sizeMm[0] > 40 && facts.sizeMm[0] < 60.5,
+            JSON.stringify(facts).slice(0, 200));
         }
 
         const bad = await srv.request('tools/call', {
@@ -307,6 +309,15 @@ async function main() {
 
       const ink = await call('vectorize', { path: logo, output: out, preset: 'scan', preview: false });
       check('a preset is not overruled', ink.result.structuredContent.settings.fit === 'polygon', textOf(ink));
+
+      const pdf = await call('vectorize', { path: logo, format: 'pdf', make: 'sticker', removeBackground: true, borderColor: '#ffee00' });
+      const pdfFile = path.join(tmp, 'logo.pdf');
+      check('a sticker as PDF, next to the picture',
+        fs.existsSync(pdfFile) && fs.readFileSync(pdfFile).includes('CutContour'), textOf(pdf));
+      const png = await call('refine', { path: logo, format: 'png', pngSize: 300 });
+      const pngFile = path.join(tmp, 'logo-new.png');
+      check('another format gets a file of its own',
+        fs.existsSync(pngFile) && fs.readFileSync(pngFile).readUInt32BE(16) <= 300, textOf(png));
 
       const typo = await call('vectorize', { path: logo, colurs: 4 });
       check('a misspelt argument is an error', typo.result.isError && /unknown argument `colurs`/.test(textOf(typo)), textOf(typo));

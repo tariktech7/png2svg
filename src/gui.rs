@@ -1332,6 +1332,9 @@ impl EditorApp {
                 "zoom" => self.zoom_to(self.zoom * n),
                 "print" => self.open_preview(),
                 "help" => self.show_help = true,
+                "export" => self.export(),
+                "copy" => self.copy_picture(),
+                "copysvg" => self.copy_svg(&egui::Context::default()),
                 "make" => {
                     self.cfg.art.make = crate::art::Make::from_name(value).unwrap_or_default();
                     self.trace_cfg.art = self.cfg.art;

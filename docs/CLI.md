@@ -57,6 +57,51 @@ The options used most:
 | `--mode bw`                | one ink colour, for scans and line art                   |
 | `--compare <FILE>`         | a PNG with original and result side by side              |
 
+## Other formats
+
+```powershell
+png2svg convert logo.png --format pdf --width-mm 80
+png2svg convert logo.png -o logo.dxf            # the name picks the format
+png2svg convert logo.png --format png --png-size 4096
+```
+
+| Format | For                                                                     |
+| ------ | ----------------------------------------------------------------------- |
+| `svg`  | the web, Inkscape, Illustrator, Figma, Cricut (default)                 |
+| `pdf`  | print shops; keeps curves and gradients                                 |
+| `eps`  | stock sites and older print software                                    |
+| `dxf`  | laser cutters, CNC and CAD; one layer per colour, sizes in millimetres  |
+| `png`  | any size, `--png-size <PX>` is the longer side                          |
+| `ico`  | a Windows icon or favicon with seven sizes                              |
+
+A PNG made from a PNG is written as `logo-new.png`, never over the original.
+
+A DXF has the outline of every area, so a border between two colours is there
+twice. `--make outlines` gives each line once, which is what a laser wants. A
+photo makes a very large DXF; the format is for logos and drawings.
+
+## Stickers, painting and outlines
+
+```powershell
+png2svg convert logo.png --make sticker --remove-background --border 4 --format pdf
+png2svg convert photo.jpg --make numbers --paints 16 --format pdf
+png2svg convert logo.png --make outlines --format dxf
+```
+
+| Option                 | What it does                                                 |
+| ---------------------- | ------------------------------------------------------------ |
+| `--make sticker`       | a border around everything not transparent, and a cut line   |
+| `--border <PERCENT>`   | its width in percent of the longer side (default 3)          |
+| `--border-color <C>`   | its colour (default white)                                   |
+| `--no-cut-line`        | only the border                                              |
+| `--make numbers`       | numbered areas and the colours below                         |
+| `--paints <N>`         | the most colours to paint with, 2 to 64 (default 24)         |
+| `--detail <1..5>`      | few large areas, or many small ones (default 3)              |
+| `--make outlines`      | only the lines, each of them once                            |
+
+The cut line is a magenta line: the spot colour `CutContour` in a PDF, the layer
+`CUT` in a DXF. A PNG or ICO never shows it.
+
 ## Project file
 
 A `png2svg.toml` in the working folder (or `--config <FILE>`) holds settings for

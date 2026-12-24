@@ -69,6 +69,20 @@ $manifest = (Get-Content (Join-Path $root "store\AppxManifest.xml") -Raw).
     Replace("{{VERSION}}", $version)
 [IO.File]::WriteAllText((Join-Path $stage "AppxManifest.xml"), $manifest, (New-Object Text.UTF8Encoding $false))
 
+# The index of the pictures. Without it Windows only finds the plain names and
+# blows the small ones up on a sharp screen.
+$makepri = Join-Path (Split-Path $makeappx.FullName) "makepri.exe"
+if (-not (Test-Path $makepri)) { throw "makepri.exe not found: install the Windows SDK" }
+$priconfig = Join-Path $root "target\priconfig.xml"
+& $makepri createconfig /cf $priconfig /dq en-US /o | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "makepri createconfig failed ($LASTEXITCODE)" }
+# One file with everything: a second package for each scale is for bundles.
+[xml]$xml = Get-Content $priconfig -Raw
+$packaging = $xml.SelectSingleNode("//packaging")
+if ($packaging) { [void]$packaging.ParentNode.RemoveChild($packaging); $xml.Save($priconfig) }
+& $makepri new /pr $stage /cf $priconfig /mn (Join-Path $stage "AppxManifest.xml") /of (Join-Path $stage "resources.pri") /o | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "makepri failed ($LASTEXITCODE)" }
+
 $dist = Join-Path $root "dist"
 New-Item -ItemType Directory -Force $dist | Out-Null
 $out = Join-Path $dist "png2svg-$($version -replace '\.0$','').msix"

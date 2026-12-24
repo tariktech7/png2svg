@@ -1,6 +1,6 @@
 [package]
 name = "png2svg"
-version = "2.0.3"
+version = "3.0.0"
 edition = "2021"
 rust-version = "1.70"
 description = "Fully local picture (PNG, JPEG, WebP, HEIC, ...) to SVG vectorizer with a native editor window. No server, no account, no cloud."

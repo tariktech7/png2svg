@@ -8,12 +8,12 @@ Ziel: ganzes Projekt analysieren, Logo reparieren, App deutlich schneller machen
 - [x] Logo neu gezeichnet: `tools/make-icon.py` schreibt alle Größen (ico, App, Store-Kacheln), in der App angesehen, keine Streifen mehr. Nächster Schritt: resources.pri fürs Store-Paket.
 - [x] Leistung Umwandlung: 16 Testbilder zusammen ca. 2,5x schneller (große Fotos 4,5 s auf 1,5 s), Start der Kommandozeile 85 ms auf 20 ms, SVG-Dateien ca. 35 % kleiner, Bildqualität gleich (PSNR 36,6). Laufzeitbibliothek ist jetzt eingebaut. 356 Tests grün. Nächster Schritt: Bearbeiten und Undo.
 - [x] Leistung im Editor: kleine Undo-Schritte, 3D-Vorschau und alle Exporte laufen im Hintergrund, Schließen wartet auf eine halb geschriebene Datei. Nächster Schritt: Drehen der 3D-Vorschau bei großen Fotos messen.
-- [ ] Neue Eingaben: WebP, GIF, TIFF, HEIC, AVIF, ICO über die Windows-Decoder (gebaut, Tests grün; ein echtes HEIC- und WebP-Foto durch die CLI fehlt noch)
+- [x] Neue Eingaben: WebP und AVIF mit echten Fotos über die CLI geprüft, HEIC nur über die Tests (kein HEIC-Foto da). Nächster Schritt: ein Handyfoto als HEIC probieren.
 - [x] Neue Ausgaben: PDF, EPS, DXF, PNG in jeder Größe, ICO in App, CLI und Batch; Projektdatei Version 6 speichert Format und Sticker. EPS wurde noch in keinem Programm geöffnet. Nächster Schritt: Speichern-Dialog und Zwischenablage von Hand prüfen, MCP-Server um `format` und `make` erweitern.
 - [x] Sticker-Rand mit Schnittlinie, Malen nach Zahlen, Umrisse: Abschnitt „Turn it into“ im Fenster, per Bildschirmfoto angesehen. Nächster Schritt: Doku.
 - [x] Formen genauer: 18 % weniger Formfehler, 57 % kleinere SVGs bei bekannten Formen, dünne Schrift bleibt erhalten. Nächster Schritt: keiner.
-- [ ] Reste: SHA256SUMS + Prüfung im Updater, Store-Text, kleinste transparente Löcher (paints_all)
-- [ ] Doku, Bilder, Tests, App angesehen, Release-Notizen
+- [x] Reste: Updater prüft die SHA-256, die GitHub je Datei nennt (eigene SHA256SUMS unnötig), resources.pri im Store-Paket, MCP-Server mit `format` und `make` (75 Prüfungen grün). Offen: kleinste transparente Löcher (paints_all), Store-Text.
+- [x] Doku, Bilder, Release-Notizen (docs/release-notes/v3.0.0.md), Version 3.0.0, 382 App-Tests und 9 Installer-Tests grün; Zwischenablage und Speichern-Dialog am echten Fenster geprüft. Nächster Schritt: Tariks Ja zur Veröffentlichung, dann Tag v3.0.0 und MSIX in den Store.
 ### Projekt-Check durch GPT und Antigravity (2026-12-20)
 Ziel: Beide analysieren getrennt Fehler und Schwachstellen; Claude entscheidet, was gefixt wird; GPT setzt um.
 - [x] ki-Projektdateien angelegt (AGENTS.md, CLAUDE.md, GEMINI.md, TASKS.md). Nächster Schritt: Analysen starten.

@@ -76,7 +76,9 @@ How to read the numbers:
 All converting tools share one list: `notes` (the user's own words; keywords are
 mapped to settings), `colours`, `palette`, `removeBackground`, `detail`, `clean`,
 `badge`, `preset`, `denoise`, `upscale`, `minArea`, `despeckle`, `fit`, `corner`,
-`fitError`, `preview`. `vectorize_folder` takes the subset
+`fitError`, `preview`. What comes out is `format` (`svg`, `pdf`, `eps`, `dxf`,
+`png`, `ico`; `pngSize` for a PNG) and `make` (`sticker`, `numbers`, `outlines`;
+`border`, `borderColour`, `cutLine`, `paints`). `vectorize_folder` takes the subset
 that makes sense for many pictures. Whatever is set by hand wins over the
 automatic choice, the preset and the badge recipe.
 

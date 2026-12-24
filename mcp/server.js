@@ -33,14 +33,15 @@ const { spawn } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+const zlib = require('zlib');
 
 const { AsyncLocalStorage } = require('async_hooks');
 
-const VERSION = '2.0.3';
+const VERSION = '3.0.0';
 /** Newest first. A client that asks for one of these gets it back. */
 const PROTOCOLS = ['2025-06-18', '2025-03-26', '2024-11-05'];
-/** The first converter whose outlines are measured: fit errors are a fraction of a pixel. */
-const NEEDS = [2, 0, 0];
+/** The first converter that writes other formats and makes stickers. */
+const NEEDS = [3, 0, 0];
 
 /**
  * The manual that every MCP client shows to its model on `initialize`.
@@ -75,6 +76,16 @@ const INSTRUCTIONS = [
   'MANY PICTURES: vectorize_folder',
   'One call for a whole folder, every picture with its own settings. Never call',
   '`vectorize` in a loop for that.',
+  '',
+  'ANOTHER FILE THAN SVG: `format`',
+  'pdf for a print shop, dxf for a laser or CNC, eps for stock sites, png in any',
+  'size (`pngSize`), ico for an app icon or favicon.',
+  '',
+  'SOMETHING MADE OF THE PICTURE: `make`',
+  '* `sticker`: a border and a line to cut along. Add `removeBackground: true` when',
+  '  the picture stands on a plain field, or the border goes around the rectangle.',
+  '* `numbers`: a page to paint by numbers. `paints` limits the colours.',
+  '* `outlines`: every line once, to colour in or to engrave.',
   '',
   'A 3D PRINT: make_stl',
   'It needs no SVG first. Pass `widthMm` alone so the picture keeps its shape;',
@@ -329,7 +340,7 @@ async function plan(input, opts) {
 async function convert(input, opts) {
   await checkBinary();
   const { set, hints } = await plan(input, opts);
-  const output = path.resolve(opts.output || defaultOutput(input));
+  const output = path.resolve(opts.output || defaultOutput(input, '.' + (opts.format || 'svg')));
   if (samePath(output, input)) throw new Error('`output` is the input picture itself');
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'png2svg-mcp-'));
   try {
@@ -387,6 +398,13 @@ function flags(set, opts) {
   }
   if (set.palette && set.palette.length) args.push('--palette', set.palette.join(','), '--kmeans', '0');
   if (set.removeBackground) args.push('--remove-background');
+  for (const [key, flag] of [
+    ['format', '--format'], ['pngSize', '--png-size'], ['make', '--make'], ['border', '--border'],
+    ['borderColour', '--border-color'], ['paints', '--paints'],
+  ]) {
+    if (opts[key] != null) args.push(flag, String(opts[key]));
+  }
+  if (opts.cutLine === false) args.push('--no-cut-line');
   return args;
 }
 
@@ -408,7 +426,9 @@ async function onePass(input, output, set, opts, picture) {
 function defaultOutput(input, ext) {
   const dir = path.dirname(input);
   const base = path.basename(input).replace(/\.[^.]+$/, '');
-  return path.join(dir, base + (ext || '.svg'));
+  const made = path.join(dir, base + (ext || '.svg'));
+  // A PNG of a PNG must not take its place.
+  return samePath(made, input) ? path.join(dir, base + '-new' + ext) : made;
 }
 
 /* ---------------------------------------------------------------- folder -- */
@@ -434,7 +454,7 @@ async function convertFolder(folder, opts) {
 
 function folderSummary(r, opts) {
   const bytes = r.done.reduce((sum, x) => sum + x.outputBytes, 0);
-  const lines = ['ok ' + r.done.length + ' converted · ' + r.skipped.length + ' skipped (the SVG is there already) · ' +
+  const lines = ['ok ' + r.done.length + ' converted · ' + r.skipped.length + ' skipped (the file is there already) · ' +
     r.failed.length + ' failed · ' + kb(bytes),
     'written to ' + (opts.outputDir ? path.resolve(opts.outputDir) : 'the folder of each picture')];
   for (const x of r.failed.slice(0, 5)) lines.push('failed: ' + path.basename(x.input) + ' - ' + x.error);
@@ -533,18 +553,34 @@ async function makeStl(input, opts, args) {
   }
   const output = opts.output || defaultOutput(input, format === '3mf' ? '.3mf' : '.stl');
   const extra = [
-    format === '3mf' ? '--3mf' : '--stl',
     '--thickness-mm', String(numbers.thicknessMm),
     '--back', back,
   ];
   if (numbers.widthMm != null) extra.push('--width-mm', String(numbers.widthMm));
   if (numbers.heightMm != null) extra.push('--height-mm', String(numbers.heightMm));
 
-  const r = await convert(input, { ...opts, output, extra });
+  const r = await convert(input, { ...opts, format, output, extra });
   // A 3MF is a zip of XML: count what the slicer will show instead of reading
   // a binary STL that is not there.
   const stl = format === '3mf' ? read3mf(output) : readStl(output);
   return { ...r, stl, back, format, thickness: numbers.thicknessMm };
+}
+
+/** One file out of a zip, found through the directory at its end. */
+function zipText(bytes, name) {
+  const end = bytes.lastIndexOf(Buffer.from('PK\x05\x06', 'latin1'));
+  let at = end < 0 ? bytes.length : bytes.readUInt32LE(end + 16);
+  while (at + 46 <= bytes.length && bytes.readUInt32LE(at) === 0x02014b50) {
+    const length = bytes.readUInt16LE(at + 28);
+    if (bytes.toString('utf8', at + 46, at + 46 + length) === name) {
+      const local = bytes.readUInt32LE(at + 42);
+      const start = local + 30 + bytes.readUInt16LE(local + 26) + bytes.readUInt16LE(local + 28);
+      const data = bytes.subarray(start, start + bytes.readUInt32LE(at + 20));
+      return (bytes.readUInt16LE(at + 10) === 8 ? zlib.inflateRawSync(data) : data).toString('utf8');
+    }
+    at += 46 + length + bytes.readUInt16LE(at + 30) + bytes.readUInt16LE(at + 32);
+  }
+  throw new Error('the package holds no ' + name);
 }
 
 /** The numbers a 3MF carries: size, triangles and one part per colour. */
@@ -553,7 +589,7 @@ function read3mf(file) {
   if (bytes.length < 22 || bytes.toString('latin1', 0, 2) !== 'PK') {
     throw new Error('not a 3MF package: ' + file);
   }
-  const xml = bytes.toString('utf8');
+  const xml = zipText(bytes, '3D/3dmodel.model');
   const triangles = (xml.match(/<triangle /g) || []).length;
   const parts = (xml.match(/<component objectid=/g) || []).length;
   const colours = (xml.match(/<base name=/g) || []).length;
@@ -631,6 +667,17 @@ function summaryLine(r) {
 
 const PICTURE = { type: 'string', description: 'Absolute path to the picture (PNG, JPEG, WebP, HEIC, AVIF, GIF, TIFF, BMP or ICO).' };
 
+/** What the file is, and what is made of the picture. */
+const MADE = {
+  format: { type: 'string', enum: ['svg', 'pdf', 'eps', 'dxf', 'png', 'ico'], description: 'svg (default); pdf for print shops, dxf for laser cutters and CNC, eps for stock sites, png in any size, ico for icons.' },
+  pngSize: { type: 'integer', minimum: 1, maximum: 30000, description: 'Longer side of a PNG in pixels. Default: the size of the picture.' },
+  make: { type: 'string', enum: ['picture', 'sticker', 'numbers', 'outlines'], description: 'picture (default); sticker = a border and a cut line around what is not transparent; numbers = a page to paint by numbers; outlines = only the lines, each once.' },
+  border: { type: 'number', minimum: 0, maximum: 50, description: 'Sticker border in percent of the longer side. Default 3.' },
+  borderColour: { type: 'string', description: 'Colour of the sticker border as hex. Default white.' },
+  cutLine: { type: 'boolean', description: 'false leaves the cut line of a sticker out.' },
+  paints: { type: 'integer', minimum: 2, maximum: 64, description: 'The most colours a page to paint asks for. Default 24.' },
+};
+
 /** The settings every converting tool takes. One list, so they cannot drift apart. */
 const SETTINGS = {
   notes: { type: 'string', description: 'The user\'s own words ("flatter colours", "smoother edges", "clean enough for print"); keywords are mapped to settings.' },
@@ -667,7 +714,8 @@ const TOOLS = [
       type: 'object',
       properties: {
         path: PICTURE,
-        output: { type: 'string', description: 'Output SVG path. Defaults to the input path with .svg.' },
+        output: { type: 'string', description: 'Output path. Defaults to the input path with the ending of the format.' },
+        ...MADE,
         ...SETTINGS,
       },
       required: ['path'],
@@ -686,6 +734,7 @@ const TOOLS = [
       properties: {
         path: { type: 'string', description: 'The same input picture as before.' },
         output: { type: 'string', description: 'Defaults to the output of the last call.' },
+        ...MADE,
         ...SETTINGS,
       },
       required: ['path'],
@@ -707,6 +756,7 @@ const TOOLS = [
         recursive: { type: 'boolean', description: 'Subfolders too.' },
         outputDir: { type: 'string', description: 'Write the SVGs here, with the same subfolders. Default: next to each picture.' },
         overwrite: { type: 'boolean', description: 'Replace SVGs that exist already. Default false.' },
+        ...MADE,
         colours: SETTINGS.colours,
         palette: SETTINGS.palette,
         removeBackground: SETTINGS.removeBackground,
@@ -780,7 +830,7 @@ function checkArguments(tool, given) {
   const out = {};
   const problems = [];
   for (const [name, raw] of Object.entries(given || {})) {
-    const key = props[name] ? name : name.replace(/color/g, 'colour');
+    const key = props[name] ? name : name.replace(/([cC])olor/g, '$1olour');
     const rule = props[key];
     if (!rule) {
       problems.push('unknown argument `' + name + '` (known: ' + Object.keys(props).join(', ') + ')');
@@ -875,6 +925,8 @@ async function callTool(name, given) {
     }
     // "More detail" has to move a palette size that an earlier call nailed down.
     if ((args.detail || args.notes) && args.colours === undefined) delete last.colours;
+    // Another format, another file name.
+    if (args.format && args.format !== (last.format || 'svg')) delete last.output;
     args = { ...last, ...args };
   }
   const opts = { ...args, detailScale: detailScale(args.detail) };

@@ -1,8 +1,8 @@
 # png2svg
 
-**PNG, JPEG and BMP to clean SVG, printable STL and multicolour 3MF. On your machine, in seconds.**
+**Pictures to clean SVG, PDF, DXF, stickers and 3D prints. On your machine, in seconds.**
 
-Open a picture and the SVG is there. Click a colour to tidy it up, export. No upload, no account, no credits.
+Open a picture (PNG, JPEG, WebP, HEIC, AVIF, GIF, TIFF, BMP or ICO) and the vector graphic is there. Click a colour to tidy it up, export. No upload, no account, no credits.
 
 **[Download for Windows](https://github.com/tariktech7/png2svg/releases/latest)** · [Command line](docs/CLI.md) · [AI / MCP](docs/MCP.md) · [Build from source](#build-from-source) · [MIT license](LICENSE) · [Code signing policy](CODE_SIGNING.md)
 
@@ -16,8 +16,12 @@ Like it? [Buy me a coffee](https://paypal.me/TarikCiftci)
 - **Gradients, not bands.** A smooth sky or a shaded surface becomes one linear or radial gradient instead of a stack of flat stripes.
 - **Colours you tidy with a click.** Click a colour in the palette or in the picture, Ctrl+click more, and *Merge* or *Remove* is right there. Drag one colour onto another to merge them. Everything not picked is dimmed, so you see what you are about to change.
 - **See it before you export.** *Split* puts a slider between the original and the SVG, *Side by side* shows both, and holding `O` flashes the original.
-- **Print it.** One click to a 3MF with one part per colour, so Bambu Studio or PrusaSlicer colours it by itself, or an STL with a raised relief.
-- **Private and fast.** Everything runs locally on all cores. A 2-megapixel photo takes two to four seconds, a logo a fraction of one.
+- **The file you need.** SVG, PDF, EPS, DXF for laser and CNC, PNG in any size, ICO. Or copy the result straight into Word, a chat or Figma.
+- **Turn it into something.** A sticker with a border and a cut line, a page to paint by numbers, or plain outlines.
+- **Print it in 3D.** One click to a 3MF with one part per colour, so Bambu Studio or PrusaSlicer colours it by itself, or an STL with a raised relief.
+- **Private and fast.** Everything runs locally on all cores. A 2-megapixel photo takes one to two seconds, a logo a fraction of one.
+
+![A sticker with its border and the cut line around it](docs/img/sticker.png)
 
 ![Split view: the original on the left, the SVG with its gradient sky on the right](docs/img/split.png)
 
@@ -58,7 +62,7 @@ Every run writes `%TEMP%\png2svg-setup.log`.
 
 1. **Open** a picture: drop it on the window, `Ctrl+O`, or paste it with `Ctrl+V`.
 2. **Tidy the colours**: click, `Ctrl+click`, then `M` merges and `Delete` removes. `R` changes a colour, `G` removes the background. *Areas* on the left picks single shapes instead of whole colours.
-3. **Export**: `Ctrl+S` writes the SVG next to the picture. The *3D print* section of the panel shows the model and writes STL or 3MF.
+3. **Export**: pick a format, and `Ctrl+S` writes the file next to the picture. *Turn it into* makes stickers and pages to paint. The *3D print* section of the panel shows the model and writes STL or 3MF.
 
 `F1` lists every key. `Ctrl+Z` undoes anything.
 
@@ -69,6 +73,8 @@ Every run writes `%TEMP%\png2svg-setup.log`.
 ```powershell
 png2svg convert logo.png                         # logo.svg next to it
 png2svg convert pictures -r --out-dir svg        # a whole folder
+png2svg convert logo.png --format pdf            # also eps, dxf, png, ico
+png2svg convert logo.png --make sticker --remove-background
 png2svg convert badge.png --3mf --width-mm 80    # for the 3D printer
 png2svg convert logo.png --colors 6 --remove-background
 ```
@@ -87,7 +93,7 @@ picture → colours per pixel (Oklab, edges read apart) → shared borders betwe
         → gradients for smooth ramps → SVG
 ```
 
-Neighbouring areas share one border, so there are no gaps or overlaps between them. The engine is dependency-free Rust; `eframe`/`egui` draws the window and `windows-sys` supplies the file dialogs. `PNG2SVG_TIMING=1` prints how long each step took.
+Neighbouring areas share one border, so there are no gaps or overlaps between them. The engine is dependency-free Rust; `eframe`/`egui` draws the window and `windows-sys` supplies the file dialogs. Pictures other than PNG, JPEG, BMP and ICO are read by the decoders of Windows; HEIC and AVIF need the free extensions from the Microsoft Store where Windows does not have them yet. `PNG2SVG_TIMING=1` prints how long each step took.
 
 Known limit: a soft glow over a sky that already runs from one colour to another (a sunset haze) is neither one straight nor one round gradient, and still shows steps.
 
