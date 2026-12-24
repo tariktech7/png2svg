@@ -3,13 +3,16 @@
 //! The command line, the batch window and the editor all go through here, so
 //! what the editor shows can never drift from what the command line writes.
 
+use std::sync::Arc;
+
+use crate::art::{Art, Make};
 use crate::editor::Origin;
 use crate::cli::{Config, FitMode};
 use crate::curve;
 use crate::image::{Image, Rgba};
 use crate::outline::{self, Graph};
 use crate::quantize::Quantized;
-use crate::svg::{self, Layer, Options as SvgOptions, Ring};
+use crate::svg::{self, Layer, Ring};
 
 /// Resample the source and rescale the pixel-based tolerances to match.
 ///
@@ -186,7 +189,7 @@ pub struct Geometry {
 pub struct Outlines {
     /// What the labels and colours were before the first edit, when there were
     /// edits: the pixels of the picture still show that.
-    pub origin: Option<std::sync::Arc<Origin>>,
+    pub origin: Option<Arc<Origin>>,
     key: Option<(u64, bool, u64, usize)>,
     graph: Option<Graph>,
     gradients: Vec<crate::gradient::Gradient>,
@@ -579,34 +582,53 @@ pub fn analyse(layers: &[Layer], w: usize, h: usize) -> Geometry {
     g
 }
 
-/// Render the whole document and return it together with its layers.
-pub fn render(r: &Reduced, title: Option<&str>) -> (String, Vec<Layer>) {
-    let (q, cfg) = (&r.q, &r.cfg);
-    let layers = build_layers_from(&q.labels, &q.palette, q.width, q.height, Some(&r.source), cfg);
-    (document(&layers, q.width, q.height, cfg, title), layers)
+/// Trace a picture and make of it what the settings ask for. The first of the
+/// two is the plain picture, for the report and the 3D print.
+pub fn render(r: &Reduced) -> (Arc<Vec<Layer>>, Art) {
+    let q = &r.q;
+    let map = LabelMap { labels: &q.labels, palette: &q.palette, w: q.width, h: q.height, version: 0 };
+    make(&map, Some(&r.source), &r.cfg, &mut Outlines::default())
+}
+
+/// A label map to trace. `version` has to change whenever the labels do.
+pub struct LabelMap<'a> {
+    pub labels: &'a [i32],
+    pub palette: &'a [Rgba],
+    pub w: usize,
+    pub h: usize,
+    pub version: u64,
+}
+
+/// The layers of a map, and the page made of them.
+pub fn make(
+    map: &LabelMap,
+    source: Option<&Image>,
+    cfg: &Config,
+    cache: &mut Outlines,
+) -> (Arc<Vec<Layer>>, Art) {
+    let (w, h) = (map.w, map.h);
+    let layers =
+        Arc::new(build_layers_cached(map.labels, map.palette, w, h, source, cfg, map.version, cache));
+    let started = std::time::Instant::now();
+    let art = match cfg.art.make {
+        Make::Picture => Art::plain(layers.clone(), w, h),
+        Make::Sticker => crate::art::sticker(&layers, w, h, &cfg.art),
+        Make::Numbers => crate::art::numbers(map.labels, map.palette, w, h, &cfg.art),
+        Make::Outlines => match &cache.graph {
+            Some(graph) => crate::art::outlines(graph, &cfg.fit_params(), w, h),
+            None => Art::plain(Arc::default(), w, h),
+        },
+    };
+    if cfg.art.make != Make::Picture {
+        timing(cfg.art.make.name(), started);
+    }
+    (layers, art)
 }
 
 /// Write layers as an SVG document.
+#[cfg(test)]
 pub fn document(layers: &[Layer], w: usize, h: usize, cfg: &Config, title: Option<&str>) -> String {
-    let started = std::time::Instant::now();
-    let document = svg::render(layers, &svg_options(cfg, w, h), title);
-    timing("svg", started);
-    document
-}
-
-/// The SVG writer options for a configuration. One place, so the cached and the
-/// uncached path cannot drift apart.
-fn svg_options(cfg: &Config, w: usize, h: usize) -> SvgOptions {
-    SvgOptions {
-        width: w,
-        height: h,
-        precision: cfg.precision,
-        include_size: cfg.include_size,
-        scale: cfg.scale,
-        background: cfg.background,
-        optimize: cfg.optimize,
-        stroke: cfg.seam_cover,
-    }
+    crate::export::svg(&Art::plain(Arc::new(layers.to_vec()), w, h), cfg, title)
 }
 
 #[cfg(test)]

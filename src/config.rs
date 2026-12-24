@@ -401,6 +401,8 @@ fn apply_key(
             ov.palette = Some(crate::cli::palette_from_text(&as_text(value))?);
         }
         "auto" => ov.auto = Some(as_bool(value)?),
+        "format" => ov.format = Some(crate::cli::parse_format(&as_text(value))?),
+        "make" => ov.make = Some(crate::cli::parse_make(&as_text(value))?),
         "json" => ov.json = Some(as_bool(value)?),
         "quiet" => ov.quiet = Some(as_bool(value)?),
         "report" => ov.report = Some(as_bool(value)?),

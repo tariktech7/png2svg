@@ -176,14 +176,19 @@ fn multiple_images() -> Vec<PathBuf> {
     Vec::new()
 }
 
-/// Choose where an SVG goes.
-pub fn save_svg(default_name: &str) -> Option<PathBuf> {
-    dialog(
-        true,
-        "Export SVG",
-        "SVG (*.svg)\0*.svg\0All files\0*.*\0\0",
-        default_name,
-    )
+/// Choose where an export goes. Every format of a page can be picked in the
+/// box, `first` stands on top.
+pub fn save_as(default_name: &str, first: crate::export::Format) -> Option<PathBuf> {
+    let mut all: Vec<_> = crate::export::Format::ALL.into_iter().filter(|f| !f.is_solid()).collect();
+    all.sort_by_key(|f| *f != first);
+    let filter: String = all
+        .iter()
+        .map(|f| {
+            let e = f.extension();
+            format!("{} (*.{e})\0*.{e}\0", e.to_uppercase())
+        })
+        .collect();
+    dialog(true, "Export", &format!("{filter}\0"), default_name)
 }
 
 /// Choose where a printable STL goes.

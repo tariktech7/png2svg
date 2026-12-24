@@ -84,7 +84,7 @@ pub fn smooth(img: &Image, strength: f64) -> Image {
 
 /// The mean over a square of `reach` pixels to every side, cut off at the edge
 /// of the picture. The cost does not depend on the reach.
-fn box_mean(src: &[f32], w: usize, h: usize, reach: usize) -> Vec<f32> {
+pub fn box_mean(src: &[f32], w: usize, h: usize, reach: usize) -> Vec<f32> {
     let mut across = vec![0f32; w * h];
     rows(&mut across, w, |first, part| {
         for (from, to) in src[first * w..].chunks(w).zip(part.chunks_mut(w)) {

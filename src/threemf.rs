@@ -11,10 +11,9 @@
 //! the slicer. Each part carries its own material, which is what sets the colour
 //! per part in PrusaSlicer, Orca, Bambu Studio and the rest.
 //!
-//! The ZIP is written without compression: a picture is a few hundred kilobytes
-//! and every slicer reads stored entries. That keeps this module dependency-free,
-//! which is the rule for the engine half of the program.
+//! The model is packed, which makes the file a fraction of the STL.
 
+use crate::deflate::{crc32, deflate};
 use crate::stl::Triangle;
 
 /// The colour of the body under the areas, in the 3MF, when a part comes from
@@ -236,40 +235,40 @@ fn escape(text: &str) -> String {
 
 // --------------------------------------------------------------------- zip ----
 
-/// A ZIP with stored entries: no compression, no dependency, every reader takes
-/// it.
+/// A ZIP with packed entries.
 fn zip(files: &[(&str, String)]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut central = Vec::new();
     for (name, body) in files {
         let bytes = body.as_bytes();
-        let crc = crc32(bytes);
+        let crc = crc32(&[bytes]);
+        let packed = deflate(bytes, true);
         let offset = out.len() as u32;
         // Local file header. A fixed date (1980-01-01) keeps the file the same
         // for the same model, which makes a test able to compare bytes.
         out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
         out.extend_from_slice(&20u16.to_le_bytes()); // version needed
         out.extend_from_slice(&0u16.to_le_bytes()); // flags
-        out.extend_from_slice(&0u16.to_le_bytes()); // method: stored
+        out.extend_from_slice(&8u16.to_le_bytes()); // method: deflate
         out.extend_from_slice(&0u16.to_le_bytes()); // time
         out.extend_from_slice(&33u16.to_le_bytes()); // date: 1980-01-01
         out.extend_from_slice(&crc.to_le_bytes());
-        out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(packed.len() as u32).to_le_bytes());
         out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
         out.extend_from_slice(&(name.len() as u16).to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes()); // extra length
         out.extend_from_slice(name.as_bytes());
-        out.extend_from_slice(bytes);
+        out.extend_from_slice(&packed);
 
         central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
         central.extend_from_slice(&20u16.to_le_bytes()); // version made by
         central.extend_from_slice(&20u16.to_le_bytes()); // version needed
         central.extend_from_slice(&0u16.to_le_bytes()); // flags
-        central.extend_from_slice(&0u16.to_le_bytes()); // method
+        central.extend_from_slice(&8u16.to_le_bytes()); // method
         central.extend_from_slice(&0u16.to_le_bytes()); // time
         central.extend_from_slice(&33u16.to_le_bytes()); // date
         central.extend_from_slice(&crc.to_le_bytes());
-        central.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        central.extend_from_slice(&(packed.len() as u32).to_le_bytes());
         central.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
         central.extend_from_slice(&(name.len() as u16).to_le_bytes());
         central.extend_from_slice(&0u16.to_le_bytes()); // extra
@@ -292,23 +291,6 @@ fn zip(files: &[(&str, String)]) -> Vec<u8> {
     out.extend_from_slice(&cd_offset.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes()); // comment length
     out
-}
-
-/// The usual CRC-32, as a ZIP needs it.
-fn crc32(data: &[u8]) -> u32 {
-    let mut table = [0u32; 256];
-    for (i, slot) in table.iter_mut().enumerate() {
-        let mut c = i as u32;
-        for _ in 0..8 {
-            c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
-        }
-        *slot = c;
-    }
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in data {
-        crc = table[((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
-    }
-    crc ^ 0xFFFF_FFFF
 }
 
 #[cfg(test)]
@@ -398,6 +380,7 @@ mod tests {
             assert!(text.contains(name), "missing {name}");
         }
         assert_eq!(&bytes[bytes.len() - 22..bytes.len() - 18], b"PK\x05\x06");
+        assert!(!text.contains("<vertex"), "the model is packed");
     }
 
     #[test]
@@ -409,11 +392,5 @@ mod tests {
         assert_eq!(num(0.0001), "0.0001");
         assert_eq!(num(12.345678), "12.3457");
         assert_eq!(num(f64::NAN), "0");
-    }
-
-    #[test]
-    fn the_checksum_matches_the_known_value() {
-        // "123456789" has the well known CRC-32 0xCBF43926.
-        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
     }
 }

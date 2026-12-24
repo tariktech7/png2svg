@@ -7,6 +7,7 @@
 //! picture stands in while the sharp one is on its way.
 
 use super::*;
+use crate::art::Frame;
 use crate::preview::View;
 use std::sync::mpsc::{channel, Receiver};
 
@@ -76,15 +77,25 @@ impl EditorApp {
                 }))
             }
             _ => {
-                let layers = self.layers.clone();
-                Some(Box::new(move |v| crate::preview::draw(&layers, v)))
+                let art = self.art.clone();
+                Some(Box::new(move |v| crate::preview::draw_art(&art, v)))
             }
+        }
+    }
+
+    /// The part of the plane one side fills. A sticker is larger than its
+    /// picture.
+    fn page_of(&self, side: Side) -> Frame {
+        match (side, &self.editor) {
+            (Side::Result, _) if self.art.frame.width > 0 => self.art.frame,
+            (_, Some(e)) => Frame { x: 0, y: 0, width: e.width, height: e.height },
+            _ => Frame { x: 0, y: 0, width: 1, height: 1 },
         }
     }
 
     /// Collect what is finished and order what the view needs.
     fn refresh_lens(&mut self, ctx: &egui::Context, side: Side, view: View) {
-        let (w, h) = self.editor.as_ref().map_or((1, 1), |e| (e.width, e.height));
+        let page = self.page_of(side);
         let Some(paint) = self.painter_of(side) else { return };
         let lens = &mut self.lenses[side as usize];
         let name = if side == Side::Original { "original" } else { "result" };
@@ -107,9 +118,10 @@ impl EditorApp {
             }
         }
         if lens.base.as_ref().map_or(true, |b| b.0 != lens.content) {
-            let scale = (BASE as f64 / w.max(h) as f64).min(1.0);
+            let scale = (BASE as f64 / page.width.max(page.height) as f64).min(1.0);
             let size = |n: usize| ((n as f64 * scale).ceil() as usize).max(1);
-            let whole = View { width: size(w), height: size(h), scale, x: 0.0, y: 0.0 };
+            let (x, y) = (page.x as f64, page.y as f64);
+            let whole = View { width: size(page.width), height: size(page.height), scale, x, y };
             let image = colour_image([whole.width, whole.height], &paint(&whole));
             lens.base = Some((lens.content, ctx.load_texture(name, image, egui::TextureOptions::LINEAR)));
         }
@@ -127,9 +139,19 @@ impl EditorApp {
         }
     }
 
-    /// The part of the picture that a pane shows, in real pixels of the screen.
-    fn view_of(&self, pane: egui::Rect, image: egui::Rect, ppp: f32) -> View {
-        let seen = image.intersect(pane);
+    /// Where the page of a side lies on the screen when the picture lies at
+    /// `image`.
+    fn page_rect(&self, side: Side, image: egui::Rect) -> egui::Rect {
+        let f = self.page_of(side);
+        egui::Rect::from_min_size(
+            image.min + egui::vec2(f.x as f32, f.y as f32) * self.zoom,
+            egui::vec2(f.width as f32, f.height as f32) * self.zoom,
+        )
+    }
+
+    /// The part of a page that a pane shows, in real pixels of the screen.
+    fn view_of(&self, side: Side, pane: egui::Rect, image: egui::Rect, ppp: f32) -> View {
+        let seen = self.page_rect(side, image).intersect(pane);
         let empty = View { width: 0, height: 0, scale: 1.0, x: 0.0, y: 0.0 };
         if !seen.is_positive() {
             return empty;
@@ -178,13 +200,17 @@ impl EditorApp {
                 l >= 0 && colours[l as usize]
             }
         };
-        let spot = |i: usize, from: f64, n: usize| ((from + (i as f64 + 0.5) / view.scale).max(0.0) as usize).min(n - 1);
-        let xs: Vec<usize> = (0..view.width).map(|x| spot(x, view.x, ed.width)).collect();
+        // The page can be larger than the picture: there is nothing to pick.
+        let spot = |i: usize, from: f64, n: usize| {
+            let at = from + (i as f64 + 0.5) / view.scale;
+            (at >= 0.0 && at < n as f64).then_some(at as usize)
+        };
+        let xs: Vec<Option<usize>> = (0..view.width).map(|x| spot(x, view.x, ed.width)).collect();
         let mask: Vec<bool> = (0..view.height)
             .flat_map(|y| {
                 let sy = spot(y, view.y, ed.height);
                 let (xs, on) = (&xs, &on);
-                xs.iter().map(move |&sx| on(sx, sy))
+                xs.iter().map(move |&sx| sx.zip(sy).map_or(false, |(x, y)| on(x, y)))
             })
             .collect();
         let dark = egui::Color32::from_rgba_premultiplied(8, 9, 11, if hover.is_some() { 140 } else { 165 });
@@ -291,8 +317,10 @@ impl EditorApp {
 
         self.stage = pane;
         if self.fit_pending && pane.x > 40.0 && pane.y > 40.0 {
-            self.zoom = ((pane.x - 48.0) / w).min((pane.y - 48.0) / h).clamp(0.02, MAX_ZOOM);
-            self.pan = (pane - egui::vec2(w, h) * self.zoom) / 2.0;
+            let page = self.page_of(Side::Result);
+            let whole = egui::vec2(page.width as f32, page.height as f32);
+            self.zoom = ((pane.x - 48.0) / whole.x).min((pane.y - 48.0) / whole.y).clamp(0.02, MAX_ZOOM);
+            self.pan = (pane - whole * self.zoom) / 2.0 - egui::vec2(page.x as f32, page.y as f32) * self.zoom;
             self.fit_pending = false;
         }
         // A spot from the report lands in the middle, at a zoom where an edge
@@ -314,9 +342,9 @@ impl EditorApp {
 
         let image = |pane: egui::Rect| egui::Rect::from_min_size(pane.min + self.pan, size);
         let (on_left, on_right) = (image(left), image(right));
-        let window = self.view_of(right, on_right, ctx.pixels_per_point());
+        let window = self.view_of(Side::Result, right, on_right, ctx.pixels_per_point());
         if side || split || view == ViewMode::Original {
-            let same = self.view_of(left, on_left, ctx.pixels_per_point());
+            let same = self.view_of(Side::Original, left, on_left, ctx.pixels_per_point());
             self.refresh_lens(&ctx, Side::Original, same);
         }
         if view != ViewMode::Original {
@@ -329,7 +357,7 @@ impl EditorApp {
                 self.paint_pane(ui, left, on_left, Side::Original, board);
                 self.paint_pane(ui, right, on_right, Side::Result, board);
                 caption(ui, left, "Original", false);
-                caption(ui, right, "SVG", false);
+                caption(ui, right, "Result", false);
             }
             ViewMode::Split => {
                 let seam = full.left() + full.width() * self.wipe;
@@ -340,7 +368,7 @@ impl EditorApp {
                 self.paint_pane(ui, b, on_right, Side::Result, board);
                 paint_seam(&ui.painter_at(full), full, seam);
                 caption(ui, a, "Original", false);
-                caption(ui, b, "SVG", true);
+                caption(ui, b, "Result", true);
             }
             ViewMode::Original => {
                 self.paint_pane(ui, full, on_left, Side::Original, board);
@@ -482,8 +510,9 @@ impl EditorApp {
     fn paint_pane(&self, ui: &egui::Ui, pane: egui::Rect, image: egui::Rect, side: Side, board: egui::TextureId) {
         let painter = ui.painter_at(pane);
         let whole = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
-        let squares = egui::Rect::from_min_size(egui::Pos2::ZERO, image.size() / 20.0);
-        painter.image(board, image, squares, egui::Color32::WHITE);
+        let page = self.page_rect(side, image);
+        let squares = egui::Rect::from_min_size(egui::Pos2::ZERO, page.size() / 20.0);
+        painter.image(board, page, squares, egui::Color32::WHITE);
         let ppp = ui.ctx().pixels_per_point();
         let place = |v: &View| {
             let at = egui::vec2(v.x as f32, v.y as f32) * self.zoom;
@@ -496,11 +525,11 @@ impl EditorApp {
         };
         let lens = &self.lenses[side as usize];
         let sharp = lens.sharp.as_ref().filter(|s| s.content == lens.content);
-        let seen = image.intersect(pane);
+        let seen = page.intersect(pane);
         let covered = sharp.map_or(false, |s| place(&s.view).expand(1.0).contains_rect(seen));
         if !covered {
             if let Some((_, tex)) = &lens.base {
-                painter.image(tex.id(), image, whole, egui::Color32::WHITE);
+                painter.image(tex.id(), page, whole, egui::Color32::WHITE);
             }
         }
         if let Some(s) = sharp {
@@ -532,7 +561,7 @@ impl EditorApp {
         draw_logo(ui, mark);
         ui.add_space(10.0);
         ui.label(egui::RichText::new("Drop a picture here").size(20.0).color(TEXT));
-        ui.label(egui::RichText::new("PNG, JPEG, WebP, HEIC and more become a clean SVG.").size(13.0).color(DIM));
+        ui.label(egui::RichText::new("PNG, JPEG, WebP, HEIC and more become clean vector graphics.").size(13.0).color(DIM));
         ui.add_space(10.0);
         if strong_button(ui, "Open a picture\u{2026}", 200.0).clicked() {
             self.open_dialog();

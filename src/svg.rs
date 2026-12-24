@@ -355,7 +355,77 @@ impl Pen {
     }
 }
 
+/// What a part of the drawing is painted with.
+#[derive(Clone, Copy)]
+pub enum Paint<'a> {
+    Flat(Rgba),
+    /// With its place among all gradients of the drawing.
+    Shaded(usize, &'a crate::gradient::Gradient),
+}
+
+/// One area to fill: every format that knows curves writes these in order.
+pub struct Part<'a> {
+    pub paint: Paint<'a>,
+    /// The colour of the layer; its alpha counts for gradients as well.
+    pub color: Rgba,
+    pub rings: Vec<&'a Ring>,
+    /// It fills the whole canvas instead of its rings.
+    pub ground: bool,
+    /// Borders that get a line of the same colour, so nothing shines through
+    /// between two areas.
+    pub seams: Vec<&'a Ring>,
+    /// Every outline gets that line instead: the width.
+    pub outline: Option<f64>,
+}
+
+/// Cut the layers into areas to fill. `cover` is the width of the seam cover.
+pub fn parts(layers: &[Layer], w: usize, h: usize, cover: f64) -> Vec<Part<'_>> {
+    // Writing the covered borders a second time is worth it for artwork. In a
+    // photo every area borders on dozens of similar ones: there a thin outline
+    // of its own colour does the job at no cost.
+    let borders: usize = layers.iter().flat_map(|l| &l.seams).map(Ring::len).sum();
+    let simple = cover > 0.0 && borders > SIMPLE_COVER;
+    let covered = simple && paints_all(layers, w, h);
+    let mut out = Vec::new();
+    let mut number = 0;
+    for (index, layer) in layers.iter().enumerate() {
+        // The plain part first, then one for each gradient.
+        let mut shaded = [vec![false; layer.rings.len()], vec![false; layer.seams.len()]];
+        for s in &layer.shades {
+            s.rings.iter().for_each(|&i| shaded[0][i] = true);
+            s.seams.iter().for_each(|&i| shaded[1][i] = true);
+        }
+        let mut buried = vec![false; layer.rings.len()];
+        layer.buried.iter().for_each(|&i| buried[i] = cover > 0.0);
+        let rest = |of: &[bool]| (0..of.len()).filter(|&i| !of[i]).collect::<Vec<_>>();
+        let mut part = |paint, rings: &[usize], seams: &[usize], ground: bool| {
+            let rings = rings.iter().filter(|&&i| !ground && !buried[i]).map(|&i| &layer.rings[i]);
+            let seams = seams.iter().filter(|_| cover > 0.0 && !simple).map(|&i| &layer.seams[i]);
+            let part = Part {
+                paint,
+                color: layer.color,
+                rings: rings.collect(),
+                ground,
+                seams: seams.collect(),
+                outline: simple.then(|| cover.min(0.6)),
+            };
+            if ground || part.rings.iter().any(|r| r.len() > 0) {
+                out.push(part);
+            }
+        };
+        // The thin outline still lets a trace of the ground through. So when
+        // the whole canvas is painted, the first colour becomes the ground.
+        part(Paint::Flat(layer.color), &rest(&shaded[0]), &rest(&shaded[1]), index == 0 && covered);
+        for s in &layer.shades {
+            part(Paint::Shaded(number, &s.gradient), &s.rings, &s.seams, false);
+            number += 1;
+        }
+    }
+    out
+}
+
 /// Builds a complete SVG document from colour layers (screen output).
+#[cfg(test)]
 pub fn render(layers: &[Layer], opts: &Options, title: Option<&str>) -> String {
     render_styled(layers, opts, None, title)
 }
@@ -364,6 +434,19 @@ pub fn render(layers: &[Layer], opts: &Options, title: Option<&str>) -> String {
 /// output, `Some` selects millimetre sizes and/or an explicit fill rule.
 pub fn render_styled(
     layers: &[Layer],
+    opts: &Options,
+    style: Option<&RenderStyle>,
+    title: Option<&str>,
+) -> String {
+    render_lines(layers, &[], (0, 0), opts, style, title)
+}
+
+/// The same with lines on top. `origin` is the place of the drawing that comes
+/// into the top left corner.
+pub fn render_lines(
+    layers: &[Layer],
+    lines: &[crate::art::Line],
+    origin: (i64, i64),
     opts: &Options,
     style: Option<&RenderStyle>,
     title: Option<&str>,
@@ -377,8 +460,8 @@ pub fn render_styled(
         out.push_str(&format!("<!-- {} -->\n", escape(t).replace("--", "- -")));
     }
     out.push_str(&format!(
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {} {}\"",
-        w, h
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"{} {} {} {}\"",
+        origin.0, origin.1, w, h
     ));
     if opts.include_size {
         match style.and_then(|s| s.mm_per_px) {
@@ -397,8 +480,12 @@ pub fn render_styled(
     out.push_str(" shape-rendering=\"geometricPrecision\">\n");
 
     if let Some(bg) = opts.background {
+        let place = match origin {
+            (0, 0) => String::new(),
+            (x, y) => format!("x=\"{x}\" y=\"{y}\" "),
+        };
         out.push_str(&format!(
-            "  <rect width=\"{}\" height=\"{}\" fill=\"{}\"/>\n",
+            "  <rect {place}width=\"{}\" height=\"{}\" fill=\"{}\"/>\n",
             w,
             h,
             bg.to_hex()
@@ -417,81 +504,68 @@ pub fn render_styled(
         }
         out.push_str("  </defs>\n");
     }
-    let mut number = 0;
 
-    // Writing the covered borders a second time is worth it for artwork. In a
-    // photo every area borders on dozens of similar ones: there a thin outline
-    // of its own colour does the job at no cost.
-    let cover = opts.stroke > 0.0;
-    let borders: usize = layers.iter().flat_map(|l| &l.seams).map(Ring::len).sum();
-    let simple = cover && borders > SIMPLE_COVER;
-    let covered = simple && paints_all(layers, opts.width, opts.height);
-
-    for (index, layer) in layers.iter().enumerate() {
+    for part in parts(layers, w, h, opts.stroke) {
+        let fill = match part.paint {
+            Paint::Flat(c) => c.to_hex(),
+            Paint::Shaded(number, _) => format!("url(#g{number})"),
+        };
         // A palette colour can be translucent when the picture is; `#rrggbb`
         // has no alpha channel, so it travels as `fill-opacity`.
-        let alpha = if layer.color.a < 255 {
-            format!(" fill-opacity=\"{}\"", fmt_num(layer.color.a as f64 / 255.0, 3))
+        let alpha = if part.color.a < 255 {
+            format!(" fill-opacity=\"{}\"", fmt_num(part.color.a as f64 / 255.0, 3))
         } else {
             String::new()
         };
-        // The plain part first, then one path for each gradient.
-        let mut shaded = [vec![false; layer.rings.len()], vec![false; layer.seams.len()]];
-        for s in &layer.shades {
-            s.rings.iter().for_each(|&i| shaded[0][i] = true);
-            s.seams.iter().for_each(|&i| shaded[1][i] = true);
+        let mut pen = Pen::new(mode, opts.precision);
+        if part.ground {
+            let (w, h) = (w as f64, h as f64);
+            pen.polygon(&[(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)]);
         }
-        let mut buried = vec![false; layer.rings.len()];
-        layer.buried.iter().for_each(|&i| buried[i] = true);
-        let rest = |of: &[bool]| (0..of.len()).filter(|&i| !of[i]).collect::<Vec<_>>();
-        let mut parts = vec![(layer.color.to_hex(), rest(&shaded[0]), rest(&shaded[1]))];
-        for s in &layer.shades {
-            parts.push((format!("url(#g{number})"), s.rings.clone(), s.seams.clone()));
-            number += 1;
+        for ring in &part.rings {
+            match ring {
+                Ring::Polygon(p) => pen.polygon(p),
+                Ring::Cubic(c) => pen.curves(c, true),
+            }
         }
-        for (part, (fill, rings, seams)) in parts.into_iter().enumerate() {
+        if pen.d.is_empty() {
+            continue;
+        }
+        let outline = part.outline.map_or(String::new(), |width| {
+            format!(" stroke=\"{fill}\" stroke-width=\"{}\" stroke-linejoin=\"round\"", fmt_num(width, 2))
+        });
+        for text in ["  <path fill=\"", &fill, "\"", &alpha, &outline, " fill-rule=\"", fill_rule.as_str(), "\" d=\"", &pen.d, "\"/>\n"] {
+            out.push_str(text);
+        }
+        if !part.seams.is_empty() {
             let mut pen = Pen::new(mode, opts.precision);
-            // The thin outline still lets a trace of the ground through. So
-            // when the whole canvas is painted, the first colour becomes the
-            // ground.
-            let ground = part == 0 && index == 0 && covered;
-            if ground {
-                let (w, h) = (opts.width as f64, opts.height as f64);
-                let canvas = [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)];
-                pen.polygon(&canvas);
-            }
-            for i in rings {
-                if ground || cover && buried[i] {
-                    continue;
-                }
-                match &layer.rings[i] {
-                    Ring::Polygon(p) => pen.polygon(p),
-                    Ring::Cubic(c) => pen.curves(c, true),
-                }
-            }
-            if pen.d.is_empty() {
-                continue;
-            }
-            let outline = if simple {
-                format!(" stroke=\"{fill}\" stroke-width=\"{}\" stroke-linejoin=\"round\"", fmt_num(opts.stroke.min(0.6), 2))
-            } else {
-                String::new()
-            };
-            for part in ["  <path fill=\"", &fill, "\"", &alpha, &outline, " fill-rule=\"", fill_rule.as_str(), "\" d=\"", &pen.d, "\"/>\n"] {
-                out.push_str(part);
-            }
-            if cover && !simple && !seams.is_empty() {
-                let mut pen = Pen::new(mode, opts.precision);
-                for i in seams {
-                    pen.open(&layer.seams[i]);
-                }
-                out.push_str(&format!(
-                    "  <path fill=\"none\" stroke=\"{fill}\" stroke-width=\"{}\" stroke-linejoin=\"round\" vector-effect=\"non-scaling-stroke\" d=\"{}\"/>\n",
-                    fmt_num(opts.stroke, 2),
-                    pen.d,
-                ));
+            part.seams.iter().for_each(|s| pen.open(s));
+            out.push_str(&format!(
+                "  <path fill=\"none\" stroke=\"{fill}\" stroke-width=\"{}\" stroke-linejoin=\"round\" vector-effect=\"non-scaling-stroke\" d=\"{}\"/>\n",
+                fmt_num(opts.stroke, 2),
+                pen.d,
+            ));
+        }
+    }
+
+    // Lines of one look share a path.
+    for run in lines.chunk_by(|a, b| a.same_look(b)) {
+        let mut pen = Pen::new(mode, opts.precision);
+        for line in run {
+            match &line.path {
+                Ring::Cubic(c) => pen.curves(c, line.closed),
+                Ring::Polygon(p) if line.closed => pen.polygon(p),
+                open => pen.open(open),
             }
         }
+        let first = &run[0];
+        let name = if first.cut { "id=\"CutContour\" " } else { "" };
+        out.push_str(&format!(
+            "  <path {name}fill=\"none\" stroke=\"{}\" stroke-width=\"{}\" stroke-linecap=\"round\" stroke-linejoin=\"round\" d=\"{}\"/>\n",
+            first.color.to_hex(),
+            fmt_num(first.width, 3),
+            pen.d,
+        ));
     }
 
     out.push_str("</svg>\n");

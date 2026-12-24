@@ -10,10 +10,11 @@ use std::sync::Arc;
 
 use eframe::egui;
 
+use crate::art::Art;
 use crate::cli::{Config, Source};
 use crate::editor::Editor;
 use crate::image::Image;
-use crate::pipeline::Geometry;
+use crate::pipeline::{Geometry, LabelMap};
 use crate::preset::PresetKind;
 use crate::preview::rasterize_layers;
 use crate::svg::Layer;
@@ -21,6 +22,7 @@ use crate::svg::Layer;
 mod bars;
 mod batch;
 mod colours;
+mod export;
 mod panel;
 mod print;
 mod stage;
@@ -134,6 +136,8 @@ struct Built {
 struct Drawn {
     /// In the pixel size of the editor.
     layers: Arc<Vec<Layer>>,
+    /// The page made of them: what is shown and exported.
+    art: Arc<Art>,
     svg: String,
     geometry: Geometry,
     quality: crate::quality::Report,
@@ -268,6 +272,10 @@ pub struct EditorApp {
     panel_epoch: u32,
     /// The traced geometry, kept so a print export needs no second trace.
     layers: Arc<Vec<Layer>>,
+    /// The page made of it: the picture itself, a sticker, a page to paint.
+    art: Arc<Art>,
+    /// A file being written on a worker thread.
+    writing: Option<std::sync::mpsc::Receiver<Result<PathBuf, String>>>,
     /// 3D print: body thickness, printed size and the back of the model.
     stl_thickness: f64,
     stl_width: f64,
@@ -289,8 +297,8 @@ pub struct EditorApp {
     recent: Vec<PathBuf>,
     /// The file just written, shown with a button that leads to it.
     toast: Option<(PathBuf, std::time::Instant)>,
-    /// The SVG this session wrote: writing it again needs no question.
-    written: Option<PathBuf>,
+    /// The files this session wrote: writing one again needs no question.
+    written: Vec<PathBuf>,
     /// The label-map version the user kept on purpose, in a project file.
     kept_version: u64,
     /// V is held down. egui swallows the press of Ctrl+V, so a release without
@@ -411,6 +419,8 @@ impl EditorApp {
             closed_sections: Vec::new(),
             panel_epoch: 0,
             layers: Arc::default(),
+            art: Arc::default(),
+            writing: None,
             stl_thickness: crate::stl::DEFAULT_THICKNESS_MM,
             stl_width: crate::stl::DEFAULT_LONG_SIDE_MM,
             stl_height: crate::stl::DEFAULT_LONG_SIDE_MM,
@@ -422,7 +432,7 @@ impl EditorApp {
             stage: egui::Vec2::ZERO,
             recent: Vec::new(),
             toast: None,
-            written: None,
+            written: Vec::new(),
             kept_version: 0,
             v_down: false,
             color_drag: None,
@@ -607,7 +617,7 @@ impl EditorApp {
                     self.remember(path);
                 }
                 if self.input != path {
-                    self.written = None;
+                    self.written.clear();
                     self.project_path = None;
                 }
                 self.input = path;
@@ -682,7 +692,7 @@ impl EditorApp {
         let title = self.input.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let map = Map { labels: &labels, palette: &palette, w, h, version };
+            let map = LabelMap { labels: &labels, palette: &palette, w, h, version };
             let _ = tx.send(draw_document(&map, source.as_deref(), &cfg, cache, title.as_deref()));
         });
         self.drawing = Some(rx);
@@ -716,6 +726,9 @@ impl EditorApp {
 
     fn apply_drawn(&mut self, drawn: Drawn) {
         self.layers = drawn.layers;
+        // Another page wants to be seen as a whole.
+        self.fit_pending |= self.art.frame != drawn.art.frame;
+        self.art = drawn.art;
         self.svg = drawn.svg;
         self.geometry = drawn.geometry;
         self.quality = drawn.quality;
@@ -1017,7 +1030,7 @@ impl EditorApp {
         // The settings belong to this session; nothing is picked over them.
         self.auto = false;
         self.plan = None;
-        self.written = None;
+        self.written.clear();
         self.render();
         self.saved_version = self.editor.as_ref().map(|e| e.version()).unwrap_or(0);
         self.kept_version = self.saved_version;
@@ -1177,76 +1190,6 @@ impl EditorApp {
                 }
             }
         }
-    }
-
-    fn export(&mut self) {
-        if self.editor.is_none() {
-            self.fail("Open an image first.".to_string());
-            return;
-        }
-        let name = self
-            .input
-            .as_ref()
-            .and_then(|p| p.file_stem())
-            .map(|s| format!("{}.svg", s.to_string_lossy()))
-            .unwrap_or_else(|| "vector.svg".to_string());
-        let Some(path) = crate::dialog::save_svg(&name) else {
-            return;
-        };
-        self.write_svg(path);
-    }
-
-    fn write_svg(&mut self, path: PathBuf) {
-        self.finish_drawing();
-        match std::fs::write(&path, self.svg.as_bytes()) {
-            Ok(()) => {
-                self.note(format!("Wrote {}", path.display()));
-                self.written = Some(path.clone());
-                self.toast = Some((path, std::time::Instant::now()));
-            }
-            Err(e) => self.fail(format!("Cannot write {}: {}", path.display(), e)),
-        }
-    }
-
-    /// One press: the SVG next to its picture. A pasted picture has no place of
-    /// its own, so that one asks.
-    fn quick_export(&mut self) {
-        if self.editor.is_none() {
-            self.fail("Open an image first.".to_string());
-            return;
-        }
-        let Some(path) = self.input.as_ref().map(|p| p.with_extension("svg")) else {
-            self.export();
-            return;
-        };
-        // An SVG this session did not write may be somebody's work.
-        if path.exists()
-            && self.written.as_ref() != Some(&path)
-            && !crate::dialog::confirm(
-                "png2svg",
-                &format!(
-                    "{} exists already.\n\nReplace it?",
-                    path.file_name().unwrap_or_default().to_string_lossy()
-                ),
-            )
-        {
-            self.note("Nothing written. Ctrl+E picks another place.");
-            return;
-        }
-        self.write_svg(path);
-    }
-
-    fn copy_svg(&mut self, ctx: &egui::Context) {
-        self.finish_drawing();
-        if self.editor.is_none() {
-            self.fail("Open an image first.".to_string());
-            return;
-        }
-        ctx.copy_text(self.svg.clone());
-        self.note(format!(
-            "The SVG is on the clipboard ({} KB of text).",
-            self.svg.len().div_ceil(1024)
-        ));
     }
 
     /// The file just written, with the way to it.
@@ -1473,6 +1416,7 @@ impl EditorApp {
         self.shortcuts(ctx);
         self.batch_tick(ctx);
         self.poll_update(ctx);
+        self.poll_writing(ctx);
 
         // Drag and drop from Explorer.
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
@@ -1600,7 +1544,7 @@ fn build_document(
     let q = crate::quantize::quantize(&source, &trace_cfg.qopts(cfg.colors.clamp(2, 254)));
     crate::pipeline::timing("prepare and quantise", started);
     let editor = Editor::new(&q);
-    let map = Map {
+    let map = LabelMap {
         labels: &editor.labels,
         palette: &editor.palette,
         w: editor.width,
@@ -1620,18 +1564,9 @@ fn build_document(
     }
 }
 
-/// A label map to trace.
-struct Map<'a> {
-    labels: &'a [i32],
-    palette: &'a [crate::image::Rgba],
-    w: usize,
-    h: usize,
-    version: u64,
-}
-
 /// Trace a label map, write the SVG and hold it next to the picture.
 fn draw_document(
-    map: &Map,
+    map: &LabelMap,
     source: Option<&Image>,
     cfg: &Config,
     mut cache: crate::pipeline::Outlines,
@@ -1639,10 +1574,8 @@ fn draw_document(
 ) -> Drawn {
     let started = std::time::Instant::now();
     let (w, h) = (map.w, map.h);
-    let layers = crate::pipeline::build_layers_cached(
-        map.labels, map.palette, w, h, source, cfg, map.version, &mut cache,
-    );
-    let svg = crate::pipeline::document(&layers, w, h, cfg, title);
+    let (layers, art) = crate::pipeline::make(map, source, cfg, &mut cache);
+    let svg = crate::export::svg(&art, cfg, title);
     let geometry = crate::pipeline::analyse(&layers, w, h);
     // Only what the SVG paints counts, so a background that was removed on
     // purpose is no error, and a colour that was changed shows as a difference.
@@ -1651,12 +1584,13 @@ fn draw_document(
     });
     let ms = started.elapsed().as_millis();
     crate::pipeline::timing("trace and draw", started);
-    Drawn { layers: Arc::new(layers), svg, geometry, quality, cache, ms }
+    Drawn { layers, art: Arc::new(art), svg, geometry, quality, cache, ms }
 }
 
 /// Every section of the column on the right. The file that keeps the window
 /// keeps which of them are folded away.
-const SECTION_TITLES: [&str; 6] = ["Colours", "Kind of picture", "Shape", "Export", "3D print", "Check"];
+const SECTION_TITLES: [&str; 7] =
+    ["Colours", "Kind of picture", "Shape", "Turn it into", "Export", "3D print", "Check"];
 
 // -------------------------------------------------------------------- run ----
 

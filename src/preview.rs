@@ -5,6 +5,7 @@
 //! without an SVG viewer - by a person in a hurry or by an AI client that can
 //! look at a PNG but not at path data.
 
+use crate::art::{Art, Line};
 use crate::curve::cubic_at;
 use crate::gradient::Gradient;
 use crate::image::{Image, Rgba};
@@ -45,11 +46,39 @@ enum Fill<'a> {
 /// show, whatever order they are drawn in. The cost follows the length of the
 /// outlines and the size of the output, not the number of colours.
 pub fn draw(layers: &[Layer], view: &View) -> Vec<u8> {
+    draw_all(layers, 0, &[], view)
+}
+
+/// A page with its lines, the cut line too.
+pub fn draw_art(art: &Art, view: &View) -> Vec<u8> {
+    draw_all(&art.layers, art.ground, &art.lines, view)
+}
+
+/// The whole page in strips of a few megapixels, from top to bottom, so that a
+/// poster does not have to be in memory at once.
+pub fn draw_strips(art: &Art, view: &View, mut out: impl FnMut(&[u8])) {
+    let rows = (8_000_000 / view.width.max(1)).clamp(16, 8192);
+    for top in (0..view.height).step_by(rows) {
+        let height = rows.min(view.height - top);
+        out(&draw_art(art, &View { height, y: view.y + top as f64 / view.scale, ..*view }));
+    }
+}
+
+fn draw_all(layers: &[Layer], ground: usize, lines: &[Line], view: &View) -> Vec<u8> {
     let (w, h) = (view.width, view.height);
     let mut out = vec![0u8; w * h * 4];
     if w == 0 || h == 0 {
         return out;
     }
+    let (under, layers) = layers.split_at(ground.min(layers.len()));
+    let under: Vec<Stroke> = under
+        .iter()
+        .map(|layer| {
+            let mut edges = Vec::new();
+            layer.rings.iter().for_each(|ring| flatten(ring, view, 0, &mut edges));
+            Stroke::new(layer.color, edges)
+        })
+        .collect();
     let mut edges: Vec<Edge> = Vec::new();
     let mut fills: Vec<Fill> = Vec::new();
     for layer in layers {
@@ -75,18 +104,111 @@ pub fn draw(layers: &[Layer], view: &View) -> Vec<u8> {
         }
         fills.push(Fill::Flat([c.r as f32 * a, c.g as f32 * a, c.b as f32 * a, a]));
     }
+    let strokes: Vec<Stroke> = lines
+        .chunk_by(|a, b| a.same_look(b))
+        .map(|run| {
+            let mut edges = Vec::new();
+            run.iter().for_each(|line| widen(line, view, &mut edges));
+            Stroke::new(run[0].color, edges)
+        })
+        .collect();
     let threads = crate::parallel::threads().min(h.div_ceil(32)).max(1);
     let band = h.div_ceil(threads);
     std::thread::scope(|scope| {
         for (i, rows) in out.chunks_mut(band * w * 4).enumerate() {
-            let (edges, fills) = (&edges, &fills);
-            scope.spawn(move || draw_rows(fills, view, edges, i * band, rows));
+            let (edges, fills, under, strokes) = (&edges, &fills, &under, &strokes);
+            scope.spawn(move || draw_rows(fills, view, edges, under, strokes, i * band, rows));
         }
     });
     out
 }
 
-fn draw_rows(fills: &[Fill], view: &View, edges: &[Edge], top: usize, out: &mut [u8]) {
+/// Lines or areas of one colour as the outlines of what they cover, in output
+/// pixels.
+struct Stroke {
+    color: [f32; 3],
+    /// 0..=1.
+    alpha: f32,
+    edges: Vec<Edge>,
+}
+
+impl Stroke {
+    fn new(c: Rgba, edges: Vec<Edge>) -> Stroke {
+        Stroke { color: [c.r as f32, c.g as f32, c.b as f32], alpha: c.a as f32 / 255.0, edges }
+    }
+}
+
+/// A line as a chain of boxes, all wound the same way, with round joints when
+/// it is wide enough to show them. They overlap, so what they cover is capped.
+fn widen(line: &Line, view: &View, out: &mut Vec<Edge>) {
+    // Thinner than this it would fade away.
+    let wide = (line.width * view.scale).max(0.9);
+    let half = wide / 2.0;
+    let mut points: Vec<Edge> = Vec::new();
+    flatten_line(line, view, &mut points);
+    let (w, h) = (view.width as f32 + wide as f32, view.height as f32 + wide as f32);
+    let mut side = |a: (f64, f64), b: (f64, f64)| {
+        out.push(Edge { from: (a.0 as f32, a.1 as f32), to: (b.0 as f32, b.1 as f32), fill: 0 });
+    };
+    for e in &points {
+        let low = -(wide as f32);
+        if e.from.0.max(e.to.0) < low || e.from.1.max(e.to.1) < low || e.from.0.min(e.to.0) > w || e.from.1.min(e.to.1) > h {
+            continue;
+        }
+        let (a, b) = ((e.from.0 as f64, e.from.1 as f64), (e.to.0 as f64, e.to.1 as f64));
+        let long = (b.0 - a.0).hypot(b.1 - a.1);
+        if long < 1e-6 {
+            continue;
+        }
+        let (nx, ny) = ((b.1 - a.1) / long * half, -(b.0 - a.0) / long * half);
+        let box_ = [(a.0 + nx, a.1 + ny), (b.0 + nx, b.1 + ny), (b.0 - nx, b.1 - ny), (a.0 - nx, a.1 - ny)];
+        (0..4).for_each(|i| side(box_[i], box_[(i + 1) % 4]));
+        if wide > 1.6 {
+            let n = (4.0 + wide * 1.5).min(32.0).ceil();
+            let at = |i: f64| {
+                let t = std::f64::consts::TAU * i / n;
+                (b.0 + half * t.cos(), b.1 + half * t.sin())
+            };
+            (0..n as usize).for_each(|i| side(at(i as f64), at(i as f64 + 1.0)));
+        }
+    }
+}
+
+/// The straight pieces of a line, none left out.
+fn flatten_line(line: &Line, view: &View, out: &mut Vec<Edge>) {
+    let at = |x: f64, y: f64| (((x - view.x) * view.scale) as f32, ((y - view.y) * view.scale) as f32);
+    let mut last = None;
+    let mut to = |p: (f32, f32)| {
+        if let Some(from) = last.replace(p) {
+            out.push(Edge { from, to: p, fill: 0 });
+        }
+    };
+    match &line.path {
+        Ring::Polygon(p) => {
+            p.iter().chain(p.first().filter(|_| line.closed)).for_each(|p| to(at(p.0, p.1)));
+        }
+        Ring::Cubic(chain) => {
+            chain.first().into_iter().for_each(|c| to(at(c[0].x, c[0].y)));
+            for c in chain {
+                let n = steps(&c.map(|p| ((p.x - view.x) * view.scale, (p.y - view.y) * view.scale)));
+                for i in 1..=n {
+                    let q = cubic_at(c, i as f64 / n as f64);
+                    to(at(q.x, q.y));
+                }
+            }
+        }
+    }
+}
+
+fn draw_rows(
+    fills: &[Fill],
+    view: &View,
+    edges: &[Edge],
+    under: &[Stroke],
+    strokes: &[Stroke],
+    top: usize,
+    out: &mut [u8],
+) {
     let w = view.width;
     let rows = out.len() / 4 / w;
     // Premultiplied colour and alpha. What an edge adds to a pixel counts for
@@ -142,6 +264,32 @@ fn draw_rows(fills: &[Fill], view: &View, edges: &[Edge], top: usize, out: &mut 
                         to[k] += c[k] * run;
                     }
                     to[3] += run;
+                }
+            }
+        }
+    }
+    let behind = under.iter().rev().map(|s| (s, true));
+    for (stroke, behind) in behind.chain(strokes.iter().map(|s| (s, false))) {
+        cover.clear();
+        cover.resize(stride * rows, 0.0);
+        for e in &stroke.edges {
+            add_edge(e, (0, top), (w, rows), |i, v| cover[i] += v);
+        }
+        for (row, to) in cover.chunks(stride).zip(sum.chunks_mut(stride)) {
+            let mut run = 0f32;
+            for (v, to) in row.iter().zip(to) {
+                run += v;
+                let on = run.abs().min(1.0) * stroke.alpha;
+                if on <= 0.002 {
+                    continue;
+                }
+                if behind {
+                    let on = on * (1.0 - to[3]).max(0.0);
+                    (0..3).for_each(|k| to[k] += stroke.color[k] * on);
+                    to[3] += on;
+                } else {
+                    (0..3).for_each(|k| to[k] = stroke.color[k] * on + to[k] * (1.0 - on));
+                    to[3] = on + to[3] * (1.0 - on);
                 }
             }
         }
@@ -346,6 +494,21 @@ pub fn sample(img: &Image, view: &View) -> Vec<u8> {
     out
 }
 
+/// Straight RGBA put onto a colour.
+pub fn on_ground(rgba: &[u8], ground: Rgba) -> Vec<u8> {
+    let mut out = rgba.to_vec();
+    crate::parallel::rows(&mut out, 4, |_, part| {
+        for p in part.chunks_exact_mut(4) {
+            let a = p[3] as u32;
+            for (c, g) in p.iter_mut().zip([ground.r, ground.g, ground.b]) {
+                *c = ((*c as u32 * a + g as u32 * (255 - a) + 127) / 255) as u8;
+            }
+            p[3] = 255;
+        }
+    });
+    out
+}
+
 /// Shrink to at most `max` pixels on the longer side; never enlarges.
 pub fn fit(img: Image, max: usize) -> Image {
     let side = img.width.max(img.height);
@@ -355,16 +518,14 @@ pub fn fit(img: Image, max: usize) -> Image {
     crate::resample::shrink(&img, side as f64 / max as f64)
 }
 
-/// The layers as a picture, at most `max` pixels on the longer side. A small
+/// The page as a picture, at most `max` pixels on the longer side. A small
 /// drawing is drawn larger, because it can be.
-pub fn picture(layers: &[Layer], w: usize, h: usize, max: usize) -> Image {
-    let scale = (max as f64 / w.max(h).max(1) as f64).min(3.0);
-    let size = |n: usize| ((n as f64 * scale).round() as usize).max(1);
-    let view = View { width: size(w), height: size(h), scale, x: 0.0, y: 0.0 };
+pub fn picture(art: &Art, max: usize) -> Image {
+    let view = art.view((max as f64 / art.frame.width.max(art.frame.height).max(1) as f64).min(3.0));
     Image {
         width: view.width,
         height: view.height,
-        pixels: draw(layers, &view).chunks_exact(4).map(|p| Rgba::new(p[0], p[1], p[2], p[3])).collect(),
+        pixels: draw_art(art, &view).chunks_exact(4).map(|p| Rgba::new(p[0], p[1], p[2], p[3])).collect(),
     }
 }
 

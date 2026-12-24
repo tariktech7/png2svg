@@ -36,7 +36,7 @@ impl EditorApp {
         if self.show_running_batch() {
             return;
         }
-        let jobs = crate::batch::jobs_for(picked);
+        let jobs = crate::batch::jobs_for(picked, &self.current_cfg());
         if jobs.is_empty() {
             self.fail("There is no picture in that.".to_string());
             return;

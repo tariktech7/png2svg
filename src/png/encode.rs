@@ -1,174 +1,139 @@
-//! A small PNG writer, for the pictures the check sheet and the tests need.
+//! A PNG writer.
+//!
+//! The picture can come in strips, so a poster of a hundred megapixels never
+//! has to be in memory as a whole. Every row picks the filter that suits it.
 
+use crate::deflate::{adler32, crc32, deflate};
 use crate::image::Rgba;
 
-/// A compressed PNG.
-///
-/// Every row stores its difference to the row above (PNG filter 2), so the flat
-/// areas a trace is made of become long runs of zeros.
+/// A PNG on its way, row by row.
+pub struct Writer {
+    out: Vec<u8>,
+    width: usize,
+    /// Bytes per pixel in the file: 3 without transparency, else 4.
+    channels: usize,
+    /// The last row written, as it is in the file.
+    above: Vec<u8>,
+    adler: u32,
+    first: bool,
+}
+
+impl Writer {
+    /// `dpi` is what a print shop reads the size from.
+    pub fn new(width: usize, height: usize, opaque: bool, dpi: Option<f64>) -> Writer {
+        let mut out = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&(width as u32).to_be_bytes());
+        ihdr.extend_from_slice(&(height as u32).to_be_bytes());
+        ihdr.extend_from_slice(&[8, if opaque { 2 } else { 6 }, 0, 0, 0]);
+        chunk(&mut out, b"IHDR", &ihdr);
+        if let Some(dpi) = dpi {
+            let per_metre = ((dpi / 0.0254).round() as u32).to_be_bytes();
+            chunk(&mut out, b"pHYs", &[&per_metre[..], &per_metre[..], &[1]].concat());
+        }
+        let channels = if opaque { 3 } else { 4 };
+        Writer { out, width, channels, above: vec![0; width * channels], adler: 1, first: true }
+    }
+
+    /// Whole rows of straight RGBA.
+    pub fn rows(&mut self, rgba: &[u8]) {
+        let (n, width) = (self.channels, self.width * self.channels);
+        let height = rgba.len() / 4 / self.width.max(1);
+        if height == 0 {
+            return;
+        }
+        let plain: Vec<u8> = if n == 4 {
+            rgba.to_vec()
+        } else {
+            let mut plain = vec![0; height * width];
+            crate::parallel::rows(&mut plain, width, |first, rows| {
+                let from = &rgba[first * self.width * 4..];
+                for (to, px) in rows.chunks_exact_mut(3).zip(from.chunks_exact(4)) {
+                    to.copy_from_slice(&px[..3]);
+                }
+            });
+            plain
+        };
+        let mut raw = vec![0u8; height * (width + 1)];
+        crate::parallel::rows(&mut raw, width + 1, |first, rows| {
+            let mut trial = vec![0u8; width];
+            for (y, to) in rows.chunks_exact_mut(width + 1).enumerate() {
+                let y = first + y;
+                let row = &plain[y * width..(y + 1) * width];
+                let above = if y == 0 { &self.above[..] } else { &plain[(y - 1) * width..y * width] };
+                filter(row, above, n, &mut trial, to);
+            }
+        });
+        self.above.copy_from_slice(&plain[(height - 1) * width..]);
+        self.adler = adler32(self.adler, &raw);
+        let mut data = if std::mem::take(&mut self.first) { vec![0x78, 0x9C] } else { Vec::new() };
+        data.extend(deflate(&raw, false));
+        chunk(&mut self.out, b"IDAT", &data);
+    }
+
+    pub fn finish(mut self) -> Vec<u8> {
+        let mut data = if self.first { vec![0x78, 0x9C] } else { Vec::new() };
+        data.extend(deflate(&[], true));
+        data.extend_from_slice(&self.adler.to_be_bytes());
+        chunk(&mut self.out, b"IDAT", &data);
+        chunk(&mut self.out, b"IEND", &[]);
+        self.out
+    }
+}
+
+/// A whole picture as a PNG.
 pub fn encode(width: usize, height: usize, pixels: &[Rgba]) -> Vec<u8> {
     assert_eq!(width * height, pixels.len(), "pixel count must match size");
-    let opaque = pixels.iter().all(|p| p.a == 255);
-    let n = if opaque { 3 } else { 4 };
-    let mut raw = Vec::with_capacity(height * (1 + width * n));
-    for y in 0..height {
-        raw.push(2);
-        for x in 0..width {
-            let p = pixels[y * width + x];
-            let up = if y == 0 { Rgba::TRANSPARENT } else { pixels[(y - 1) * width + x] };
-            let diff = [
-                p.r.wrapping_sub(up.r),
-                p.g.wrapping_sub(up.g),
-                p.b.wrapping_sub(up.b),
-                p.a.wrapping_sub(up.a),
-            ];
-            raw.extend_from_slice(&diff[..n]);
-        }
-    }
-    let mut out = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
-    let mut ihdr = Vec::with_capacity(13);
-    ihdr.extend_from_slice(&(width as u32).to_be_bytes());
-    ihdr.extend_from_slice(&(height as u32).to_be_bytes());
-    ihdr.extend_from_slice(&[8, if opaque { 2 } else { 6 }, 0, 0, 0]);
-    chunk(&mut out, b"IHDR", &ihdr);
-    let mut data = vec![0x78, 0x01];
-    data.extend(deflate(&raw));
-    data.extend_from_slice(&adler32(&raw).to_be_bytes());
-    chunk(&mut out, b"IDAT", &data);
-    chunk(&mut out, b"IEND", &[]);
-    out
+    let mut out = Writer::new(width, height, pixels.iter().all(|p| p.a == 255), None);
+    let bytes: Vec<u8> = pixels.iter().flat_map(|p| [p.r, p.g, p.b, p.a]).collect();
+    out.rows(&bytes);
+    out.finish()
 }
 
-/// Bits, lowest first, the way DEFLATE packs them.
-struct Bits {
-    out: Vec<u8>,
-    held: u64,
-    count: u32,
-}
-
-impl Bits {
-    fn put(&mut self, value: u32, bits: u32) {
-        self.held |= (value as u64) << self.count;
-        self.count += bits;
-        while self.count >= 8 {
-            self.out.push(self.held as u8);
-            self.held >>= 8;
-            self.count -= 8;
+/// Write one row with the filter that leaves the smallest numbers.
+fn filter(row: &[u8], above: &[u8], n: usize, trial: &mut [u8], out: &mut [u8]) {
+    let mut best = u64::MAX;
+    for kind in [2u8, 1, 4, 0] {
+        let (left, corner) = (|i: usize| if i < n { 0 } else { row[i - n] }, |i: usize| if i < n { 0 } else { above[i - n] });
+        match kind {
+            0 => trial.copy_from_slice(row),
+            1 => trial.iter_mut().enumerate().for_each(|(i, t)| *t = row[i].wrapping_sub(left(i))),
+            2 => trial.iter_mut().zip(row.iter().zip(above)).for_each(|(t, (a, b))| *t = a.wrapping_sub(*b)),
+            _ => trial
+                .iter_mut()
+                .enumerate()
+                .for_each(|(i, t)| *t = row[i].wrapping_sub(paeth(left(i), above[i], corner(i)))),
         }
-    }
-
-    /// A literal byte, the end mark (256) or a length code, in the fixed
-    /// Huffman table of RFC 1951. Huffman codes go in highest bit first.
-    fn symbol(&mut self, s: u32) {
-        let (code, bits) = match s {
-            0..=143 => (0x30 + s, 8),
-            144..=255 => (0x190 + s - 144, 9),
-            256..=279 => (s - 256, 7),
-            _ => (0xC0 + s - 280, 8),
-        };
-        self.put(code.reverse_bits() >> (32 - bits), bits);
-    }
-
-    /// A length or distance: the code whose range holds `value`, then the rest.
-    /// `step` codes share one number of extra bits.
-    fn ranged(value: u32, first: u32, step: u32) -> (u32, u32, u32) {
-        let v = value - first;
-        if v < step * 2 {
-            return (v, 0, 0);
+        let sum: u64 = trial.iter().map(|&v| (v as i8).unsigned_abs() as u64).sum();
+        if sum < best {
+            best = sum;
+            out[0] = kind;
+            out[1..].copy_from_slice(trial);
         }
-        let extra = 31 - v.leading_zeros() - step.trailing_zeros();
-        let code = extra * step + (v >> extra);
-        (code, v & ((1 << extra) - 1), extra)
-    }
-
-    fn copy(&mut self, length: u32, distance: u32) {
-        if length == 258 {
-            self.symbol(285);
-        } else {
-            let (code, rest, extra) = Bits::ranged(length, 3, 4);
-            self.symbol(257 + code);
-            self.put(rest, extra);
+        if sum == 0 {
+            break;
         }
-        let (code, rest, extra) = Bits::ranged(distance, 1, 2);
-        self.put(code.reverse_bits() >> 27, 5);
-        self.put(rest, extra);
     }
 }
 
-/// DEFLATE with one block, the fixed table and the latest match per hash.
-fn deflate(data: &[u8]) -> Vec<u8> {
-    const WINDOW: usize = 32 * 1024;
-    let hash = |i: usize| {
-        let v = u32::from_le_bytes([data[i], data[i + 1], data[i + 2], 0]);
-        (v.wrapping_mul(0x9E37_79B1) >> 17) as usize
-    };
-    let mut seen = vec![usize::MAX; 1 << 15];
-    let mut bits = Bits { out: Vec::with_capacity(data.len() / 4), held: 0, count: 0 };
-    bits.put(0b011, 3); // the last block, fixed Huffman
-    let mut i = 0;
-    while i < data.len() {
-        let mut length = 0;
-        if i + 3 <= data.len() {
-            let h = hash(i);
-            let at = seen[h];
-            seen[h] = i;
-            if at != usize::MAX && i - at <= WINDOW {
-                length = data[i..]
-                    .iter()
-                    .zip(&data[at..])
-                    .take(258)
-                    .take_while(|(a, b)| a == b)
-                    .count();
-                if length >= 3 {
-                    bits.copy(length as u32, (i - at) as u32);
-                }
-            }
-        }
-        if length >= 3 {
-            for k in i + 1..(i + length).min(data.len().saturating_sub(2)) {
-                seen[hash(k)] = k;
-            }
-            i += length;
-        } else {
-            bits.symbol(data[i] as u32);
-            i += 1;
-        }
+fn paeth(a: u8, b: u8, c: u8) -> u8 {
+    let (x, y, z) = (a as i32, b as i32, c as i32);
+    let p = x + y - z;
+    let (pa, pb, pc) = ((p - x).abs(), (p - y).abs(), (p - z).abs());
+    if pa <= pb && pa <= pc {
+        a
+    } else if pb <= pc {
+        b
+    } else {
+        c
     }
-    bits.symbol(256);
-    bits.put(0, 7); // fill the last byte
-    bits.out
-}
-
-fn adler32(data: &[u8]) -> u32 {
-    const MOD: u32 = 65521;
-    let (mut a, mut b) = (1u32, 0u32);
-    for &byte in data {
-        a = (a + byte as u32) % MOD;
-        b = (b + a) % MOD;
-    }
-    (b << 16) | a
 }
 
 fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], payload: &[u8]) {
     out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
     out.extend_from_slice(kind);
     out.extend_from_slice(payload);
-    let mut crc_input = Vec::with_capacity(4 + payload.len());
-    crc_input.extend_from_slice(kind);
-    crc_input.extend_from_slice(payload);
-    out.extend_from_slice(&crc32(&crc_input).to_be_bytes());
-}
-
-fn crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xffff_ffffu32;
-    for &byte in data {
-        crc ^= byte as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
-        }
-    }
-    !crc
+    out.extend_from_slice(&crc32(&[kind, payload]).to_be_bytes());
 }
 
 #[cfg(test)]
@@ -197,6 +162,16 @@ mod tests {
             assert!(back.pixels == px, "{w}x{h}");
         }
         let flat = vec![Rgba::new(1, 2, 3, 255); 500 * 500];
-        assert!(encode(500, 500, &flat).len() < 8_000);
+        assert!(encode(500, 500, &flat).len() < 4_000);
+    }
+
+    #[test]
+    fn strips_give_the_same_picture_as_one_piece() {
+        let (w, h) = (90, 70);
+        let bytes: Vec<u8> = (0..w * h).flat_map(|i| [(i % 251) as u8, (i / 90) as u8, 9, 255]).collect();
+        let mut out = Writer::new(w, h, true, Some(300.0));
+        bytes.chunks(w * 4 * 13).for_each(|strip| out.rows(strip));
+        let back = crate::png::decode_png(&out.finish()).expect("valid PNG");
+        assert!(back.pixels.iter().flat_map(|p| [p.r, p.g, p.b, p.a]).eq(bytes));
     }
 }

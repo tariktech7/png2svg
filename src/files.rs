@@ -124,13 +124,6 @@ pub fn output_for(input: &Path, cfg: &Config) -> PathBuf {
     if is_stdio(input) {
         return PathBuf::from(STDIO);
     }
-    let extension = if cfg.mf {
-        "3mf"
-    } else if cfg.stl {
-        "stl"
-    } else {
-        "svg"
-    };
     let target = match &cfg.out_dir {
         Some(dir) => {
             let below = cfg
@@ -147,7 +140,13 @@ pub fn output_for(input: &Path, cfg: &Config) -> PathBuf {
         }
         None => input.to_path_buf(),
     };
-    target.with_extension(extension)
+    let made = target.with_extension(cfg.format.extension());
+    // A PNG of a PNG must not take its place.
+    if made == *input {
+        let stem = input.file_stem().unwrap_or_default().to_string_lossy();
+        return made.with_file_name(format!("{stem}-new.{}", cfg.format.extension()));
+    }
+    made
 }
 
 /// Every input with its output. `logo.png` and `logo.jpg` both want to become

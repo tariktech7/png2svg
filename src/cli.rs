@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use crate::ci;
 use crate::config;
+use crate::export::Format;
 use crate::image::{parse_color, Rgba};
 use crate::preset::{Overlay, PresetKind};
 use crate::quantize::Mode;
@@ -115,6 +116,8 @@ pub struct FieldSources {
     pub remove_background: Source,
     pub palette: Source,
     pub auto: Source,
+    pub format: Source,
+    pub make: Source,
 }
 
 /// Parsed command line. `Clone` because the editor keeps its own copy and
@@ -177,10 +180,12 @@ pub struct Config {
     pub flatness: f64,
     /// Explicit fill rule; `None` = evenodd on screen, nonzero in 3D.
     pub fill_rule: Option<crate::svg::FillRule>,
-    /// `--stl`: write a printable STL instead of an SVG.
-    pub stl: bool,
-    /// `--3mf`: write a 3MF with one part per colour instead of an SVG.
-    pub mf: bool,
+    /// What the result is written as.
+    pub format: Format,
+    /// The longer side of an exported PNG in pixels, 0 = that of the picture.
+    pub png_size: usize,
+    /// The picture itself, or what is made of it.
+    pub art: crate::art::Options,
     /// Body thickness of the print, in millimetres.
     pub thickness_mm: f64,
     /// What the back of the print looks like.
@@ -273,8 +278,9 @@ impl Default for Config {
             nozzle_mm: DEFAULT_NOZZLE_MM,
             flatness: 0.0,
             fill_rule: None,
-            stl: false,
-            mf: false,
+            format: Format::Svg,
+            png_size: 0,
+            art: Default::default(),
             thickness_mm: crate::stl::DEFAULT_THICKNESS_MM,
             back: crate::stl::BackSide::Flat,
             step_mm: crate::stl::DEFAULT_STEP_MM,
@@ -375,6 +381,14 @@ impl Config {
             quiet,
             report,
         );
+        if let Some(v) = o.format {
+            self.format = v;
+            self.sources.format = src;
+        }
+        if let Some(v) = o.make {
+            self.art.make = v;
+            self.sources.make = src;
+        }
         if let Some(v) = &o.palette {
             self.palette = v.clone();
             self.sources.palette = src;
@@ -459,6 +473,8 @@ impl Config {
             "--palette" => palette,
             "--palette-file" => palette,
             "--auto" => auto,
+            "--format" => format,
+            "--make" => make,
             "--no-auto" => auto,
         );
     }
@@ -498,10 +514,11 @@ impl Config {
 
 pub fn help_text() -> String {
     format!(
-        "png2svg {version} - fully local PNG/JPEG to SVG vectorizer
+        "png2svg {version} - fully local picture to vector converter
 
-Turns a raster PNG or JPEG into scalable, editable SVG paths. Everything happens
-on this machine: no upload, no account, no credits, no rate limits.
+Turns a picture into scalable, editable SVG paths, or into PDF, EPS, DXF, a PNG
+of any size, an icon or a solid for the 3D printer. Everything happens on this
+machine: no upload, no account, no credits, no rate limits.
 
 USAGE:
     png2svg                                  open the editor
@@ -528,7 +545,16 @@ SETTINGS:
 OUTPUT:
     -o, --output <FILE>      output path (default: input with a .svg extension)
                              only valid for a single input file; - writes to
-                             standard output, and a folder works like --out-dir
+                             standard output, and a folder works like --out-dir.
+                             The extension picks the format: -o logo.pdf
+        --format <NAME>      svg (default), pdf, eps, dxf, png, ico, stl or 3mf
+                             pdf and eps keep curves and gradients; dxf is for
+                             laser cutters, CNC and Silhouette Studio, with one
+                             layer per colour; ico holds seven sizes, 16 to 256
+        --png-size <PX>      write a PNG with this longer side, up to 30000. It
+                             is drawn from the curves, so it stays sharp
+        --width-mm <F>       the size of the page in millimetres, for svg, pdf,
+                             eps, dxf and png as well as for 3D prints
         --out-dir <DIR>      write the results there, keeping the subfolders of
                              a --recursive run. Two pictures that would get one
                              name (logo.png, logo.jpg) do not overwrite each
@@ -561,6 +587,22 @@ OUTPUT:
                              automatic settings). Bands of one ramp become one
                              area with one straight or round gradient; even
                              colours are never touched.
+
+WHAT TO MAKE OF THE PICTURE:
+        --make <picture|sticker|numbers|outlines>
+                             picture  = the picture itself (default)
+                             sticker  = the picture on a border, with a line to
+                                        cut along (a spot colour named
+                                        CutContour in PDF, a layer named CUT in
+                                        DXF, never in a PNG)
+                             numbers  = a page to paint by numbers, with the
+                                        colours below
+                             outlines = only the lines, to colour in or engrave
+        --border <PERCENT>   sticker border in percent of the longer side
+                             (default 3; 0 = cut right at the edge)
+        --border-color <COLOR>  its colour (default white)
+        --no-cut-line        only the border, no line to cut along
+        --detail <1..5>      how fine the areas to paint are (default 3)
 
 COLOUR REDUCTION:
         --mode <color|bw>    'color' = palette tracing, 'bw' = single ink colour
@@ -737,6 +779,10 @@ EXAMPLES:
     png2svg scan.png --mode bw --threshold 140 --fg '#1b1b1b'
     png2svg icons/*.png --colors 4 --min-area 6 --json
     png2svg logo.png --target 3d --width-mm 60 -o logo-3d.svg
+    png2svg logo.png -o logo.pdf --width-mm 100
+    png2svg logo.png --png-size 4096 -o poster.png
+    png2svg logo.png --remove-background --make sticker -o sticker.pdf
+    png2svg photo.jpg --make numbers --colors 16 -o page.pdf
     png2svg logo.png --stl --width-mm 80 --thickness-mm 3 -o logo.stl
     png2svg logo.png --3mf --width-mm 80 -o logo.3mf
 ",
@@ -752,6 +798,7 @@ pub fn short_help() -> String {
     png2svg                             open the editor
     png2svg convert logo.png            logo.svg next to the picture
     png2svg convert *.png --out-dir svg
+    png2svg convert logo.png -o logo.pdf
     png2svg convert logo.png --3mf --width-mm 80
 
     (settings are picked per picture; --no-auto uses fixed defaults)
@@ -763,7 +810,9 @@ pub fn short_help() -> String {
     --despeckle <N>       swallow colour islands of up to N pixels
     -o, --output <FILE>   one result            --out-dir <DIR>  many results
     -r, --recursive       subfolders too        --skip-existing  only new ones
-    --stl | --3mf         a printable model     --width-mm <F>   its size
+    -o logo.pdf           or .eps .dxf .png .ico .stl .3mf
+    --make <WHAT>         sticker | numbers | outlines
+    --width-mm <F>        the size of the page or of the printed model
     --compare <FILE>      a PNG with original and result side by side
     --json                machine readable report
 
@@ -821,6 +870,13 @@ pub const OPTIONS: &[(&str, &str)] = &[
     ("--nozzle", "N"),
     ("--flatness", "N"),
     ("--fill-rule", "nonzero evenodd"),
+    ("--format", "svg pdf eps dxf png ico stl 3mf"),
+    ("--png-size", "N"),
+    ("--make", "picture sticker numbers outlines"),
+    ("--border", "N"),
+    ("--border-color", "COLOR"),
+    ("--no-cut-line", ""),
+    ("--detail", "1 2 3 4 5"),
     ("--stl", ""),
     ("--3mf", ""),
     ("--thickness-mm", "N"),
@@ -965,6 +1021,20 @@ fn parse_palette_list(text: &str) -> Result<Vec<Rgba>, CliError> {
         ));
     }
     Ok(out)
+}
+
+pub fn parse_format(name: &str) -> Result<Format, String> {
+    Format::from_name(name).ok_or_else(|| {
+        let all: Vec<&str> = Format::ALL.iter().map(|f| f.extension()).collect();
+        format!("unknown format '{name}' (expected one of {})", all.join(", "))
+    })
+}
+
+pub fn parse_make(name: &str) -> Result<crate::art::Make, String> {
+    crate::art::Make::from_name(name).ok_or_else(|| {
+        let all: Vec<&str> = crate::art::Make::ALL.iter().map(|m| m.name()).collect();
+        format!("cannot make '{name}' (expected one of {})", all.join(", "))
+    })
 }
 
 /// Read a palette file for the window's "From file\u{2026}" button.
@@ -1426,8 +1496,53 @@ pub fn parse(args: Vec<String>) -> Result<Config, CliError> {
                     }
                 });
             }
-            "--stl" => cfg.stl = true,
-            "--3mf" | "--mf" => cfg.mf = true,
+            "--stl" | "--3mf" | "--mf" => {
+                let solid = if name == "--stl" { Format::Stl } else { Format::Mf3 };
+                if cfg.sources.format == Source::Cli && cfg.format != solid {
+                    return Err(CliError::Message("only one output format at a time".into()));
+                }
+                cfg.format = solid;
+                cfg.sources.format = Source::Cli;
+            }
+            "--format" => {
+                cfg.format = parse_format(&value!()).map_err(CliError::Message)?;
+                cfg.sources.format = Source::Cli;
+            }
+            "--png-size" => {
+                let v: usize = number!(usize);
+                if !(16..=crate::export::MAX_SIDE).contains(&v) {
+                    return Err(CliError::Message(format!(
+                        "--png-size must be 16..{} pixels",
+                        crate::export::MAX_SIDE
+                    )));
+                }
+                cfg.png_size = v;
+                if cfg.sources.format != Source::Cli {
+                    cfg.format = Format::Png;
+                    cfg.sources.format = Source::Cli;
+                }
+            }
+            "--make" => cfg.art.make = parse_make(&value!()).map_err(CliError::Message)?,
+            "--border" => {
+                let v = number!(f64);
+                if !(0.0..=50.0).contains(&v) {
+                    return Err(CliError::Message("--border must be 0..50 percent".into()));
+                }
+                cfg.art.border = v;
+            }
+            "--border-color" | "--border-colour" => {
+                let v = value!();
+                cfg.art.border_color = parse_color(&v)
+                    .ok_or_else(|| CliError::Message(format!("cannot parse --border-color '{v}'")))?;
+            }
+            "--no-cut-line" => cfg.art.cut_line = false,
+            "--detail" => {
+                let v: u8 = number!(u8);
+                if !(1..=5).contains(&v) {
+                    return Err(CliError::Message("--detail must be 1..5".into()));
+                }
+                cfg.art.detail = v;
+            }
             "--thickness-mm" | "--thickness" => {
                 let v: f64 = number!(f64);
                 if !v.is_finite() || v <= 0.0 {
@@ -1510,8 +1625,11 @@ pub fn parse(args: Vec<String>) -> Result<Config, CliError> {
             "--auto and --preset both choose the settings; use one of them".into(),
         ));
     }
-    if cfg.stl && cfg.mf {
-        return Err(CliError::Message("use --stl or --3mf, not both".into()));
+    // `-o logo.pdf` says it all.
+    if let Some(format) = cfg.output.as_deref().and_then(Format::of_path) {
+        if cfg.sources.format != Source::Cli {
+            cfg.format = format;
+        }
     }
     (cfg.inputs, cfg.roots) =
         crate::files::expand(&cfg.inputs, cfg.recursive).map_err(CliError::Message)?;

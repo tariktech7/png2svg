@@ -208,7 +208,7 @@ fn the_batch_window_converts_a_folder() {
     for name in ["a.png", "b.png"] {
         std::fs::copy(&fixture, dir.join(name)).expect("fixture");
     }
-    let jobs = crate::batch::jobs_for(&[dir.join("a.png"), dir.join("b.png")]);
+    let jobs = crate::batch::jobs_for(&[dir.join("a.png"), dir.join("b.png")], &Config::default());
     assert_eq!(jobs.len(), 2, "two pictures picked");
     app.batch = Some(BatchUi {
         folder: dir.display().to_string(),

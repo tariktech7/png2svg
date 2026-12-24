@@ -10,4 +10,6 @@ mod encode;
 mod inflate;
 
 pub use decoder::decode_png;
-pub use encode::encode;
+pub use encode::{encode, Writer};
+#[cfg(test)]
+pub use inflate::zlib_decompress as unpack;

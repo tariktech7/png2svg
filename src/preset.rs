@@ -46,6 +46,8 @@ pub struct Overlay {
     pub remove_background: Option<bool>,
     pub palette: Option<Vec<Rgba>>,
     pub auto: Option<bool>,
+    pub format: Option<crate::export::Format>,
+    pub make: Option<crate::art::Make>,
     pub json: Option<bool>,
     pub quiet: Option<bool>,
     pub report: Option<bool>,

@@ -1,8 +1,9 @@
-//! Reading a picture from the Windows clipboard.
+//! Pictures from and to the Windows clipboard.
 //!
-//! egui hands out clipboard *text* only. A screenshot, a picture copied in a
+//! egui handles clipboard *text* only. A screenshot, a picture copied in a
 //! browser or a file copied in Explorer are other formats, and "paste" is the
-//! shortest way from any of them to an SVG.
+//! shortest way from any of them to an SVG. The way back is as short: a copied
+//! result lands in Word, Figma or a chat without a file in between.
 
 use std::path::PathBuf;
 
@@ -56,42 +57,122 @@ pub fn read() -> Option<Pasted> {
         .map(Pasted::Picture)
 }
 
+/// Put an SVG there: as a drawing for programs that know it, as text for the
+/// others. False when the clipboard did not take it.
+pub fn write_svg(svg: &str) -> bool {
+    let text: Vec<u8> = svg.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+    fill(&[(Format::Svg, svg.as_bytes()), (Format::Text, &text)])
+}
+
+/// Put a picture there, straight RGBA: a PNG with its transparency, and a
+/// bitmap on white for programs that only know that.
+pub fn write_picture(width: usize, height: usize, rgba: &[u8]) -> bool {
+    let mut png = crate::png::Writer::new(width, height, false, None);
+    png.rows(rgba);
+    let mut dib = Vec::with_capacity(40 + rgba.len());
+    dib.extend_from_slice(&40u32.to_le_bytes());
+    dib.extend_from_slice(&(width as u32).to_le_bytes());
+    dib.extend_from_slice(&(height as u32).to_le_bytes());
+    dib.extend_from_slice(&[1, 0, 32, 0]);
+    dib.extend_from_slice(&[0; 24]);
+    let solid = crate::preview::on_ground(rgba, crate::image::Rgba::new(255, 255, 255, 255));
+    for row in solid.chunks_exact(width.max(1) * 4).rev() {
+        dib.extend(row.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], 255]));
+    }
+    fill(&[(Format::Png, &png.finish()), (Format::Bitmap, &dib)])
+}
+
 #[derive(Clone, Copy)]
 enum Format {
     Files,
     Png,
     Bitmap,
+    Svg,
+    Text,
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn id_of(format: Format) -> u32 {
+    let named = |name: &str| {
+        let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        // SAFETY: the name ends with a zero and outlives the call.
+        unsafe { windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW(name.as_ptr()) }
+    };
+    match format {
+        Format::Files => 15,  // CF_HDROP
+        Format::Bitmap => 8,  // CF_DIB
+        Format::Text => 13,   // CF_UNICODETEXT
+        Format::Png => named("PNG"),
+        Format::Svg => named("image/svg+xml"),
+    }
+}
+
+/// Open the clipboard. Another program may hold it for a moment.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn open() -> bool {
+    (0..10).any(|_| {
+        // SAFETY: no pointers; every success is paired with a CloseClipboard.
+        let ok = unsafe { windows_sys::Win32::System::DataExchange::OpenClipboard(0) } != 0;
+        if !ok {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        ok
+    })
+}
+
+/// Replace what is on the clipboard with these formats of one thing.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn fill(blocks: &[(Format, &[u8])]) -> bool {
+    use windows_sys::Win32::Foundation::GlobalFree;
+    use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, SetClipboardData};
+    use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+
+    if !open() {
+        return false;
+    }
+    let mut taken = 0;
+    // SAFETY: every block is as large as the bytes copied into it. The system
+    // owns it once SetClipboardData took it, and it is freed here otherwise.
+    unsafe {
+        EmptyClipboard();
+        for (format, bytes) in blocks {
+            let memory = GlobalAlloc(GMEM_MOVEABLE, bytes.len().max(1));
+            if memory.is_null() {
+                continue;
+            }
+            let to = GlobalLock(memory) as *mut u8;
+            if !to.is_null() {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), to, bytes.len());
+                GlobalUnlock(memory);
+                if SetClipboardData(id_of(*format), memory as isize) != 0 {
+                    taken += 1;
+                    continue;
+                }
+            }
+            GlobalFree(memory);
+        }
+        CloseClipboard();
+    }
+    taken > 0
+}
+
+#[cfg(not(windows))]
+fn fill(_blocks: &[(Format, &[u8])]) -> bool {
+    false
 }
 
 /// A copy of one clipboard format, or `None` when it is not there.
 #[cfg(windows)]
 #[allow(unsafe_code)]
 fn block(format: Format) -> Option<Vec<u8>> {
-    use windows_sys::Win32::System::DataExchange::{
-        CloseClipboard, GetClipboardData, OpenClipboard, RegisterClipboardFormatW,
-    };
+    use windows_sys::Win32::System::DataExchange::{CloseClipboard, GetClipboardData};
     use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 
-    const CF_DIB: u32 = 8;
-    const CF_HDROP: u32 = 15;
-
-    let id = match format {
-        Format::Files => CF_HDROP,
-        Format::Bitmap => CF_DIB,
-        Format::Png => {
-            let name: Vec<u16> = "PNG\0".encode_utf16().collect();
-            unsafe { RegisterClipboardFormatW(name.as_ptr()) }
-        }
-    };
-    // Another program may hold the clipboard for a moment.
-    let open = (0..10).any(|_| {
-        let ok = unsafe { OpenClipboard(0) } != 0;
-        if !ok {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        ok
-    });
-    if !open {
+    let id = id_of(format);
+    if !open() {
         return None;
     }
     let mut out = None;

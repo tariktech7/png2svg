@@ -120,7 +120,39 @@ fn look(img: &Image, clear: u8, x: i64, y: i64) -> Pixel {
             }
         }
     }
+    if best.1.is_none() {
+        for (d, &(dx, dy)) in DIRECTIONS.iter().enumerate() {
+            let ahead = |s: i64| {
+                let at = |r: i64| get(dx * s * r, dy * s * r).filter(|c| c.a >= clear);
+                // There has to be an area it belongs to, not just a thin line.
+                let inside = at(-2)?;
+                if gap(at(-1)?, inside) > 2 * EVEN || gap(at(-3)?, inside) > 2 * EVEN {
+                    return None;
+                }
+                [at(2), at(3)].into_iter().flatten().any(|over| is_halo(p, inside, over)).then_some(())
+            };
+            if ahead(1).or_else(|| ahead(-1)).is_some() {
+                return Pixel::Soft(d as u8);
+            }
+        }
+    }
     best.1.map_or(Pixel::Busy, Pixel::Soft)
+}
+
+/// Scaling down with a sharp filter overshoots: beside an edge the colour goes
+/// a little further away from the one across. Nobody picked that colour either.
+/// `inside` lies two pixels back, `over` on the other side of the edge.
+fn is_halo(p: Rgba, inside: Rgba, over: Rgba) -> bool {
+    let way = distance2(inside, over);
+    if way < CONTRAST[2] || distance2(p, inside) > 48 * 48 {
+        return false;
+    }
+    let d = [p.r as i32 - inside.r as i32, p.g as i32 - inside.g as i32, p.b as i32 - inside.b as i32];
+    let l = [over.r as i32 - inside.r as i32, over.g as i32 - inside.g as i32, over.b as i32 - inside.b as i32];
+    let dot = d[0] * l[0] + d[1] * l[1] + d[2] * l[2];
+    let t = dot as f32 / way as f32;
+    let off = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) as f32 - dot as f32 * t;
+    (-0.22..=-0.01).contains(&t) && off <= 10.0 * 10.0
 }
 
 /// Do these colours lead from the first to the last in one straight line, each
@@ -158,6 +190,90 @@ fn gap(a: Rgba, b: Rgba) -> i32 {
 fn distance2(a: Rgba, b: Rgba) -> i32 {
     let d = |x: u8, y: u8| (x as i32 - y as i32).pow(2);
     d(a.r, b.r) + d(a.g, b.g) + d(a.b, b.b)
+}
+
+/// Give the pixels of fine lines the colour they were drawn in.
+///
+/// A stroke thinner than a pixel never shows its own colour, only a mix of it
+/// and the ground: white letters on red are pink. By colour alone they would
+/// join the ground, and small print would be gone. But the mix is strongest
+/// along the middle of the stroke, and it points at the colour. How wide the
+/// stroke is, the outline reads from the pixels later.
+///
+/// Only pixels in `open` are looked at. What is found gets its label and is
+/// closed.
+pub fn fine_lines(labels: &mut [i32], open: &mut [bool], kinds: &[Pixel], img: &Image, palette: &[Rgba]) {
+    const NEAR: i64 = 3;
+    let (w, h) = (img.width, img.height);
+    let (wi, hi) = (w as i64, h as i64);
+    let inside = |x: i64, y: i64| (x >= 0 && y >= 0 && x < wi && y < hi).then(|| (y * wi + x) as usize);
+    let (labels_now, open_now) = (&*labels, &*open);
+    let found = crate::parallel::spans(h, w, |rows| {
+        let mut found: Vec<(usize, i32)> = Vec::new();
+        let mut votes: Vec<(i32, u32)> = Vec::new();
+        for i in rows.start * w..rows.end * w {
+            if !open_now[i] {
+                continue;
+            }
+            let (x, y) = ((i % w) as i64, (i / w) as i64);
+            // The ground: the clean colour most of the pixels around have.
+            votes.clear();
+            for j in (-NEAR..=NEAR).flat_map(|dy| (-NEAR..=NEAR).filter_map(move |dx| inside(x + dx, y + dy))) {
+                if kinds[j].has_colour() && !open_now[j] && labels_now[j] >= 0 {
+                    match votes.iter_mut().find(|v| v.0 == labels_now[j]) {
+                        Some(v) => v.1 += 1,
+                        None => votes.push((labels_now[j], 1)),
+                    }
+                }
+            }
+            let Some(&(ground, _)) = votes.iter().max_by_key(|v| (v.1, -v.0)) else { continue };
+            let from = palette[ground as usize];
+            let p = img.pixels[i];
+            // The colour the mix points at, the best match first.
+            let line = (0..palette.len() as i32)
+                .filter(|&c| c != ground && palette[c as usize].a >= 128)
+                .filter_map(|c| {
+                    let (t, off) = share(p, from, palette[c as usize])?;
+                    // A colour that is nowhere near needs a clearer sign.
+                    let least = if votes.iter().any(|v| v.0 == c) { 0.3 } else { 0.42 };
+                    ((least..=1.1).contains(&t) && off < 26.0).then_some((c, t, off))
+                })
+                .min_by(|a, b| a.2.total_cmp(&b.2));
+            let Some((line, t, _)) = line else { continue };
+            let to = palette[line as usize];
+            let mix = |x: i64, y: i64| {
+                inside(x, y).and_then(|j| share(img.pixels[j], from, to)).map_or(0.0, |s| s.0.clamp(0.0, 1.0))
+            };
+            let ridge = DIRECTIONS.iter().any(|&(dx, dy)| {
+                let side = |s: i64| (mix(x + s * dx, y + s * dy), mix(x + 2 * s * dx, y + 2 * s * dy));
+                let (a, b) = (side(-1), side(1));
+                // Of two equal pixels side by side the first one counts.
+                t > a.0 && t >= b.0 && t - a.0.min(a.1) > 0.2 && t - b.0.min(b.1) > 0.2
+            });
+            if ridge {
+                found.push((i, line));
+            }
+        }
+        found
+    });
+    for (i, l) in found.into_iter().flatten() {
+        labels[i] = l;
+        open[i] = false;
+    }
+}
+
+/// How far `p` lies on the way from `a` to `b`, and how far off that way.
+fn share(p: Rgba, a: Rgba, b: Rgba) -> Option<(f32, f32)> {
+    let way = distance2(a, b);
+    if way < CONTRAST[2] {
+        return None;
+    }
+    let d = [p.r as i32 - a.r as i32, p.g as i32 - a.g as i32, p.b as i32 - a.b as i32];
+    let l = [b.r as i32 - a.r as i32, b.g as i32 - a.g as i32, b.b as i32 - a.b as i32];
+    let dot = d[0] * l[0] + d[1] * l[1] + d[2] * l[2];
+    let t = dot as f32 / way as f32;
+    let off = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) as f32 - dot as f32 * t;
+    Some((t, off.max(0.0).sqrt()))
 }
 
 /// Give every soft pixel the label of one of its two sides.
@@ -326,6 +442,41 @@ mod tests {
         let kinds = classify(&img, 8);
         let soft: Vec<bool> = kinds.iter().map(|k| matches!(k, Pixel::Soft(_))).collect();
         assert_eq!(soft, [false, false, false, true, true, false, false, false], "{kinds:?}");
+    }
+
+    #[test]
+    fn the_overshoot_of_a_sharp_filter_is_no_colour() {
+        let (ink, paper) = ([29, 53, 87], [240, 240, 240]);
+        let img = row(&[ink, ink, ink, [16, 42, 78], [60, 80, 110], [252, 252, 251], paper, paper, paper]);
+        let kinds = classify(&img, 128);
+        assert!(matches!(kinds[3], Pixel::Soft(_)), "{kinds:?}");
+        assert!(matches!(kinds[5], Pixel::Soft(_)), "{kinds:?}");
+        assert_eq!(kinds[1], Pixel::Flat);
+        // A dark line of its own around a light area is one.
+        let img = row(&[[200, 200, 200], [200, 200, 200], [200, 200, 200], [90, 90, 90], [240, 240, 240], [240, 240, 240]]);
+        assert_eq!(classify(&img, 128)[3], Pixel::Busy);
+    }
+
+    #[test]
+    fn a_stroke_thinner_than_a_pixel_keeps_its_colour() {
+        // White on red, covering 60 percent of a column, and a pale one that
+        // is only noise.
+        let (red, white) = (Rgba::new(200, 24, 40, 255), Rgba::new(255, 255, 255, 255));
+        let mix = |t: f32| {
+            let m = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t) as u8;
+            Rgba::new(m(red.r, white.r), m(red.g, white.g), m(red.b, white.b), 255)
+        };
+        let (w, h) = (15, 9);
+        let pixels = (0..w * h).map(|i| match i % w { 4 => mix(0.6), 10 => mix(0.2), _ => red }).collect();
+        let img = Image { width: w, height: h, pixels };
+        let kinds = classify(&img, 128);
+        let mut labels = vec![0; w * h];
+        let mut open: Vec<bool> = (0..w * h).map(|i| i % w == 4 || i % w == 10).collect();
+        fine_lines(&mut labels, &mut open, &kinds, &img, &[red, white]);
+        for i in 0..w * h {
+            assert_eq!(labels[i], (i % w == 4) as i32, "column {}", i % w);
+            assert_eq!(open[i], i % w == 10);
+        }
     }
 
     #[test]

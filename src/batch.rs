@@ -39,7 +39,7 @@ impl Done {
 /// The jobs for a list of picked paths, in path order. Anything that is not a
 /// picture is dropped, so a filter that let a stray file through cannot make the
 /// run fail halfway.
-pub fn jobs_for(paths: &[PathBuf]) -> Vec<Job> {
+pub fn jobs_for(paths: &[PathBuf], cfg: &Config) -> Vec<Job> {
     let mut inputs: Vec<PathBuf> = paths
         .iter()
         .filter(|p| p.is_file() && crate::decode::is_picture(p))
@@ -49,7 +49,7 @@ pub fn jobs_for(paths: &[PathBuf]) -> Vec<Job> {
     inputs.dedup();
     // The same naming as the command line: logo.png and logo.jpg do not write
     // over each other.
-    crate::files::outputs(&Config { inputs, ..Config::default() })
+    crate::files::outputs(&Config { inputs, output: None, out_dir: None, ..cfg.clone() })
         .into_iter()
         .map(|(input, output)| Job { input, output })
         .collect()
@@ -84,13 +84,13 @@ fn convert(job: &Job, cfg: &Config, overwrite: bool) -> Result<Option<usize>, St
     let img = crate::decode::decode_image(&bytes)?;
     crate::pipeline::timing("decode", started);
     let r = crate::pipeline::reduce(&img, cfg);
-    let title = format!("generated locally by png2svg {}", crate::cli::VERSION);
-    let (document, _layers) = crate::pipeline::render(&r, Some(&title));
+    let name = job.input.file_stem().unwrap_or_default().to_string_lossy();
+    let document = crate::export::convert(&r, &name)?.bytes;
     let write = if overwrite {
-        std::fs::write(&job.output, document.as_bytes())
+        std::fs::write(&job.output, &document)
     } else {
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&job.output) {
-            Ok(mut file) => file.write_all(document.as_bytes()),
+            Ok(mut file) => file.write_all(&document),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(None),
             Err(e) => Err(e),
         }
@@ -121,7 +121,7 @@ mod tests {
             .map(|n| dir.join(n))
             .collect();
 
-        let jobs = jobs_for(&picked);
+        let jobs = jobs_for(&picked, &Config::default());
         let names: Vec<String> = jobs
             .iter()
             .map(|j| j.input.file_name().unwrap().to_string_lossy().into_owned())
@@ -146,8 +146,8 @@ mod tests {
     fn nothing_picked_means_nothing_to_do() {
         let dir = temp_dir("none");
         std::fs::write(dir.join("readme.txt"), b"x").unwrap();
-        assert!(jobs_for(&[dir.join("readme.txt")]).is_empty());
-        assert!(jobs_for(&[]).is_empty());
+        assert!(jobs_for(&[dir.join("readme.txt")], &Config::default()).is_empty());
+        assert!(jobs_for(&[], &Config::default()).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -159,7 +159,7 @@ mod tests {
             dir.join("logo.png"),
         )
         .expect("fixture");
-        let jobs = jobs_for(&[dir.join("logo.png")]);
+        let jobs = jobs_for(&[dir.join("logo.png")], &Config::default());
         assert_eq!(jobs.len(), 1);
 
         let mut cfg = Config::default();
@@ -179,7 +179,7 @@ mod tests {
     fn a_broken_file_reports_instead_of_stopping_the_run() {
         let dir = temp_dir("broken");
         std::fs::write(dir.join("broken.png"), b"not a picture").unwrap();
-        let jobs = jobs_for(&[dir.join("broken.png")]);
+        let jobs = jobs_for(&[dir.join("broken.png")], &Config::default());
         let done = run_one(&jobs[0], &Config::default(), false).unwrap();
         assert!(!done.ok());
         assert!(done.error.unwrap().len() > 4);

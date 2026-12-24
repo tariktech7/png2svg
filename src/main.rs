@@ -7,6 +7,7 @@
 #![deny(unsafe_code)]
 
 mod areas;
+mod art;
 mod auto;
 mod batch;
 mod bmp;
@@ -17,9 +18,12 @@ mod config;
 mod curve;
 mod console;
 mod decode;
+mod deflate;
 mod dialog;
+mod distance;
 mod edges;
 mod editor;
+mod export;
 mod files;
 mod gradient;
 mod outline;
@@ -219,70 +223,19 @@ fn convert(input: &Path, out_path: &Path, cfg: &Config) -> Result<Report, String
     // `--upscale` traces a resampled copy and writes the original size back out.
     // The reported size stays the *source* size: that is what the user sees.
     let reduced = pipeline::reduce(&original, cfg);
-    let (cfg, q, source) = (&reduced.cfg, &reduced.q, Some(&reduced.source));
-
-    let title = format!("generated locally by png2svg {}", cli::VERSION);
-    // The 3D target validates and orients the layers before writing (holes
-    // reversed for nonzero, open/self-intersecting rings refused), so it needs
-    // the layer vector, not just the document. stdout keeps its contract (one
-    // machine-readable line per file); the 3D summary goes to stderr.
-    let (payload, layers, print) = if cfg.stl || cfg.mf {
-        // A printable solid: the same layers, extruded into one object.
-        let layers = pipeline::build_layers_from(&q.labels, &q.palette, q.width, q.height, source, cfg);
-        let (width_mm, height_mm) = stl::resolve_size(q.width, q.height, cfg.width_mm, cfg.height_mm);
-        let options = stl::Options {
-            width_mm,
-            height_mm,
-            thickness_mm: cfg.thickness_mm,
-            step_mm: cfg.step_mm,
-            back: cfg.back,
-        };
-        // A picture whose background was removed prints as its own outline,
-        // not as a plate the size of the canvas.
-        let base = q.labels.iter().any(|&l| l < 0).then(|| {
-            stl::silhouette_rings(&pipeline::silhouette(
-                &q.labels, &q.palette, q.width, q.height, source, cfg,
-            ))
-        });
-        let (tris, colours, report) =
-            stl::build_coloured_with_base(&layers, base.as_deref(), q.width, q.height, &options)?;
-        let mut summary = report.report_lines();
-        let bytes = if cfg.mf {
-            let parts = threemf::parts_from(&tris, &colours);
-            summary.push(format!(
-                "  parts           : {} (one per colour, each with its material)",
-                parts.len()
-            ));
-            let name = input
-                .file_stem()
-                .filter(|_| !files::is_stdio(input))
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "png2svg".to_string());
-            threemf::encode(&parts, &name)
-        } else {
-            stl::encode(&tris)
-        };
-        (bytes, layers, summary)
-    } else if cfg.is_3d() {
-        let mut layers =
-            pipeline::build_layers_from(&q.labels, &q.palette, q.width, q.height, source, cfg);
-        let (document, report) = threed::render_document(
-            &mut layers,
-            q.width,
-            q.height,
-            &cfg.threed_options(),
-            Some(&title),
-        )
-        .map_err(|e| e.to_string())?;
-        (document.into_bytes(), layers, report.report_lines())
-    } else {
-        let (document, layers) = pipeline::render(&reduced, Some(&title));
-        (document.into_bytes(), layers, Vec::new())
-    };
+    let (cfg, q) = (&reduced.cfg, &reduced.q);
+    let name = input
+        .file_stem()
+        .filter(|_| !files::is_stdio(input))
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "png2svg".to_string());
+    // stdout keeps its contract (one machine-readable line per file), so what a
+    // print needs to know goes to stderr.
+    let export::Made { bytes: payload, layers, art, notes: print } = export::convert(&reduced, &name)?;
     write_out(out_path, &payload)?;
 
     if cfg.preview.is_some() || cfg.compare.is_some() {
-        let picture = preview::picture(&layers, q.width, q.height, 2048);
+        let picture = preview::picture(&art, 2048);
         if let Some(path) = &cfg.preview {
             write_out(path, &png::encode(picture.width, picture.height, &picture.pixels))?;
         }

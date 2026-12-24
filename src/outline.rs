@@ -877,6 +877,46 @@ struct Corner {
     after: usize,
     at: Pt,
     score: f64,
+    /// How far from here the pixels hold both sides at once. What was measured
+    /// in them belongs to neither.
+    blur: f64,
+}
+
+/// How far the points jump from one side of the border to the other: next to
+/// nothing in a clean picture, up to a third of a pixel after JPEG or a cheap
+/// smoothing. A bend does not count, it goes one way.
+fn roughness(pts: &[Pt], closed: bool) -> f64 {
+    let n = pts.len();
+    if n < 12 {
+        return 0.0;
+    }
+    let off = |i: usize| {
+        let (a, p, b) = (pts[i % n], pts[(i + 1) % n], pts[(i + 2) % n]);
+        let d = b.sub(a);
+        let v = p.sub(a);
+        (v.x * d.y - v.y * d.x) / d.norm().max(1e-9)
+    };
+    let count = if closed { n } else { n - 2 };
+    let mut jumps: Vec<f64> = (1..count).map(|i| (off(i) - off(i - 1)).abs() / 2.0).collect();
+    let at = jumps.len() * 4 / 5;
+    *jumps.select_nth_unstable_by(at, f64::total_cmp).1
+}
+
+/// How far the middle of a stretch hangs off its own line, against its ends. A
+/// flat arc does, noise does not care where it is.
+fn sag(l: &(Pt, Pt), pts: &[Pt]) -> f64 {
+    let third = (pts.len() / 3).max(1);
+    let mean = |part: &[Pt]| {
+        part.iter()
+            .map(|p| {
+                let d = p.sub(l.0);
+                d.x * l.1.y - d.y * l.1.x
+            })
+            .sum::<f64>()
+            / part.len().max(1) as f64
+    };
+    let last = pts.len() - third;
+    mean(&pts[third.min(last)..last.max(third)]) - (mean(&pts[..third]) + mean(&pts[last..])) / 2.0
 }
 
 /// Find the corners of a line of points. `closed` means the last point is next
@@ -896,9 +936,12 @@ fn corners(pts: &[Pt], closed: bool, hard: bool, min_turn: f64) -> Vec<Corner> {
             Some(pts[i as usize])
         }
     };
-    // A long look first, then a short one for small serifs and steps.
+    // A long look first, then a short one for small serifs and steps. Rough
+    // borders need an even longer one, where the noise averages out.
     let looks: &[(f64, f64, f64)] = if hard {
         &[(0.6, 7.0, 0.42), (0.2, 3.6, 0.16), (0.2, 2.5, 0.02)]
+    } else if roughness(pts, closed) > ROUGH {
+        &[(0.75, 5.0, 0.12), (1.2, 9.5, 0.36), (0.2, 2.9, 0.09)]
     } else {
         &[(0.75, 5.0, 0.12), (0.2, 2.9, 0.09)]
     };
@@ -942,7 +985,10 @@ fn corners(pts: &[Pt], closed: bool, hard: bool, min_turn: f64) -> Vec<Corner> {
             }
             let worst = |l: &(Pt, Pt), s: &[Pt]| s.iter().map(|p| off_line(l, *p)).fold(0.0, f64::max);
             let bent = worst(&a, &side[0]).max(worst(&b, &side[1]));
-            if bent > bend {
+            if bent > bend || reach > 9.0 && side[0].len().min(side[1].len()) < 5 {
+                continue;
+            }
+            if reach > 9.0 && sag(&a, &side[0]).abs().max(sag(&b, &side[1]).abs()) > 0.12 {
                 continue;
             }
             let x = meet(&[a, b], mid, 1e-9);
@@ -960,7 +1006,8 @@ fn corners(pts: &[Pt], closed: bool, hard: bool, min_turn: f64) -> Vec<Corner> {
             if da.dot(a.1) < -0.3 || db.dot(b.1) < -0.3 {
                 continue;
             }
-            here.push(Corner { after: i as usize, at: x, score: angle - bent * 2.0 - dist(x, mid) * 0.5 });
+            let blur = (0.7 / (open / 2.0).tan()).min(3.0);
+            here.push(Corner { after: i as usize, at: x, score: angle - bent * 2.0 - dist(x, mid) * 0.5, blur });
         }
         here.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.after.cmp(&b.after)));
         for c in here {
@@ -975,34 +1022,37 @@ fn corners(pts: &[Pt], closed: bool, hard: bool, min_turn: f64) -> Vec<Corner> {
 }
 
 /// The points of a border between two ends, without the ones that the pixels
-/// right at the ends got wrong.
-fn section(from: Pt, pts: impl Iterator<Item = Pt>, to: Pt, hard: bool) -> Run {
+/// right at the ends got wrong. Each end comes with its blur.
+fn section(from: (Pt, f64), pts: impl Iterator<Item = Pt>, to: (Pt, f64), hard: bool) -> Run {
     let mid: Vec<Pt> = pts.collect();
-    let room = if hard { 0.4 } else { 0.8 };
-    let mut out = vec![from];
-    if mid.len() <= 3 {
-        out.extend(mid.iter().filter(|p| dist(**p, from) > 0.3 && dist(**p, to) > 0.3));
-    } else {
-        out.extend(mid.iter().filter(|p| dist(**p, from) > room && dist(**p, to) > room));
-    }
-    out.push(to);
+    let room = |blur: f64| match mid.len() {
+        0..=3 => 0.3,
+        _ if hard => 0.4,
+        4..=9 => 0.8,
+        _ => blur.max(0.8),
+    };
+    let (a, b) = (room(from.1), room(to.1));
+    let mut out = vec![from.0];
+    out.extend(mid.iter().filter(|p| dist(**p, from.0) > a && dist(**p, to.0) > b));
+    out.push(to.0);
     Run::new(out)
 }
 
 fn fit_open(from: Pt, pts: &[Pt], to: Pt, hard: bool, fit: &Fit) -> Vec<Cubic> {
     let found = corners(pts, false, hard, fit.corner);
     let mut out = Vec::new();
-    let (mut start, mut first) = (from, 0usize);
+    let (mut start, mut first) = ((from, 0.0), 0usize);
     for c in found {
         // Too close to the end: the meeting point already is that corner.
         if dist(c.at, from) < 1.2 || dist(c.at, to) < 1.2 || c.after + 1 <= first {
             continue;
         }
-        fit_section(&section(start, pts[first..=c.after].iter().copied(), c.at, hard), hard, fit, &mut out);
-        start = c.at;
+        let end = (c.at, c.blur);
+        fit_section(&section(start, pts[first..=c.after].iter().copied(), end, hard), hard, fit, &mut out);
+        start = end;
         first = c.after + 1;
     }
-    fit_section(&section(start, pts[first.min(pts.len())..].iter().copied(), to, hard), hard, fit, &mut out);
+    fit_section(&section(start, pts[first.min(pts.len())..].iter().copied(), (to, 0.0), hard), hard, fit, &mut out);
     if out.is_empty() {
         out.push(line(from, to));
     }
@@ -1023,18 +1073,20 @@ fn fit_loop(pts: &[Pt], hard: bool, fit: &Fit) -> Vec<Cubic> {
             let next = &found[(k + 1) % found.len()];
             let count = (next.after + n - c.after - 1) % n + 1;
             let piece = (1..=count).map(|j| pts[(c.after + j) % n]);
-            fit_section(&section(c.at, piece, next.at, hard), hard, fit, &mut out);
+            let ends = ((c.at, c.blur), (next.at, next.blur));
+            fit_section(&section(ends.0, piece, ends.1, hard), hard, fit, &mut out);
         }
         return out;
     }
     if let [c] = &found[..] {
         let piece = (1..=n).map(|j| pts[(c.after + j) % n]);
-        fit_section(&section(c.at, piece, c.at, hard), hard, fit, &mut out);
+        fit_section(&section((c.at, c.blur), piece, (c.at, c.blur), hard), hard, fit, &mut out);
         return out;
     }
     // No corner anywhere: a smooth blob. Its curves start and end where it is
     // widest, the way a designer would set the points of a circle.
-    let half = smoothing(hard);
+    let long = !hard && n as f64 > LONG && roughness(pts, true) > ROUGH;
+    let half = if long { 4 } else { smoothing(hard) };
     let wrapped: Vec<Pt> = (0..n + 2 * half + 1).map(|i| pts[(i + n - half) % n]).collect();
     let run = Run::new(wrapped);
     let last = run.pts.len() - 1;
@@ -1060,7 +1112,7 @@ fn fit_loop(pts: &[Pt], hard: bool, fit: &Fit) -> Vec<Cubic> {
     // Which way round the tangents point.
     let area: f64 = (0..n).map(|i| pts[i].x * pts[(i + 1) % n].y - pts[(i + 1) % n].x * pts[i].y).sum();
     let sign = if area >= 0.0 { 1.0 } else { -1.0 };
-    let tolerance = tolerance(hard, fit);
+    let tolerance = tolerance(hard, fit).max(if long { 0.4 } else { 0.0 });
     for k in 0..stops.len() {
         let (i, ta) = stops[k];
         let (j, tb) = stops[(k + 1) % stops.len()];
@@ -1076,17 +1128,19 @@ fn fit_loop(pts: &[Pt], hard: bool, fit: &Fit) -> Vec<Cubic> {
 /// crossing of the whole sides, not just of their last few pixels.
 fn sharpen(pts: &[Pt], found: &mut [Corner], hard: bool, fit: &Fit) {
     let (n, m) = (pts.len(), found.len());
-    let limit = tolerance(hard, fit).min(if hard { 0.6 } else { 0.25 });
+    let rough = !hard && roughness(pts, true) > ROUGH;
+    let limit = tolerance(hard, fit).min(if hard { 0.6 } else { 0.25 }).max(if rough { 0.4 } else { 0.0 });
     let sides: Vec<Option<(Pt, Pt)>> = (0..m)
         .map(|k| {
             let (c, next) = (&found[k], &found[(k + 1) % m]);
             let count = (next.after + n - c.after - 1) % n + 1;
             let inner: Vec<Pt> = (1..=count)
                 .map(|j| pts[(c.after + j) % n])
-                .filter(|p| dist(*p, c.at) > 0.9 && dist(*p, next.at) > 0.9)
+                .filter(|p| dist(*p, c.at) > c.blur.max(0.9) && dist(*p, next.at) > next.blur.max(0.9))
                 .collect();
             let l = line_through(&inner).filter(|_| inner.len() >= 3)?;
-            inner.iter().all(|p| off_line(&l, *p) <= limit).then_some(l)
+            let straight = !rough || inner.len() >= 6 && sag(&l, &inner).abs() < 0.12;
+            (straight && inner.iter().all(|p| off_line(&l, *p) <= limit)).then_some(l)
         })
         .collect();
     for k in 0..m {
@@ -1098,6 +1152,11 @@ fn sharpen(pts: &[Pt], found: &mut [Corner], hard: bool, fit: &Fit) {
         }
     }
 }
+
+/// From here on a border counts as rough.
+const ROUGH: f64 = 0.04;
+/// A rough border longer than this, in pixels, is smoothed more.
+const LONG: f64 = 90.0;
 
 fn smoothing(hard: bool) -> usize {
     if hard { 4 } else { 2 }
@@ -1112,6 +1171,7 @@ fn fit_section(run: &Run, hard: bool, fit: &Fit, out: &mut Vec<Cubic>) {
     let last = run.pts.len() - 1;
     let (a, b) = (run.pts[0], run.pts[last]);
     let tolerance = tolerance(hard, fit);
+    let rough = !hard && roughness(&run.pts, false) > ROUGH;
     if last < 2 {
         if dist(a, b) > 1e-9 {
             out.push(line(a, b));
@@ -1131,12 +1191,16 @@ fn fit_section(run: &Run, hard: bool, fit: &Fit, out: &mut Vec<Cubic>) {
         }
         // Straight means: never far off, and not leaning to one side.
         let lean = (sum / run.pts.len() as f64).abs();
-        if worst <= tolerance.max(0.15) && lean <= 0.35 * tolerance.max(0.15) {
+        let even = rough && worst <= 0.55 && lean <= 0.12 && sag(&whole, &run.pts).abs() < 0.12;
+        if even || worst <= tolerance.max(0.15) && lean <= 0.35 * tolerance.max(0.15) {
             out.push(line(a, b));
             return;
         }
     }
-    let half = smoothing(hard);
+    // On a small shape every bend is meant.
+    let long = rough && run.at[last] > LONG;
+    let half = if long { 4 } else { smoothing(hard) };
+    let tolerance = if long { tolerance.max(0.4) } else { tolerance };
     // Calm the points down, but leave both ends alone.
     let mut calm = run.pts.clone();
     if last >= 6 {
@@ -1148,9 +1212,9 @@ fn fit_section(run: &Run, hard: bool, fit: &Fit, out: &mut Vec<Cubic>) {
         }
     }
     let calm = Run::new(calm);
-    let reach = if hard { 7 } else { 5 };
+    let reach = if hard || long { 7 } else { 5 };
     let end = |i: usize| calm.local(i, reach, 0, last).1;
-    let stops = if hard { Vec::new() } else { straight_parts(&calm) };
+    let stops = if hard { Vec::new() } else { straight_parts(&calm, rough) };
     let mut at = 0;
     let mut dir = end(0);
     for (s, e) in stops {
@@ -1187,31 +1251,19 @@ fn out_end(out: &[Cubic], at: usize, or: Pt) -> Pt {
 
 /// Long stretches that really are straight, like the sides of a rounded
 /// rectangle. Fitting them together with the curve next to them would bend them.
-fn straight_parts(run: &Run) -> Vec<(usize, usize)> {
-    const MIN: f64 = 24.0;
+fn straight_parts(run: &Run, rough: bool) -> Vec<(usize, usize)> {
+    // Noise hides a slight bend, so a rough border has to be straight for
+    // longer.
+    let (least, hang, off) = if rough { (60.0, 0.04, 0.3) } else { (24.0, 0.035, 0.14) };
     let n = run.pts.len();
     let mut out = Vec::new();
     let mut s = 0;
     let good = |a: usize, b: usize| {
-        let Some(l) = line_through(&run.pts[a..=b]) else { return false };
-        let third = ((b - a) / 3).max(1);
-        // A flat arc leaves its line on one side in the middle and on the other
-        // one at the ends. Noise does not care where it is.
-        let mean = |from: usize, to: usize| {
-            run.pts[from..=to]
-                .iter()
-                .map(|p| {
-                    let d = p.sub(l.0);
-                    d.x * l.1.y - d.y * l.1.x
-                })
-                .sum::<f64>()
-                / (to - from + 1) as f64
-        };
-        let sag = mean(a + third, b - third) - (mean(a, a + third) + mean(b - third, b)) / 2.0;
-        sag.abs() < 0.035 && run.pts[a..=b].iter().all(|p| off_line(&l, *p) < 0.14)
+        let pts = &run.pts[a..=b];
+        line_through(pts).map_or(false, |l| sag(&l, pts).abs() < hang && pts.iter().all(|p| off_line(&l, *p) < off))
     };
     while s + 4 < n {
-        let Some(mut e) = (s..n).find(|&e| run.at[e] - run.at[s] >= MIN) else { break };
+        let Some(mut e) = (s..n).find(|&e| run.at[e] - run.at[s] >= least) else { break };
         if !good(s, e) {
             s += 1;
             continue;
@@ -1432,6 +1484,23 @@ mod tests {
         let g = Graph::new(&labels, &[PAPER, INK], w, h, Some(&img));
         let arcs = g.smooth(&Fit { corner: 55f64.to_radians(), error: 0.3 });
         g.rings(2)[1].iter().map(|r| join_cubics(r, &arcs)).collect()
+    }
+
+    #[test]
+    fn a_cheaply_smoothed_triangle_keeps_its_tips() {
+        // Four steps of grey per pixel instead of 256: the border jumps by up
+        // to a third of a pixel.
+        let img = crate::decode::decode_image(include_bytes!("../testdata/logo.png")).expect("a picture");
+        let labels: Vec<i32> = img.pixels.iter().map(|p| (p.a >= 128 && p.g > 150 && p.r < 150) as i32 - 1).collect();
+        let green = [Rgba::new(94, 168, 108, 255)];
+        let graph = Graph::new(&labels, &green, img.width, img.height, Some(&img));
+        let sides = graph.smooth(&Fit { corner: 60f64.to_radians(), error: 0.3 });
+        assert_eq!(sides[0].len(), 3, "{:?}", sides[0]);
+        assert!(sides[0].iter().all(is_straight));
+        for tip in [(104.0, 150.2), (132.2, 200.0), (75.8, 200.0)] {
+            let near = sides[0].iter().map(|c| dist(c[0], Pt::new(tip.0, tip.1))).fold(9.0, f64::min);
+            assert!(near < 0.5, "{tip:?} is {near:.2} off");
+        }
     }
 
     #[test]

@@ -321,6 +321,7 @@ fn label(img: &Image, kinds: &[Pixel], palette: &[Rgba], precision: u8, labels: 
             kinds.iter().map(|k| if matches!(k, Pixel::Soft(_)) { Pixel::Busy } else { *k }).collect();
         edges::assign(labels, &kinds, open, img, palette);
     } else {
+        edges::fine_lines(labels, &mut open, kinds, img, palette);
         edges::assign(labels, kinds, open, img, palette);
     }
     // Nothing around it to go by: the closest colour of all.

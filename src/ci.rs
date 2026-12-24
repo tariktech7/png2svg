@@ -86,8 +86,8 @@ pub fn inspect(input: &Path, cfg: &Config) -> Result<Inspected, String> {
         .map_err(|e| e.to_string())?;
         (layers, q.width, q.height)
     } else {
-        let (_document, layers) = pipeline::render(&r, Some(&title));
-        (layers, q.width, q.height)
+        let (layers, _) = pipeline::render(&r);
+        (Vec::clone(&layers), q.width, q.height)
     };
 
     let g = pipeline::analyse(&layers, w, h);
@@ -347,6 +347,8 @@ fn resolved_fields(cfg: &Config) -> Vec<Resolved> {
     let rows: Vec<(&'static str, String, Source)> = vec![
         ("command", "convert".to_string(), Source::Default),
         ("auto", cfg.auto.to_string(), s.auto),
+        ("format", cfg.format.extension().to_string(), s.format),
+        ("make", cfg.art.make.name().to_string(), s.make),
         ("upscale", cfg.upscale.to_string(), s.upscale),
         ("denoise", fmt_num(cfg.denoise), s.denoise),
         ("despeckle", cfg.despeckle.to_string(), s.despeckle),
