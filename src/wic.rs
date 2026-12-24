@@ -105,7 +105,8 @@ pub enum Trouble {
 pub fn decode(bytes: &[u8]) -> Result<Image, Trouble> {
     const NOT_FOUND: i32 = 0x88982F50u32 as i32;
     // What a codec answers when the one that it needs in turn is missing.
-    const NO_DECODER: [i32; 3] = [NOT_FOUND, 0xC00D5212u32 as i32, 0xC00D36B4u32 as i32];
+    const NO_DECODER: [i32; 4] =
+        [NOT_FOUND, 0x88982F8Bu32 as i32, 0xC00D5212u32 as i32, 0xC00D36B4u32 as i32];
     let trouble = |code: i32| if NO_DECODER.contains(&code) { Trouble::NoCodec } else { Trouble::Broken(code) };
     let len = u32::try_from(bytes.len()).map_err(|_| Trouble::Broken(0))?;
 

@@ -33,6 +33,6 @@ Ziel: Beide analysieren getrennt Fehler und Schwachstellen; Claude entscheidet, 
 - [ ] Nach Store-Freigabe: Update mit aktueller MSIX einreichen, Screenshot 3 gegen `target/store-shots/png2svg-3-photo.png` tauschen, README auf Store-Download umstellen.
 
 ## Erledigt
-- [x] 3.0.0 auf GitHub veröffentlicht (2026-12-24). Nächster Schritt: MSIX aus `target/store-3.0.0` im Partner Center einreichen, sobald Tarik angemeldet ist.
+- [ ] 3.0.0 veröffentlichen (Ja von Tarik am 2026-12-24): erster Lauf auf GitHub scheiterte am fehlenden WebP-Codec des Servers, Fehlermeldung der App dazu korrigiert. Nächster Schritt: neuer Lauf, danach MSIX im Partner Center einreichen.
 - [x] 2.0.3 veröffentlicht (2026-12-20): Workflow grün, Latest mit Setup, Portable-ZIP und exe. Nächster Schritt: MSIX 2.0.3 nach Store-Freigabe einreichen.
 - [x] 2.0.2 veröffentlicht (Updater-Fix), winget-Manifest validiert.
