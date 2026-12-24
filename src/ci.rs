@@ -552,15 +552,7 @@ pub fn image_stats(input: &Path) -> Result<String, String> {
         edge as f64 / edge_total as f64
     };
 
-    let format = if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
-        "png"
-    } else if bytes.starts_with(&[0xFF, 0xD8]) {
-        "jpeg"
-    } else if bytes.starts_with(b"BM") {
-        "bmp"
-    } else {
-        "unknown"
-    };
+    let format = crate::decode::format(&bytes);
 
     let plan = crate::auto::plan(&img);
     let mut planned = Config::default();

@@ -384,7 +384,7 @@ impl EditorApp {
             shot_target: std::env::var_os("PNG2SVG_SHOT").map(PathBuf::from),
             shot_frames: 0,
             shot_done: false,
-            status: "Open a PNG, JPEG or BMP to begin.".to_string(),
+            status: "Open a picture to begin.".to_string(),
             warn: None,
             upscale: 1,
             denoise: 0.0,
@@ -527,7 +527,7 @@ impl EditorApp {
                     .and_then(|bytes| {
                         crate::decode::decode_image(&bytes)
                             .map(Arc::new)
-                            .map_err(|e| format!("Not a PNG, JPEG or BMP: {}", e))
+                            .map_err(|e| format!("Cannot open this picture: {e}."))
                     }),
                 (None, None) => Err("There is nothing to open.".to_string()),
             };

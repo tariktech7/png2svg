@@ -104,7 +104,7 @@ pub fn expand(typed: &[PathBuf], recursive: bool) -> Result<(Vec<PathBuf>, Vec<P
         pictures_in(&root, pattern, recursive, &mut files)?;
         if files.len() == before {
             return Err(format!(
-                "no PNG, JPEG or BMP found for '{}'{}",
+                "no pictures found for '{}'{}",
                 path.display(),
                 if recursive { "" } else { " (--recursive also looks in subfolders)" }
             ));
@@ -338,7 +338,7 @@ mod tests {
         // Named twice is converted once.
         let (files, _) = expand(&[s.0.join("b.png"), s.0.join("b*")], false).unwrap();
         assert_eq!(names(&s.0, &files), ["b.png"]);
-        assert!(expand(&[s.0.join("*.gif")], false).unwrap_err().contains("no PNG"));
+        assert!(expand(&[s.0.join("*.gif")], false).unwrap_err().contains("no pictures"));
     }
 
     #[test]

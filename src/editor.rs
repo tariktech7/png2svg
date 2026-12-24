@@ -42,10 +42,11 @@ impl Bbox {
             y1: y,
         }
     }
-    fn extend(&mut self, x: usize, y: usize) {
-        self.x0 = self.x0.min(x);
+    /// Take in a stretch of a row.
+    fn extend(&mut self, x0: usize, x1: usize, y: usize) {
+        self.x0 = self.x0.min(x0);
         self.y0 = self.y0.min(y);
-        self.x1 = self.x1.max(x);
+        self.x1 = self.x1.max(x1);
         self.y1 = self.y1.max(y);
     }
 }
@@ -58,16 +59,16 @@ pub struct Component {
     pub bbox: Bbox,
 }
 
-/// One step of history: the label map as it was before an edit, plus the name
-/// of what the edit did.
+/// One step of history: what an edit changed, and its name.
 ///
 /// The name is what turns Ctrl+Z from "something happened" into "Undo Merge:
-/// this is what comes back". It costs eight bytes per step and saves the user
-/// from guessing.
-#[derive(Clone)]
-pub struct Step {
-    pub name: &'static str,
-    labels: Vec<i32>,
+/// this is what comes back".
+struct Step {
+    name: &'static str,
+    /// Stretches of pixels and the label that goes back there. Inside of one
+    /// both the old and the new label are the same everywhere, so a step can be
+    /// turned around by swapping.
+    runs: Vec<(u32, u32, i32)>,
     palette: Vec<Rgba>,
 }
 
@@ -95,8 +96,7 @@ pub struct Editor {
     origin: Arc<Origin>,
     undo: Vec<Step>,
     redo: Vec<Step>,
-    /// Undo depth cap. Label maps are one byte-ish per pixel, so a deep stack
-    /// on a large image adds up; 64 steps is far more than anyone reaches.
+    /// Undo depth cap. A step only keeps what it changed, so many of them fit.
     undo_limit: usize,
     /// Bumped every time the label map is rebuilt. The render cache keeps its
     /// outlines by this number, so it knows when they are stale.
@@ -116,7 +116,7 @@ impl Editor {
             origin: Arc::new(Origin { labels: q.labels.clone(), palette: q.palette.clone() }),
             undo: Vec::new(),
             redo: Vec::new(),
-            undo_limit: 64,
+            undo_limit: 200,
             version: 0,
         };
         ed.rebuild();
@@ -291,13 +291,7 @@ impl Editor {
             return Ok(());
         }
 
-        self.push_undo("Merge");
-        for (i, &ci) in self.comp_of.iter().enumerate() {
-            if ci != NO_COMPONENT && in_sel[ci as usize] {
-                self.labels[i] = label;
-            }
-        }
-        self.rebuild();
+        self.relabel("Merge", |c, l| if c != NO_COMPONENT && in_sel[c as usize] { label } else { l });
         Ok(())
     }
 
@@ -352,26 +346,10 @@ impl Editor {
             map[from as usize] = to;
         }
 
-        // If no pixel carries any `from` label there is nothing to relabel.
-        // A no-op must not push undo: Ctrl+Z would then appear to do nothing.
-        let touches_pixels = self
-            .labels
-            .iter()
-            .any(|&l| l >= 0 && (l as usize) < n && map[l as usize] >= 0);
-        if !touches_pixels {
-            return Ok(());
-        }
-
-        self.push_undo("Merge colours");
-        for l in self.labels.iter_mut() {
-            if *l >= 0 && (*l as usize) < n {
-                let to = map[*l as usize];
-                if to >= 0 {
-                    *l = to;
-                }
-            }
-        }
-        self.rebuild();
+        // If no pixel carries any `from` label nothing changes, and there is
+        // nothing to undo either.
+        let to = |l: i32| map.get(l.max(0) as usize).copied().filter(|&to| l >= 0 && to >= 0).unwrap_or(l);
+        self.relabel("Merge colours", |_, l| to(l));
         Ok(())
     }
 
@@ -383,13 +361,8 @@ impl Editor {
             *gone.get_mut(l.max(0) as usize).filter(|_| l >= 0).ok_or("this colour does not exist")? = true;
         }
         let hit = |l: i32| l >= 0 && gone[l as usize];
-        let changed = self.labels.iter().filter(|&&l| hit(l)).count();
-        if changed > 0 {
-            self.push_undo(if labels.len() > 1 { "Remove colours" } else { "Remove colour" });
-            self.labels.iter_mut().filter(|l| hit(**l)).for_each(|l| *l = -1);
-            self.rebuild();
-        }
-        Ok(changed)
+        let name = if labels.len() > 1 { "Remove colours" } else { "Remove colour" };
+        Ok(self.relabel(name, |_, l| if hit(l) { -1 } else { l }))
     }
 
     /// Give a colour another value. The areas stay as they are. `step` puts the
@@ -400,7 +373,7 @@ impl Editor {
             return;
         }
         if step {
-            self.push_undo("Change colour");
+            self.keep(Step { name: "Change colour", runs: Vec::new(), palette: self.palette.clone() });
         }
         self.palette[label as usize] = colour;
         self.version = LABEL_VERSION.fetch_add(1, Ordering::Relaxed);
@@ -444,9 +417,7 @@ impl Editor {
         }
         let gone = before - groups.len();
         if gone > 0 {
-            self.push_undo("Fewer colours");
-            self.labels.iter_mut().filter(|l| **l >= 0).for_each(|l| *l = into[*l as usize]);
-            self.rebuild();
+            self.relabel("Fewer colours", |_, l| if l >= 0 { into[l as usize] } else { l });
         }
         gone
     }
@@ -478,22 +449,7 @@ impl Editor {
             }
             erase[c as usize] = true;
         }
-        let changed = self
-            .comp_of
-            .iter()
-            .filter(|&&ci| ci != NO_COMPONENT && erase[ci as usize])
-            .count();
-        if changed == 0 {
-            return Ok(0);
-        }
-        self.push_undo(name);
-        for (i, &ci) in self.comp_of.iter().enumerate() {
-            if ci != NO_COMPONENT && erase[ci as usize] {
-                self.labels[i] = -1;
-            }
-        }
-        self.rebuild();
-        Ok(changed)
+        Ok(self.relabel(name, |c, l| if c != NO_COMPONENT && erase[c as usize] { -1 } else { l }))
     }
 
     /// Every component with at least one pixel on the image border.
@@ -563,10 +519,8 @@ impl Editor {
     pub fn undo(&mut self) -> Option<&'static str> {
         let step = self.undo.pop()?;
         let name = step.name;
-        let labels = std::mem::replace(&mut self.labels, step.labels);
-        let palette = std::mem::replace(&mut self.palette, step.palette);
-        self.redo.push(Step { name, labels, palette });
-        self.rebuild();
+        let back = self.swap(step);
+        self.redo.push(back);
         Some(name)
     }
 
@@ -574,11 +528,22 @@ impl Editor {
     pub fn redo(&mut self) -> Option<&'static str> {
         let step = self.redo.pop()?;
         let name = step.name;
-        let labels = std::mem::replace(&mut self.labels, step.labels);
-        let palette = std::mem::replace(&mut self.palette, step.palette);
-        self.undo.push(Step { name, labels, palette });
-        self.rebuild();
+        let back = self.swap(step);
+        self.undo.push(back);
         Some(name)
+    }
+
+    /// Put back what a step holds. What was there instead is the way back.
+    fn swap(&mut self, mut step: Step) -> Step {
+        for (from, to, label) in &mut step.runs {
+            let part = &mut self.labels[*from as usize..*to as usize];
+            let now = part[0];
+            part.fill(*label);
+            *label = now;
+        }
+        std::mem::swap(&mut self.palette, &mut step.palette);
+        self.rebuild();
+        step
     }
 
     /// What Ctrl+Z would take back, without doing it.
@@ -597,12 +562,36 @@ impl Editor {
         self.undo.len()
     }
 
-    fn push_undo(&mut self, name: &'static str) {
-        self.undo.push(Step {
-            name,
-            labels: self.labels.clone(),
-            palette: self.palette.clone(),
-        });
+    /// Give pixels another label: `new` gets the component and the label of
+    /// each. This is one undo step, unless nothing changes. Returns the number
+    /// of pixels that did.
+    fn relabel(&mut self, name: &'static str, new: impl Fn(u32, i32) -> i32) -> usize {
+        let (mut runs, mut changed) = (Vec::<(u32, u32, i32)>::new(), 0);
+        // The new label of the last stretch.
+        let mut last = 0;
+        for (i, (l, &c)) in self.labels.iter_mut().zip(&self.comp_of).enumerate() {
+            let to = new(c, *l);
+            if to == *l {
+                continue;
+            }
+            let i = i as u32;
+            match runs.last_mut() {
+                Some(r) if r.1 == i && r.2 == *l && last == to => r.1 += 1,
+                _ => runs.push((i, i + 1, *l)),
+            }
+            last = to;
+            *l = to;
+            changed += 1;
+        }
+        if changed > 0 {
+            self.keep(Step { name, runs, palette: self.palette.clone() });
+            self.rebuild();
+        }
+        changed
+    }
+
+    fn keep(&mut self, step: Step) {
+        self.undo.push(step);
         if self.undo.len() > self.undo_limit {
             self.undo.remove(0);
         }
@@ -611,69 +600,18 @@ impl Editor {
 
     // --------------------------------------------------------------- graphs ----
 
-    /// Recompute components and adjacency from the current label map.
-    ///
-    /// O(pixels). A merge can only ever join regions, but recomputing from
-    /// scratch keeps the code trivially correct and costs milliseconds at the
-    /// sizes this tool handles.
+    /// Recompute components and adjacency from the current label map. They are
+    /// numbered in the order of their first pixels.
     fn rebuild(&mut self) {
         self.version = LABEL_VERSION.fetch_add(1, Ordering::Relaxed);
-        let n = self.labels.len();
-        self.comp_of = vec![NO_COMPONENT; n];
-        self.components.clear();
-        self.adjacency.clear();
-
         let (w, h) = (self.width, self.height);
-        // Iterative flood fill: an explicit stack, because a recursive one
-        // would blow up on a large flat region.
-        let mut stack: Vec<usize> = Vec::new();
-        for start in 0..n {
-            if self.comp_of[start] != NO_COMPONENT || self.labels[start] < 0 {
-                continue;
-            }
-            let id = self.components.len() as u32;
-            let label = self.labels[start];
-            let (sx, sy) = (start % w, start / w);
-            let mut comp = Component {
-                label,
-                area: 0,
-                bbox: Bbox::new(sx, sy),
-            };
-
-            stack.clear();
-            stack.push(start);
-            self.comp_of[start] = id;
-            while let Some(p) = stack.pop() {
-                let (x, y) = (p % w, p / w);
-                comp.area += 1;
-                comp.bbox.extend(x, y);
-                let mut visit = |nx: usize, ny: usize, stack: &mut Vec<usize>| {
-                    let q = ny * w + nx;
-                    if self.comp_of[q] == NO_COMPONENT && self.labels[q] == label {
-                        self.comp_of[q] = id;
-                        stack.push(q);
-                    }
-                };
-                if x > 0 {
-                    visit(x - 1, y, &mut stack);
-                }
-                if x + 1 < w {
-                    visit(x + 1, y, &mut stack);
-                }
-                if y > 0 {
-                    visit(x, y - 1, &mut stack);
-                }
-                if y + 1 < h {
-                    visit(x, y + 1, &mut stack);
-                }
-            }
-            self.components.push(comp);
-        }
-
-        // Adjacency: look right and down only, so each border is seen once.
-        let mut adj: Vec<Vec<u32>> = vec![Vec::new(); self.components.len()];
+        let found = crate::areas::find(&self.labels, w, h, false, false);
+        self.comp_of.clear();
+        self.comp_of.resize(self.labels.len(), NO_COMPONENT);
+        self.components.clear();
+        let mut adj: Vec<Vec<u32>> = vec![Vec::new(); found.size.len()];
         let mut link = |a: u32, b: u32| {
-            if a != b && a != NO_COMPONENT && b != NO_COMPONENT {
+            if a != b {
                 for (a, b) in [(a, b), (b, a)] {
                     let list = &mut adj[a as usize];
                     // Along one border the same pair comes again and again.
@@ -683,15 +621,28 @@ impl Editor {
                 }
             }
         };
-        for y in 0..h {
-            for x in 0..w {
-                let p = y * w + x;
-                if x + 1 < w {
-                    link(self.comp_of[p], self.comp_of[p + 1]);
+        // The first stretch that can lie above the current one.
+        let mut above = 0;
+        for (i, (&(a, b), &id)) in found.runs.iter().zip(&found.of).enumerate() {
+            let (from, to) = (a as usize, b as usize);
+            self.comp_of[from..to].fill(id);
+            let (x, y) = (from % w, from / w);
+            if id as usize == self.components.len() {
+                let area = found.size[id as usize] as usize;
+                self.components.push(Component { label: self.labels[from], area, bbox: Bbox::new(x, y) });
+            }
+            self.components[id as usize].bbox.extend(x, x + to - from - 1, y);
+            if x > 0 && i > 0 && found.runs[i - 1].1 == a {
+                link(found.of[i - 1], id);
+            }
+            while found.runs[above].1 as usize + w <= from {
+                above += 1;
+            }
+            for j in above..i {
+                if found.runs[j].0 as usize + w >= to {
+                    break;
                 }
-                if y + 1 < h {
-                    link(self.comp_of[p], self.comp_of[p + w]);
-                }
+                link(found.of[j], id);
             }
         }
         for list in adj.iter_mut() {
@@ -846,6 +797,54 @@ mod tests {
         assert!(ed.redo().is_some());
         assert_ne!(ed.labels, before);
         assert!(ed.redo().is_none());
+    }
+
+    /// Neighbours and boxes of a noisy map, against a look at every pixel.
+    #[test]
+    fn the_graph_agrees_with_the_pixels() {
+        let (w, h) = (41usize, 23usize);
+        let mut seed = 3u32;
+        let labels: Vec<i32> = (0..w * h)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 24) as i32 % 4 - 1
+            })
+            .collect();
+        let mut ed = Editor::new(&quantized(labels.clone(), palette(), w, h));
+        for round in 0..3 {
+            let id = |x: usize, y: usize| ed.component_at(x, y);
+            let mut near = vec![std::collections::BTreeSet::new(); ed.components().len()];
+            let mut area = vec![0; near.len()];
+            for y in 0..h {
+                for x in 0..w {
+                    let Some(a) = id(x, y) else { continue };
+                    area[a as usize] += 1;
+                    let b = ed.component(a).unwrap().bbox;
+                    assert!(b.x0 <= x && x <= b.x1 && b.y0 <= y && y <= b.y1);
+                    for (x2, y2) in [(x + 1, y), (x, y + 1)] {
+                        if let Some(b) = id(x2, y2).filter(|&b| b != a) {
+                            near[a as usize].insert(b);
+                            near[b as usize].insert(a);
+                        }
+                    }
+                }
+            }
+            for (i, c) in ed.components().iter().enumerate() {
+                assert_eq!(c.area, area[i]);
+                assert_eq!(ed.neighbours(i as u32), near[i].iter().copied().collect::<Vec<_>>());
+            }
+            // A merge of many areas at once, taken back and done again.
+            let before = ed.labels.clone();
+            let some: Vec<u32> = (round..ed.components().len() as u32).step_by(3).collect();
+            ed.merge(&some, round as i32).unwrap();
+            let after = ed.labels.clone();
+            ed.undo();
+            assert_eq!(ed.labels, before);
+            ed.redo();
+            assert_eq!(ed.labels, after);
+        }
+        while ed.undo().is_some() {}
+        assert_eq!(ed.labels, labels);
     }
 
     /// Every step carries the name of the edit, so the window can say what

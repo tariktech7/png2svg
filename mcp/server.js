@@ -50,7 +50,7 @@ const NEEDS = [2, 0, 0];
  * of asking for "more detail" until the picture is full of specks.
  */
 const INSTRUCTIONS = [
-  'png2svg turns a PNG, JPEG or BMP into a vector file you can use as-is.',
+  'png2svg turns a picture (PNG, JPEG, WebP, HEIC, AVIF, GIF, TIFF, BMP, ICO) into a vector file you can use as-is.',
   '',
   'START WITH vectorize, with the path only',
   'It looks at the picture, picks palette and cleanup, converts, and answers with',
@@ -265,7 +265,7 @@ async function stats(input) {
 function cleanError(r, input) {
   const text = (r.stderr || '').trim();
   if (/not a valid image|unsupported image format/i.test(text)) {
-    return 'unsupported image: ' + input + ' (PNG, JPEG and BMP only)';
+    return 'unsupported image: ' + input + ' (PNG, JPEG, WebP, HEIC, AVIF, GIF, TIFF, BMP or ICO)';
   }
   if (/cannot read file|No such file/i.test(text)) return 'cannot read ' + input;
   if (text) return text.split(/\r?\n/).filter((l) => !/^png2svg \d/.test(l)).slice(0, 3).join(' ');
@@ -629,7 +629,7 @@ function summaryLine(r) {
 
 /* ------------------------------------------------------------------ tools -- */
 
-const PICTURE = { type: 'string', description: 'Absolute path to the PNG, JPEG or BMP.' };
+const PICTURE = { type: 'string', description: 'Absolute path to the picture (PNG, JPEG, WebP, HEIC, AVIF, GIF, TIFF, BMP or ICO).' };
 
 /** The settings every converting tool takes. One list, so they cannot drift apart. */
 const SETTINGS = {
@@ -658,7 +658,7 @@ const TOOLS = [
     name: 'vectorize',
     title: 'Picture to SVG',
     description:
-      'Convert one PNG, JPEG or BMP into a clean SVG. The tool to use by default, with the path only: ' +
+      'Convert one picture into a clean SVG. The tool to use by default, with the path only: ' +
       'it looks at the picture, picks palette and cleanup itself, converts and checks the result. ' +
       'Returns a short summary, the output path and a small image with original (left) and result ' +
       '(right) to judge it by - never the SVG text. An existing file at `output` is replaced.',
@@ -695,7 +695,7 @@ const TOOLS = [
     name: 'vectorize_folder',
     title: 'Folder to SVGs',
     description:
-      'Convert every PNG, JPEG and BMP of a folder in one run, each with its own automatic settings. ' +
+      'Convert every picture of a folder in one run, each with its own automatic settings. ' +
       'Use this instead of calling `vectorize` in a loop. Pictures that already have an SVG are ' +
       'skipped unless `overwrite` is set. Returns counts, failures and the results worth a look.',
     annotations: { ...WRITES, destructiveHint: false },

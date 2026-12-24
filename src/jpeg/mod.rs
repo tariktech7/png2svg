@@ -15,6 +15,8 @@ mod huffman;
 mod idct;
 mod scan;
 
+pub use color::orient;
+
 use crate::image::{Image, Rgba};
 use huffman::HuffmanTable;
 use idct::Idct;

@@ -532,7 +532,7 @@ impl EditorApp {
         draw_logo(ui, mark);
         ui.add_space(10.0);
         ui.label(egui::RichText::new("Drop a picture here").size(20.0).color(TEXT));
-        ui.label(egui::RichText::new("PNG, JPEG or BMP becomes a clean SVG.").size(13.0).color(DIM));
+        ui.label(egui::RichText::new("PNG, JPEG, WebP, HEIC and more become a clean SVG.").size(13.0).color(DIM));
         ui.add_space(10.0);
         if strong_button(ui, "Open a picture\u{2026}", 200.0).clicked() {
             self.open_dialog();

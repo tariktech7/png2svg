@@ -38,7 +38,7 @@ impl EditorApp {
         }
         let jobs = crate::batch::jobs_for(picked);
         if jobs.is_empty() {
-            self.fail("That was not a PNG, JPEG or BMP.".to_string());
+            self.fail("There is no picture in that.".to_string());
             return;
         }
         // One folder name when every picture comes from the same place, so the

@@ -512,8 +512,8 @@ USAGE:
     Any option makes it a conversion, with or without the word 'convert'.
 
 INPUT:
-    PNG, JPEG (baseline, extended sequential and progressive) and BMP. The
-    format is detected from the file's first bytes, not from its name.
+    PNG, JPEG, WebP, HEIC, AVIF, GIF, TIFF, BMP and ICO. The format is
+    detected from the file's first bytes, not from its name.
     An input is a file, a folder, a pattern like '*.png', or - for standard
     input (the result then goes to standard output).
         -r, --recursive      look in subfolders of a folder or pattern too
@@ -747,7 +747,7 @@ EXAMPLES:
 /// The short help: what most runs need, on one screen.
 pub fn short_help() -> String {
     format!(
-        "png2svg {VERSION} - PNG, JPEG and BMP to SVG, STL and 3MF, on this machine
+        "png2svg {VERSION} - pictures to SVG, PDF, DXF, STL and 3MF, on this machine
 
     png2svg                             open the editor
     png2svg convert logo.png            logo.svg next to the picture

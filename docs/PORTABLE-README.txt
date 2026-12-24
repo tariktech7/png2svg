@@ -1,4 +1,4 @@
-png2svg - PNG, JPEG and BMP to SVG, entirely on this machine
+png2svg - pictures to vector graphics, entirely on this machine
 ============================================================
 
 Start: double-click png2svg.exe.

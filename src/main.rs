@@ -1,4 +1,4 @@
-//! png2svg - a fully local PNG/JPEG -> SVG vectorizer.
+//! png2svg - a fully local picture -> SVG vectorizer.
 //!
 //! Pipeline:  image bytes -> format sniffing -> RGBA raster -> colour reduction
 //! -> borders between the colours, measured in the original pixels -> smooth
@@ -44,6 +44,8 @@ mod threed;
 mod threemf;
 mod update;
 mod view3d;
+#[cfg(windows)]
+mod wic;
 
 use std::fs;
 use std::path::{Path, PathBuf};

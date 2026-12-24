@@ -56,7 +56,16 @@ FileExtensions:
   - png
   - jpg
   - jpeg
+  - jfif
+  - webp
+  - heic
+  - heif
+  - avif
+  - gif
+  - tif
+  - tiff
   - bmp
+  - ico
   - pspj
 Installers:
   - Architecture: x64
@@ -84,7 +93,7 @@ PackageName: png2svg
 PackageUrl: $repository
 License: MIT
 LicenseUrl: $repository/blob/main/LICENSE
-ShortDescription: Turns PNG, JPEG and BMP pictures into clean SVG vector graphics, offline.
+ShortDescription: Turns PNG, JPEG, WebP, HEIC and other pictures into clean SVG vector graphics, offline.
 Description: Convert images to SVG, edit colours, and export STL or multicolour 3MF for 3D printing. All conversion runs locally.
 Tags:
   - svg

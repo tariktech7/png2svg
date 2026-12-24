@@ -13,8 +13,8 @@ node mcp/server.js
 
 The binary is found via `PNG2SVG_BIN`; without it the newest of `png2svg.exe` in
 the project folder and `target/release/png2svg.exe`, then the installed copy in
-`%LOCALAPPDATA%\Programs\png2svg`, then `PATH`. PNG, JPEG and BMP come in —
-convert WebP or GIF first.
+`%LOCALAPPDATA%\Programs\png2svg`, then `PATH`. PNG, JPEG, WebP, HEIC, AVIF,
+GIF, TIFF, BMP and ICO come in.
 
 ## Client setup
 

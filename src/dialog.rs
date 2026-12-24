@@ -9,14 +9,15 @@
 
 use std::path::PathBuf;
 
-/// Pick a PNG or JPEG to open.
+/// Pick a picture to open.
 pub fn open_image() -> Option<PathBuf> {
-    dialog(
-        false,
-        "Open an image",
-        "Images (*.png;*.jpg;*.jpeg;*.bmp)\0*.png;*.jpg;*.jpeg;*.bmp\0All files\0*.*\0\0",
-        "",
-    )
+    dialog(false, "Open a picture", &pictures(), "")
+}
+
+/// The filter for every format that can be read.
+fn pictures() -> String {
+    let all: Vec<String> = crate::decode::EXTENSIONS.iter().map(|e| format!("*.{e}")).collect();
+    format!("Pictures\0{}\0All files\0*.*\0\0", all.join(";"))
 }
 
 /// Open Explorer with this file selected.
@@ -123,8 +124,7 @@ fn multiple_images() -> Vec<PathBuf> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    let filter = "Images (*.png;*.jpg;*.jpeg;*.bmp)\0*.png;*.jpg;*.jpeg;*.bmp\0All files\0*.*\0\0";
-    let filter_w: Vec<u16> = filter.encode_utf16().chain(std::iter::once(0)).collect();
+    let filter_w: Vec<u16> = pictures().encode_utf16().chain(std::iter::once(0)).collect();
     let title_w = wide("Pick the pictures to convert");
     // 64 KiB of names: enough for a folder of several hundred pictures.
     let mut buf = vec![0u16; 32 * 1024];

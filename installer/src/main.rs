@@ -38,7 +38,9 @@ const HOMEPAGE: &str = "https://github.com/tariktech7/png2svg";
 /// hold files that are not ours.
 const OWN_FILES: [&str; 5] = [APP_EXE, OLD_EXE, "README.txt", "LICENSE", UNINSTALLER];
 /// What png2svg opens, for the "Open with" list.
-const EXTENSIONS: [&str; 4] = [".png", ".jpg", ".jpeg", ".bmp"];
+const EXTENSIONS: [&str; 13] = [
+    ".png", ".jpg", ".jpeg", ".jfif", ".webp", ".heic", ".heif", ".avif", ".gif", ".tif", ".tiff", ".bmp", ".ico",
+];
 const CLASSES: &str = r"Software\Classes";
 const APP_PATHS_KEY: &str =
     r"Software\Microsoft\Windows\CurrentVersion\App Paths\png2svg.exe";
@@ -919,7 +921,7 @@ fn install(dir: &Path, logs: &mut Vec<String>, choices: Choices) -> Result<PathB
     replace_program(&exe, APP)?;
     let _ = fs::write(
         dir.join("README.txt"),
-        "png2svg - PNG, JPEG and BMP to SVG, entirely on this machine.\r\n\
+        "png2svg - pictures to vector graphics, entirely on this machine.\r\n\
          No upload, no account, no telemetry.\r\n\r\n\
          Start it from the shortcut you chose, or double-click png2svg.exe.\r\n\
          In a terminal: png2svg convert logo.png --auto\r\n\

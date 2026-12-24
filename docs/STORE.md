@@ -9,7 +9,7 @@ What differs from the setup:
 - No update check: the program sees it runs from a package
   (`update::store_managed`) and leaves updates to the Store. The package asks
   for no network access.
-- "Open with" for PNG, JPEG, BMP and `.pspj`, and the `png2svg` command in a
+- "Open with" for pictures and `.pspj`, and the `png2svg` command in a
   terminal, come from the manifest (`store/AppxManifest.xml`), not from the
   registry. Uninstalling removes them.
 

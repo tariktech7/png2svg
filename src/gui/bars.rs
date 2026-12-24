@@ -102,7 +102,7 @@ impl EditorApp {
         let open = self.editor.is_some();
         ui.menu_button("File", |ui| {
             ui.set_min_width(250.0);
-            if menu_item(ui, "Open\u{2026}", "Ctrl+O", "Open a PNG, JPEG or BMP", true) {
+            if menu_item(ui, "Open\u{2026}", "Ctrl+O", "Open a picture: PNG, JPEG, WebP, HEIC and more", true) {
                 ui.close_menu();
                 self.open_dialog();
             }
@@ -412,7 +412,7 @@ impl EditorApp {
                 let version = format!("Version {}", env!("CARGO_PKG_VERSION"));
                 ui.label(egui::RichText::new(version).size(12.0).color(DIM));
                 ui.add_space(10.0);
-                ui.label("Turns PNG, JPEG and BMP into SVG on this machine.");
+                ui.label("Turns pictures into vector graphics, on this machine.");
                 ui.label("No upload, no account, no telemetry.");
                 ui.add_space(10.0);
                 ui.label(egui::RichText::new("MIT licence, made with Rust").size(12.0).color(DIM));
