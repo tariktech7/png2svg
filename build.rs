@@ -52,6 +52,13 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc") {
         return;
     }
+    // These are only for the window. Loaded when they are first used, the
+    // command line starts four times as fast. Not user32: the window crashes
+    // when that one comes late.
+    for dll in ["opengl32", "dwmapi", "uxtheme", "imm32", "comdlg32", "winhttp", "shell32", "shlwapi", "ole32", "gdi32"] {
+        println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{dll}.dll");
+    }
+    println!("cargo:rustc-link-arg-bins=delayimp.lib");
     let Some(rc) = rc_path() else {
         println!("cargo:warning=rc.exe not found - building without the application icon");
         return;

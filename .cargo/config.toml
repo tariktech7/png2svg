@@ -1,0 +1,5 @@
+# The C runtime goes into the program. A fresh Windows has no VCRUNTIME140.dll,
+# and without it png2svg would not even start. Cargo reads this file for the
+# setup program in installer/ as well.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

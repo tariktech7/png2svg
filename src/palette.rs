@@ -80,19 +80,30 @@ pub struct Entry {
 ///
 /// Soft edge pixels do not count. A picture that consists of little else is
 /// taken as it is.
-pub fn colours(img: &Image, kinds: &[Pixel], key: impl Fn(&Rgba) -> u32) -> Vec<Entry> {
+pub fn colours(img: &Image, kinds: &[Pixel], key: impl Fn(&Rgba) -> u32 + Sync) -> Vec<Entry> {
     let own = kinds.iter().filter(|k| k.has_colour()).count();
     let visible = kinds.iter().filter(|k| **k != Pixel::Clear).count();
     let all = own * 20 < visible;
-    let mut found: ByColour<[u64; 5]> = ByColour::default();
-    for (p, kind) in img.pixels.iter().zip(kinds) {
-        if kind.has_colour() || (all && *kind != Pixel::Clear) {
-            let e = found.entry(key(p)).or_insert([0; 5]);
-            e[0] += 1;
-            e[1] += p.r as u64;
-            e[2] += p.g as u64;
-            e[3] += p.b as u64;
-            e[4] += (*kind == Pixel::Flat) as u64;
+    let parts = crate::parallel::spans(img.height, img.width, |rows| {
+        let mut found: ByColour<[u64; 5]> = ByColour::default();
+        let part = rows.start * img.width..rows.end * img.width;
+        for (p, kind) in img.pixels[part.clone()].iter().zip(&kinds[part]) {
+            if kind.has_colour() || (all && *kind != Pixel::Clear) {
+                let e = found.entry(key(p)).or_insert([0; 5]);
+                e[0] += 1;
+                e[1] += p.r as u64;
+                e[2] += p.g as u64;
+                e[3] += p.b as u64;
+                e[4] += (*kind == Pixel::Flat) as u64;
+            }
+        }
+        found
+    });
+    let mut parts = parts.into_iter();
+    let mut found = parts.next().unwrap_or_default();
+    for part in parts {
+        for (k, v) in part {
+            found.entry(k).or_insert([0; 5]).iter_mut().zip(v).for_each(|(e, v)| *e += v);
         }
     }
     let mut out: Vec<Entry> = found

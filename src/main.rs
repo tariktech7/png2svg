@@ -6,6 +6,7 @@
 
 #![deny(unsafe_code)]
 
+mod areas;
 mod auto;
 mod batch;
 mod bmp;

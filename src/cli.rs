@@ -258,7 +258,7 @@ impl Default for Config {
             min_area: 2.0,
             despeckle: 2,
             precision: 2,
-            optimize: 0,
+            optimize: 2,
             seam_cover: 0.0,
             gradients: false,
             background: None,
@@ -543,7 +543,7 @@ OUTPUT:
         --scale <F>          width/height scale factor (default 1.0)
         --background <COLOR> paint a background rect ('none' to omit)
         --precision <N>      decimal places in path data (default 2)
-        --optimize <N>       SVG compactness, 0..=2 (default 0)
+        --optimize <N>       SVG compactness, 0..=2 (default 2, the smallest)
                              0 = absolute coordinates, 'M x,y L x,y ...'
                              1 = relative coordinates, 'm x,y l dx,dy ...'
                              2 = 1 plus shorthand commands (h, v, and a

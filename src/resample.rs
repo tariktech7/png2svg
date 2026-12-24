@@ -17,6 +17,7 @@
 //! creases along the diagonals it is supposed to be fixing.
 
 use crate::image::{Image, Rgba};
+use crate::parallel::rows;
 
 /// Differences up to about this many levels are noise and get evened out;
 /// anything clearly above is an edge and stays.
@@ -38,100 +39,87 @@ pub fn smooth(img: &Image, strength: f64) -> Image {
         return img.clone();
     }
     let reach = (strength * 2.5).round().max(1.0) as usize;
-    let plane = |of: fn(&Rgba) -> f32| -> Vec<f32> {
-        img.pixels.iter().map(|p| of(p) * p.a as f32 / 255.0).collect()
+    // A value for every pixel, made from the ones at the same place.
+    let each = |of: &(dyn Fn(usize) -> f32 + Sync)| {
+        let mut out = vec![0f32; w * h];
+        rows(&mut out, w, |first, part| {
+            part.iter_mut().enumerate().for_each(|(i, v)| *v = of(first * w + i));
+        });
+        out
     };
-    let rgb = [plane(|p| p.r as f32), plane(|p| p.g as f32), plane(|p| p.b as f32)];
-    // How much the colours around a pixel vary, over all three channels.
-    let mut means: Vec<Vec<f32>> = Vec::new();
-    let mut vary = vec![0f32; w * h];
-    for parts in in_threads(rgb.iter().map(|c| move || {
-        let squares: Vec<f32> = c.iter().map(|v| v * v).collect();
-        (box_mean(c, w, h, reach), box_mean(&squares, w, h, reach))
-    })) {
-        let (mean, squares) = parts;
-        for ((v, m), s) in vary.iter_mut().zip(&mean).zip(&squares) {
-            *v = v.max(s - m * m);
-        }
-        means.push(mean);
-    }
-    let keep: Vec<f32> = vary.iter().map(|v| v / (v + NOISE * NOISE)).collect();
-    let keep = &keep;
-    let mut jobs: Vec<Box<dyn FnOnce() -> Vec<f32> + Send + '_>> =
-        vec![Box::new(move || box_mean(keep, w, h, reach))];
-    for m in &means {
-        jobs.push(Box::new(move || {
-            let rest: Vec<f32> = m.iter().zip(keep).map(|(m, k)| m * (1.0 - k)).collect();
-            box_mean(&rest, w, h, reach)
-        }));
-    }
-    let done = in_threads(jobs);
-    let pixels = (0..w * h)
-        .map(|i| {
-            let p = img.pixels[i];
-            if p.a == 0 {
-                return p;
+    let plane = |of: fn(&Rgba) -> u8| {
+        let mut out = vec![0f32; w * h];
+        rows(&mut out, w, |first, part| {
+            for (v, p) in part.iter_mut().zip(&img.pixels[first * w..]) {
+                *v = if p.a == 255 { of(p) as f32 } else { of(p) as f32 * p.a as f32 / 255.0 };
             }
-            let k = done[0][i];
-            let one = |c: usize| {
-                let v = (k * rgb[c][i] + done[c + 1][i]) * 255.0 / p.a as f32;
-                v.round().clamp(0.0, 255.0) as u8
-            };
+        });
+        out
+    };
+    let rgb = [plane(|p| p.r), plane(|p| p.g), plane(|p| p.b)];
+    // How much the colours around a pixel vary, over all three channels.
+    let means = [0, 1, 2].map(|c| box_mean(&rgb[c], w, h, reach));
+    let squares = [0, 1, 2].map(|c| box_mean(&each(&|i| rgb[c][i] * rgb[c][i]), w, h, reach));
+    let keep = each(&|i| {
+        let vary = |c: usize| squares[c][i] - means[c][i] * means[c][i];
+        let v = vary(0).max(vary(1)).max(vary(2)).max(0.0);
+        v / (v + NOISE * NOISE)
+    });
+    drop(squares);
+    let share = box_mean(&keep, w, h, reach);
+    let rest = [0, 1, 2].map(|c| box_mean(&each(&|i| means[c][i] * (1.0 - keep[i])), w, h, reach));
+    let mut pixels = img.pixels.clone();
+    rows(&mut pixels, w, |first, part| {
+        for (k, p) in part.iter_mut().enumerate() {
+            let i = first * w + k;
             // Beside transparency the mean is too dark to be of any use.
-            if p.a < 255 { p } else { Rgba::new(one(0), one(1), one(2), p.a) }
-        })
-        .collect();
+            if p.a == 255 {
+                let one = |c: usize| (share[i] * rgb[c][i] + rest[c][i] + 0.5).clamp(0.0, 255.0) as u8;
+                *p = Rgba::new(one(0), one(1), one(2), 255);
+            }
+        }
+    });
     Image { width: w, height: h, pixels }
-}
-
-/// Run the jobs side by side and return what they made, in order.
-fn in_threads<T: Send, F: FnOnce() -> T + Send>(jobs: impl IntoIterator<Item = F>) -> Vec<T> {
-    std::thread::scope(|scope| {
-        let running: Vec<_> = jobs.into_iter().map(|job| scope.spawn(job)).collect();
-        running.into_iter().map(|t| t.join().expect("a filter thread")).collect()
-    })
 }
 
 /// The mean over a square of `reach` pixels to every side, cut off at the edge
 /// of the picture. The cost does not depend on the reach.
 fn box_mean(src: &[f32], w: usize, h: usize, reach: usize) -> Vec<f32> {
-    let mut rows = vec![0f32; w * h];
-    for (from, to) in src.chunks(w).zip(rows.chunks_mut(w)) {
-        let mut sum: f64 = from[..reach.min(w)].iter().map(|v| *v as f64).sum();
-        for x in 0..w {
-            if x + reach < w {
-                sum += from[x + reach] as f64;
+    let mut across = vec![0f32; w * h];
+    rows(&mut across, w, |first, part| {
+        for (from, to) in src[first * w..].chunks(w).zip(part.chunks_mut(w)) {
+            let mut sum: f64 = from[..reach.min(w)].iter().map(|v| *v as f64).sum();
+            for x in 0..w {
+                if x + reach < w {
+                    sum += from[x + reach] as f64;
+                }
+                if x > reach {
+                    sum -= from[x - reach - 1] as f64;
+                }
+                let n = (x + reach).min(w - 1) - x.saturating_sub(reach) + 1;
+                to[x] = (sum / n as f64) as f32;
             }
-            if x > reach {
-                sum -= from[x - reach - 1] as f64;
-            }
-            let n = (x + reach).min(w - 1) - x.saturating_sub(reach) + 1;
-            to[x] = (sum / n as f64) as f32;
         }
-    }
+    });
     let mut out = vec![0f32; w * h];
-    let mut sums = vec![0f64; w];
-    for row in rows.chunks(w).take(reach.min(h)) {
-        for (s, v) in sums.iter_mut().zip(row) {
-            *s += *v as f64;
+    rows(&mut out, w, |first, part| {
+        // The rows that count for the first one here, but for the last of them.
+        let mut sums = vec![0f64; w];
+        for row in across[first.saturating_sub(reach + 1) * w..(first + reach).min(h) * w].chunks(w) {
+            sums.iter_mut().zip(row).for_each(|(s, v)| *s += *v as f64);
         }
-    }
-    for y in 0..h {
-        if y + reach < h {
-            for (s, v) in sums.iter_mut().zip(&rows[(y + reach) * w..]) {
-                *s += *v as f64;
+        for (k, to) in part.chunks_mut(w).enumerate() {
+            let y = first + k;
+            if y + reach < h {
+                sums.iter_mut().zip(&across[(y + reach) * w..]).for_each(|(s, v)| *s += *v as f64);
             }
-        }
-        if y > reach {
-            for (s, v) in sums.iter_mut().zip(&rows[(y - reach - 1) * w..]) {
-                *s -= *v as f64;
+            if y > reach {
+                sums.iter_mut().zip(&across[(y - reach - 1) * w..]).for_each(|(s, v)| *s -= *v as f64);
             }
+            let n = 1.0 / ((y + reach).min(h - 1) - y.saturating_sub(reach) + 1) as f64;
+            to.iter_mut().zip(&sums).for_each(|(o, s)| *o = (*s * n) as f32);
         }
-        let n = ((y + reach).min(h - 1) - y.saturating_sub(reach) + 1) as f64;
-        for (o, s) in out[y * w..(y + 1) * w].iter_mut().zip(&sums) {
-            *o = (*s / n) as f32;
-        }
-    }
+    });
     out
 }
 

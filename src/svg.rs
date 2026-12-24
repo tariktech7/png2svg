@@ -148,17 +148,9 @@ fn escape(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
-fn push_point(d: &mut String, p: Point, precision: usize) {
-    d.push_str(&fmt_num(p.0, precision));
-    d.push(',');
-    d.push_str(&fmt_num(p.1, precision));
-}
-
 /// How compact the path data is written.
 ///
-/// `Absolute` is the historical output and stays the default, so existing
-/// documents and tests are byte-identical. The two relative levels trade a
-/// little readability for a smaller file with the same geometry.
+/// The geometry is the same in all three; only the text differs.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Optimize {
     /// `M x,y L x,y …` — one coordinate pair per point, always absolute.
@@ -166,9 +158,9 @@ pub enum Optimize {
     /// `m x,y l dx,dy …` — deltas from the previous point. Roughly 10-25 %
     /// smaller, because a delta is usually a small number.
     Relative,
-    /// Relative plus shorthand commands: a purely vertical step becomes `v`,
-    /// a purely horizontal one `h`, and a repeated command letter is dropped.
-    /// This is what vtracer's `--optimize 2` does.
+    /// Relative, with nothing in it that a reader does not need: `h` and `v`
+    /// for straight steps, no repeated command letters, no leading zeros, and a
+    /// space only where two numbers would run into one. About 40 % smaller.
     Shorthand,
 }
 
@@ -182,152 +174,182 @@ impl Optimize {
     }
 }
 
-/// Where the pen stands before a ring is written. After a `z` it sits on the
-/// first point of the ring that just closed, so a ring after the first needs a
-/// *delta* in relative mode; writing its absolute coordinate there shifted
-/// every ring but the first (the letters of a traced logo landed somewhere
-/// else entirely).
-type Pen = (f64, f64);
-
-fn polygon_path(d: &mut String, poly: &[Point], precision: usize, mode: Optimize, pen: &mut Pen) {
-    if poly.len() < 3 {
-        return;
-    }
-    if mode == Optimize::Absolute {
-        d.push('M');
-        push_point(d, poly[0], precision);
-        d.push('L');
-        push_point(d, poly[1], precision);
-        for p in &poly[2..] {
-            d.push(' ');
-            push_point(d, *p, precision);
-        }
-        d.push('Z');
-        *pen = poly[0];
-        return;
-    }
-
-    // Relative: the move is where the point lies from the pen, every later
-    // point is a delta from the one before it.
-    d.push('m');
-    push_point(d, (poly[0].0 - pen.0, poly[0].1 - pen.1), precision);
-    let mut last = poly[0];
-    let mut last_cmd = ' ';
-    for p in &poly[1..] {
-        let dx = p.0 - last.0;
-        let dy = p.1 - last.1;
-        last = *p;
-
-        let (cmd, x, y) = if mode == Optimize::Shorthand && dy == 0.0 && dx != 0.0 {
-            ('h', dx, 0.0)
-        } else if mode == Optimize::Shorthand && dx == 0.0 && dy != 0.0 {
-            ('v', 0.0, dy)
-        } else {
-            ('l', dx, dy)
-        };
-        if cmd != last_cmd {
-            d.push(cmd);
-            last_cmd = cmd;
-        } else {
-            d.push(' ');
-        }
-        if cmd == 'h' {
-            d.push_str(&fmt_num(x, precision));
-        } else if cmd == 'v' {
-            d.push_str(&fmt_num(y, precision));
-        } else {
-            push_point(d, (x, y), precision);
-        }
-    }
-    d.push('z');
-    *pen = poly[0];
+/// Writes path data. Every position is a whole number of steps of the last
+/// digit, so a delta is exact and nothing adds up along a relative outline.
+struct Pen {
+    d: String,
+    mode: Optimize,
+    digits: u32,
+    /// Where the pen stands. After a `z` that is the first point of the ring
+    /// that just closed, so the next one starts with a delta from there.
+    at: (i64, i64),
+    last: char,
+    /// The last number has a decimal point.
+    dot: bool,
 }
 
-fn cubic_path(d: &mut String, chain: &[Cubic], precision: usize, mode: Optimize, pen: &mut Pen, close: bool) {
-    if chain.is_empty() {
-        return;
-    }
-    let relative = mode != Optimize::Absolute;
-    // Deltas are measured from the rounded position, or the rounding errors of
-    // a long outline would add up.
-    let grid = 10f64.powi(precision as i32);
-    let round = |p: crate::curve::Pt| ((p.x * grid).round() / grid, (p.y * grid).round() / grid);
-    let start = round(chain[0][0]);
-    if relative {
-        d.push('m');
-        push_point(d, (start.0 - pen.0, start.1 - pen.1), precision);
-    } else {
-        d.push('M');
-        push_point(d, start, precision);
+/// A position in steps.
+type Step = (i64, i64);
+
+impl Pen {
+    fn new(mode: Optimize, precision: usize) -> Pen {
+        Pen { d: String::new(), mode, digits: precision.min(9) as u32, at: (0, 0), last: ' ', dot: false }
     }
 
-    let mut cursor = start;
-    let mut last_cmd = ' ';
-    for (i, c) in chain.iter().enumerate() {
-        let straight = crate::outline::is_straight(c);
-        let end = round(c[3]);
-        // `Z` draws the last side by itself.
-        if close && straight && i + 1 == chain.len() && end == start {
-            break;
+    fn step(&self, p: Point) -> Step {
+        let grid = 10i64.pow(self.digits) as f64;
+        ((p.0 * grid).round() as i64, (p.1 * grid).round() as i64)
+    }
+
+    /// A command letter, left out where the last one still counts.
+    fn command(&mut self, c: char) {
+        let c = if self.mode == Optimize::Absolute { c } else { c.to_ascii_lowercase() };
+        if c != self.last {
+            self.d.push(c);
+        } else if self.mode != Optimize::Shorthand {
+            self.d.push(' ');
         }
-        let from = if relative { cursor } else { (0.0, 0.0) };
-        let mut command = |d: &mut String, cmd: char| {
-            let cmd = if relative { cmd.to_ascii_lowercase() } else { cmd };
-            if cmd != last_cmd {
-                d.push(cmd);
-                last_cmd = cmd;
-            } else {
-                d.push(' ');
-            }
+        self.last = c;
+    }
+
+    /// One number. The shortest form has no leading zero, and no separator
+    /// where a sign or a second point already ends the number before.
+    fn number(&mut self, v: i64) {
+        let short = self.mode == Optimize::Shorthand;
+        let grid = 10u64.pow(self.digits);
+        let (whole, mut part) = (v.unsigned_abs() / grid, v.unsigned_abs() % grid);
+        let bare = short && whole == 0 && part > 0;
+        if short && v >= 0 && self.d.ends_with(|c: char| c.is_ascii_digit()) && !(bare && self.dot) {
+            self.d.push(' ');
+        }
+        if v < 0 {
+            self.d.push('-');
+        }
+        // The digits from the last to the first.
+        let mut text = [0u8; 32];
+        let mut from = text.len();
+        let mut put = |c: u8| {
+            from -= 1;
+            text[from] = c;
         };
-        if straight {
-            if end == cursor {
+        self.dot = part > 0;
+        if part > 0 {
+            let mut left = self.digits;
+            while part % 10 == 0 {
+                part /= 10;
+                left -= 1;
+            }
+            for _ in 0..left {
+                put(b'0' + (part % 10) as u8);
+                part /= 10;
+            }
+            put(b'.');
+        }
+        let mut whole = whole;
+        while whole > 0 || !bare {
+            put(b'0' + (whole % 10) as u8);
+            whole /= 10;
+            if whole == 0 {
+                break;
+            }
+        }
+        self.d.push_str(std::str::from_utf8(&text[from..]).unwrap_or("0"));
+    }
+
+    fn pair(&mut self, p: Step) {
+        let from = if self.mode == Optimize::Absolute { (0, 0) } else { self.at };
+        self.number(p.0 - from.0);
+        if self.mode != Optimize::Shorthand {
+            self.d.push(',');
+        }
+        self.number(p.1 - from.1);
+    }
+
+    fn start(&mut self, p: Step) {
+        self.last = ' ';
+        self.command('M');
+        self.pair(p);
+        self.at = p;
+        // Pairs after a move are lines.
+        self.last = if self.mode == Optimize::Shorthand { 'l' } else { ' ' };
+    }
+
+    /// A straight side. `H` and `V` are only written with `short`.
+    fn line(&mut self, p: Step, short: bool) {
+        let from = if self.mode == Optimize::Absolute { (0, 0) } else { self.at };
+        if short && p.1 == self.at.1 && p.0 != self.at.0 {
+            self.command('H');
+            self.number(p.0 - from.0);
+        } else if short && p.0 == self.at.0 && p.1 != self.at.1 {
+            self.command('V');
+            self.number(p.1 - from.1);
+        } else {
+            self.command('L');
+            self.pair(p);
+        }
+        self.at = p;
+    }
+
+    fn close(&mut self, start: Step) {
+        self.d.push(if self.mode == Optimize::Absolute { 'Z' } else { 'z' });
+        self.at = start;
+    }
+
+    fn polygon(&mut self, poly: &[Point]) {
+        if poly.len() < 3 {
+            return;
+        }
+        let start = self.step(poly[0]);
+        self.start(start);
+        for p in &poly[1..] {
+            let p = self.step(*p);
+            if p != self.at || self.mode != Optimize::Shorthand {
+                self.line(p, self.mode == Optimize::Shorthand);
+            }
+        }
+        self.close(start);
+    }
+
+    fn curves(&mut self, chain: &[Cubic], close: bool) {
+        let Some(first) = chain.first() else { return };
+        let point = |p: crate::curve::Pt| (p.x, p.y);
+        let start = self.step(point(first[0]));
+        self.start(start);
+        for (i, c) in chain.iter().enumerate() {
+            let end = self.step(point(c[3]));
+            if crate::outline::is_straight(c) {
+                // `Z` draws the last side by itself.
+                if close && i + 1 == chain.len() && end == start {
+                    break;
+                }
+                if end != self.at {
+                    self.line(end, true);
+                }
                 continue;
             }
-            if end.1 == cursor.1 {
-                command(d, 'H');
-                d.push_str(&fmt_num(end.0 - from.0, precision));
-            } else if end.0 == cursor.0 {
-                command(d, 'V');
-                d.push_str(&fmt_num(end.1 - from.1, precision));
-            } else {
-                command(d, 'L');
-                push_point(d, (end.0 - from.0, end.1 - from.1), precision);
-            }
-        } else {
-            command(d, 'C');
-            for (k, p) in [round(c[1]), round(c[2]), end].into_iter().enumerate() {
-                if k > 0 {
-                    d.push(' ');
+            self.command('C');
+            for (k, p) in [self.step(point(c[1])), self.step(point(c[2])), end].into_iter().enumerate() {
+                if k > 0 && self.mode != Optimize::Shorthand {
+                    self.d.push(' ');
                 }
-                push_point(d, (p.0 - from.0, p.1 - from.1), precision);
+                self.pair(p);
             }
+            self.at = end;
         }
-        cursor = end;
+        if close {
+            self.close(start);
+        }
     }
-    if close {
-        d.push(if relative { 'z' } else { 'Z' });
-        cursor = start;
-    }
-    *pen = cursor;
-}
 
-/// A border that does not close.
-fn open_path(d: &mut String, border: &Ring, precision: usize, mode: Optimize, pen: &mut Pen) {
-    match border {
-        Ring::Cubic(chain) => cubic_path(d, chain, precision, mode, pen, false),
-        Ring::Polygon(p) => {
-            for (i, q) in p.iter().enumerate() {
-                let relative = mode != Optimize::Absolute;
-                d.push(match (i, relative) {
-                    (0, false) => 'M',
-                    (0, true) => 'm',
-                    (_, false) => 'L',
-                    (_, true) => 'l',
-                });
-                let from = if relative { *pen } else { (0.0, 0.0) };
-                push_point(d, (q.0 - from.0, q.1 - from.1), precision);
-                *pen = *q;
+    /// A border that does not close.
+    fn open(&mut self, border: &Ring) {
+        match border {
+            Ring::Cubic(chain) => self.curves(chain, false),
+            Ring::Polygon(p) => {
+                for (i, q) in p.iter().enumerate() {
+                    let q = self.step(*q);
+                    if i == 0 { self.start(q) } else { self.line(q, false) }
+                }
             }
         }
     }
@@ -419,6 +441,8 @@ pub fn render_styled(
             s.rings.iter().for_each(|&i| shaded[0][i] = true);
             s.seams.iter().for_each(|&i| shaded[1][i] = true);
         }
+        let mut buried = vec![false; layer.rings.len()];
+        layer.buried.iter().for_each(|&i| buried[i] = true);
         let rest = |of: &[bool]| (0..of.len()).filter(|&i| !of[i]).collect::<Vec<_>>();
         let mut parts = vec![(layer.color.to_hex(), rest(&shaded[0]), rest(&shaded[1]))];
         for s in &layer.shades {
@@ -426,8 +450,7 @@ pub fn render_styled(
             number += 1;
         }
         for (part, (fill, rings, seams)) in parts.into_iter().enumerate() {
-            let mut d = String::new();
-            let mut pen: Pen = (0.0, 0.0);
+            let mut pen = Pen::new(mode, opts.precision);
             // The thin outline still lets a trace of the ground through. So
             // when the whole canvas is painted, the first colour becomes the
             // ground.
@@ -435,18 +458,18 @@ pub fn render_styled(
             if ground {
                 let (w, h) = (opts.width as f64, opts.height as f64);
                 let canvas = [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)];
-                polygon_path(&mut d, &canvas, opts.precision, mode, &mut pen);
+                pen.polygon(&canvas);
             }
             for i in rings {
-                if ground || cover && layer.buried.contains(&i) {
+                if ground || cover && buried[i] {
                     continue;
                 }
                 match &layer.rings[i] {
-                    Ring::Polygon(p) => polygon_path(&mut d, p, opts.precision, mode, &mut pen),
-                    Ring::Cubic(c) => cubic_path(&mut d, c, opts.precision, mode, &mut pen, true),
+                    Ring::Polygon(p) => pen.polygon(p),
+                    Ring::Cubic(c) => pen.curves(c, true),
                 }
             }
-            if d.is_empty() {
+            if pen.d.is_empty() {
                 continue;
             }
             let outline = if simple {
@@ -454,19 +477,18 @@ pub fn render_styled(
             } else {
                 String::new()
             };
-            out.push_str(&format!(
-                "  <path fill=\"{fill}\"{alpha}{outline} fill-rule=\"{}\" d=\"{d}\"/>\n",
-                fill_rule.as_str(),
-            ));
+            for part in ["  <path fill=\"", &fill, "\"", &alpha, &outline, " fill-rule=\"", fill_rule.as_str(), "\" d=\"", &pen.d, "\"/>\n"] {
+                out.push_str(part);
+            }
             if cover && !simple && !seams.is_empty() {
-                let mut d = String::new();
-                let mut pen: Pen = (0.0, 0.0);
+                let mut pen = Pen::new(mode, opts.precision);
                 for i in seams {
-                    open_path(&mut d, &layer.seams[i], opts.precision, mode, &mut pen);
+                    pen.open(&layer.seams[i]);
                 }
                 out.push_str(&format!(
-                    "  <path fill=\"none\" stroke=\"{fill}\" stroke-width=\"{}\" stroke-linejoin=\"round\" vector-effect=\"non-scaling-stroke\" d=\"{d}\"/>\n",
+                    "  <path fill=\"none\" stroke=\"{fill}\" stroke-width=\"{}\" stroke-linejoin=\"round\" vector-effect=\"non-scaling-stroke\" d=\"{}\"/>\n",
                     fmt_num(opts.stroke, 2),
+                    pen.d,
                 ));
             }
         }
@@ -632,25 +654,28 @@ mod tests {
     // --optimize: three encodings, one geometry
     // ------------------------------------------------------------------
 
-    /// Every number in a path's `d` attribute, in order.
-    fn numbers(d: &str) -> Vec<f64> {
-        let mut out = Vec::new();
-        let mut cur = String::new();
-        let mut push = |s: &str| {
-            if let Ok(v) = s.parse::<f64>() {
-                out.push(v);
+    /// The commands of a path with their numbers, however tightly written.
+    fn commands(d: &str) -> Vec<(char, Vec<f64>)> {
+        let mut out: Vec<(char, Vec<f64>)> = Vec::new();
+        let mut word = String::new();
+        for ch in d.chars().chain(" ".chars()) {
+            let more = ch.is_ascii_digit() || ch == '.' && !word.contains('.') || ch == '-' && word.is_empty();
+            if !more && !word.is_empty() {
+                let v = word.parse().expect("a number");
+                out.last_mut().expect("a command first").1.push(v);
+                word.clear();
             }
-        };
-        for ch in d.chars() {
-            if ch.is_ascii_digit() || ch == '.' || ch == '-' || ch == '+' {
-                cur.push(ch);
-            } else {
-                push(&cur);
-                cur.clear();
+            if ch.is_ascii_alphabetic() {
+                out.push((ch, Vec::new()));
+            } else if ch.is_ascii_digit() || ch == '.' || ch == '-' {
+                word.push(ch);
             }
         }
-        push(&cur);
         out
+    }
+
+    fn numbers(d: &str) -> Vec<f64> {
+        commands(d).into_iter().flat_map(|c| c.1).collect()
     }
 
     /// Absolute point list of a polygon-only path, ignoring the encoding.
@@ -659,9 +684,6 @@ mod tests {
         let mut pts = Vec::new();
         let (mut cx, mut cy) = (0.0f64, 0.0f64);
         let (mut sx, mut sy) = (0.0f64, 0.0f64);
-        let mut cmd = ' ';
-        let mut buf = String::new();
-        let mut args: Vec<f64> = Vec::new();
 
         let flush = |cmd: char, args: &mut Vec<f64>, cx: &mut f64, cy: &mut f64,
                      sx: &mut f64, sy: &mut f64, pts: &mut Vec<(f64, f64)>| {
@@ -735,31 +757,9 @@ mod tests {
             args.clear();
         };
 
-        for ch in d.chars() {
-            if ch.is_ascii_alphabetic() {
-                // a number may be glued straight to the next command letter
-                // ("M0,0L20,0") — it must not be dropped
-                if !buf.is_empty() {
-                    if let Ok(v) = buf.parse::<f64>() {
-                        args.push(v);
-                    }
-                    buf.clear();
-                }
-                flush(cmd, &mut args, &mut cx, &mut cy, &mut sx, &mut sy, &mut pts);
-                cmd = ch;
-            } else if ch.is_ascii_digit() || ch == '.' || ch == '-' || ch == '+' {
-                buf.push(ch);
-            } else {
-                // separator: ends a number, or stands alone as a minus sign
-                if !buf.is_empty() {
-                    if let Ok(v) = buf.parse::<f64>() {
-                        args.push(v);
-                    }
-                    buf.clear();
-                }
-            }
+        for (cmd, mut args) in commands(d) {
+            flush(cmd, &mut args, &mut cx, &mut cy, &mut sx, &mut sy, &mut pts);
         }
-        flush(cmd, &mut args, &mut cx, &mut cy, &mut sx, &mut sy, &mut pts);
         pts
     }
 
@@ -819,34 +819,11 @@ mod tests {
     fn subpath_starts(d: &str) -> Vec<(f64, f64)> {
         let mut out: Vec<(f64, f64)> = Vec::new();
         let (mut pen_x, mut pen_y) = (0.0f64, 0.0f64);
-        for seg in d.split(['z', 'Z']) {
-            let mut chars = seg.trim_start().chars();
-            let cmd = match chars.next() {
-                Some(c) => c,
-                None => continue,
-            };
-            let head: String = chars
-                .take_while(|c| {
-                    c.is_ascii_digit()
-                        || *c == '.'
-                        || *c == '-'
-                        || c.is_ascii_whitespace()
-                        || *c == ','
-                })
-                .collect();
-            let n: Vec<f64> = head
-                .split(|c: char| c == ',' || c.is_whitespace())
-                .filter(|s| !s.is_empty())
-                .filter_map(|s| s.parse().ok())
-                .collect();
-            if n.len() < 2 {
+        for (cmd, n) in commands(d) {
+            if !matches!(cmd, 'm' | 'M') {
                 continue;
             }
-            let (x, y) = if cmd.is_ascii_lowercase() {
-                (pen_x + n[0], pen_y + n[1])
-            } else {
-                (n[0], n[1])
-            };
+            let (x, y) = if cmd == 'm' { (pen_x + n[0], pen_y + n[1]) } else { (n[0], n[1]) };
             out.push((x, y));
             pen_x = x;
             pen_y = y;
@@ -1011,7 +988,24 @@ mod tests {
             sizes[1] <= sizes[0],
             "relative cubics must not be larger: {sizes:?}"
         );
-        assert_eq!(sizes[1], sizes[2], "h/v never apply to a cubic: {sizes:?}");
+        assert!(sizes[2] < sizes[1], "no separator that is not needed: {sizes:?}");
+    }
+
+    #[test]
+    fn numbers_are_written_as_short_as_they_can_be() {
+        let written = |mode: Optimize, values: &[i64]| {
+            let mut pen = Pen::new(mode, 2);
+            values.iter().for_each(|&v| pen.number(v));
+            pen.d
+        };
+        assert_eq!(written(Optimize::Shorthand, &[50, 25, -5, 0, 100, 120, 7, 1000]), ".5.25-.05 0 1 1.2.07 10");
+        for (v, text) in [(0, "0"), (-50, "-0.5"), (105, "1.05"), (-12_300, "-123"), (9, "0.09")] {
+            assert_eq!(written(Optimize::Absolute, &[v]), text);
+        }
+        // Read back, it is the same list.
+        let list: Vec<i64> = (-300..300).step_by(7).chain([100_000, -1, 1, 0, 0]).collect();
+        let back = numbers(&format!("m{}", written(Optimize::Shorthand, &list)));
+        assert_eq!(back, list.iter().map(|&v| v as f64 / 100.0).collect::<Vec<_>>());
     }
 
     #[test]

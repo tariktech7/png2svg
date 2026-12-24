@@ -1021,6 +1021,7 @@ pub const DEFAULT_LONG_SIDE_MM: f64 = 100.0;
 /// Build the mesh and the report for one picture.
 ///
 /// `layers` are the SVG layers of the picture; `w` and `h` are its pixel size.
+#[cfg(test)]
 pub fn build(layers: &[Layer], w: usize, h: usize, o: &Options) -> Result<(Vec<Triangle>, Report), String> {
     build_coloured(layers, w, h, o).map(|(tris, _, report)| (tris, report))
 }
@@ -1039,6 +1040,7 @@ pub fn silhouette_rings(outline: &[Ring]) -> Vec<Vec<P>> {
 /// An STL carries no colour, but a picture does: the preview paints each area
 /// with its own palette colour, so the print looks like the print and not like
 /// a blank plate. The body under the areas is a neutral grey.
+#[cfg(test)]
 pub fn build_coloured(
     layers: &[Layer],
     w: usize,

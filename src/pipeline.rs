@@ -82,7 +82,9 @@ pub struct Reduced {
 /// background. The command line, `--check` and the batch window all come
 /// through here, so they cannot disagree about what a setting does.
 pub fn reduce(img: &Image, cfg: &Config) -> Reduced {
+    let started = std::time::Instant::now();
     let (chosen, plan) = crate::auto::configure(img, cfg);
+    timing("auto", started);
     let started = std::time::Instant::now();
     let (source, cfg) = prepare(img, &chosen);
     timing("prepare", started);
@@ -667,7 +669,7 @@ mod tests {
     #[test]
     fn the_seam_cover_fills_holes_that_nobody_sees() {
         let (labels, palette, w, h) = cached_fixture();
-        let mut cfg = Config::default();
+        let mut cfg = Config { optimize: 0, ..Config::default() };
         let layers = build_layers_from(&labels, &palette, w, h, None, &cfg);
         assert_eq!(layers[0].rings.len(), 2, "the canvas and its hole");
         assert_eq!(layers[0].buried, [1]);
@@ -930,7 +932,7 @@ mod tests {
                 white
             }
         });
-        let (svg, layers) = convert(&image, &cfg_polygon());
+        let (svg, layers) = convert(&image, &Config { optimize: 0, ..cfg_polygon() });
 
         let blue_layer = layer_of(&layers, blue).expect("blue layer");
         let white_layer = layer_of(&layers, white).expect("background layer");

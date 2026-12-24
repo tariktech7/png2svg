@@ -430,89 +430,61 @@ fn reconstruct(frame: &Frame) -> Result<Image, String> {
         let stride = comp.bpw * 8;
         let rows = comp.bph * 8;
         let mut plane = vec![0u8; stride * rows];
-        for by in 0..comp.bph {
-            for bx in 0..comp.bpw {
-                let base = (by * comp.bpw + bx) * 64;
-                let src = match comp.coeffs.get(base..base + 64) {
-                    Some(s) => s,
-                    None => continue,
-                };
-                let mut block = [0u8; 64];
-                idct.block(src, &qt, &mut block);
-                for y in 0..8 {
-                    let dst = (by * 8 + y) * stride + bx * 8;
-                    if let Some(row) = plane.get_mut(dst..dst + 8) {
-                        row.copy_from_slice(&block[y * 8..y * 8 + 8]);
+        crate::parallel::rows(&mut plane, stride * 8, |first, part| {
+            for (k, rows) in part.chunks_mut(stride * 8).enumerate() {
+                let by = first + k;
+                for bx in 0..comp.bpw {
+                    let base = (by * comp.bpw + bx) * 64;
+                    let Some(src) = comp.coeffs.get(base..base + 64) else { continue };
+                    let mut block = [0u8; 64];
+                    idct.block(src, &qt, &mut block);
+                    for (row, from) in rows.chunks_mut(stride).zip(block.chunks(8)) {
+                        row[bx * 8..bx * 8 + 8].copy_from_slice(from);
                     }
                 }
             }
-        }
+        });
         planes.push((plane, stride));
     }
 
-    let sample = |ci: usize, x: usize, y: usize| -> u8 {
-        let comp = match frame.comps.get(ci) {
-            Some(c) => c,
-            None => return 0,
-        };
-        let cx = (x * comp.h) / frame.max_h;
-        let cy = (y * comp.v) / frame.max_v;
-        let (plane, stride) = match planes.get(ci) {
-            Some(p) => p,
-            None => return 0,
-        };
-        plane.get(cy * stride + cx).copied().unwrap_or(0)
-    };
-
     let n = frame.comps.len();
+    if !matches!(n, 1 | 3 | 4) {
+        return Err(format!("unsupported JPEG: {} colour components (1, 3 or 4 supported)", n));
+    }
     let adobe = frame.adobe_transform;
-    let mut pixels = Vec::with_capacity(frame.width * frame.height);
-
-    for y in 0..frame.height {
-        for x in 0..frame.width {
-            let px = match n {
-                1 => {
-                    let v = sample(0, x, y);
-                    Rgba::new(v, v, v, 255)
+    let mut pixels = vec![Rgba::new(0, 0, 0, 255); frame.width * frame.height];
+    crate::parallel::rows(&mut pixels, frame.width, |first, part| {
+        // One row of every component, stretched to the full width.
+        let mut lines = vec![vec![0u8; frame.width]; n];
+        for (k, to) in part.chunks_mut(frame.width).enumerate() {
+            for ((line, comp), (plane, stride)) in lines.iter_mut().zip(&frame.comps).zip(&planes) {
+                let from = &plane[((first + k) * comp.v / frame.max_v) * stride..][..*stride];
+                if comp.h == frame.max_h {
+                    line.copy_from_slice(&from[..frame.width]);
+                } else {
+                    line.iter_mut().enumerate().for_each(|(x, v)| *v = from[x * comp.h / frame.max_h]);
                 }
-                3 => {
-                    let (a, b, c) = (sample(0, x, y), sample(1, x, y), sample(2, x, y));
+            }
+            for (x, px) in to.iter_mut().enumerate() {
+                let at = |c: usize| lines[c][x];
+                let (r, g, b) = match n {
+                    1 => (at(0), at(0), at(0)),
                     // Adobe transform 0 means the components are plain RGB;
                     // 1 (or no Adobe marker at all) means YCbCr.
-                    let (r, g, bl) = if adobe == Some(0) {
-                        (a, b, c)
-                    } else {
-                        color::ycbcr_to_rgb(a, b, c)
-                    };
-                    Rgba::new(r, g, bl, 255)
-                }
-                4 => {
-                    let (a, b, c, d) = (
-                        sample(0, x, y),
-                        sample(1, x, y),
-                        sample(2, x, y),
-                        sample(3, x, y),
-                    );
-                    let (r, g, bl) = if adobe == Some(2) {
-                        // YCCK: the first three components are the YCbCr
-                        // encoding of an inverted CMY image.
-                        let (rr, gg, bb) = color::ycbcr_to_rgb(a, b, c);
-                        color::adobe_cmyk_to_rgb(rr, gg, bb, d)
-                    } else {
-                        color::adobe_cmyk_to_rgb(a, b, c, d)
-                    };
-                    Rgba::new(r, g, bl, 255)
-                }
-                other => {
-                    return Err(format!(
-                        "unsupported JPEG: {} colour components (1, 3 or 4 supported)",
-                        other
-                    ))
-                }
-            };
-            pixels.push(px);
+                    3 if adobe == Some(0) => (at(0), at(1), at(2)),
+                    3 => color::ycbcr_to_rgb(at(0), at(1), at(2)),
+                    // YCCK: the first three components are the YCbCr encoding
+                    // of an inverted CMY image.
+                    _ if adobe == Some(2) => {
+                        let (c, m, y) = color::ycbcr_to_rgb(at(0), at(1), at(2));
+                        color::adobe_cmyk_to_rgb(c, m, y, at(3))
+                    }
+                    _ => color::adobe_cmyk_to_rgb(at(0), at(1), at(2), at(3)),
+                };
+                *px = Rgba::new(r, g, b, 255);
+            }
         }
-    }
+    });
 
     Ok(Image {
         width: frame.width,

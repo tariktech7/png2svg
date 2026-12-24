@@ -1,4 +1,4 @@
-﻿//! Shading: areas that are filled with a gradient instead of one flat colour.
+//! Shading: areas that are filled with a gradient instead of one flat colour.
 //!
 //! A flat palette turns every ramp of the picture into a stack of bands. This
 //! undoes that. Every band is fitted with a gradient, straight or round, and
@@ -9,8 +9,9 @@
 //! the pixels better than the flat colour, so a logo with three even greys is
 //! never touched.
 
-use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeMap, BinaryHeap};
 
+use crate::areas::{Area, Areas, NONE};
 use crate::image::{lab_distance, Image, Rgba};
 use crate::pipeline::timing;
 
@@ -50,7 +51,7 @@ impl Shape {
     /// How far a point of the picture lies along the ramp.
     pub fn position(&self, x: f64, y: f64) -> f64 {
         match *self {
-            Shape::Radial { cx, cy, r } => (x - cx).hypot(y - cy) / r.max(1e-9),
+            Shape::Radial { cx, cy, r } => ((x - cx) * (x - cx) + (y - cy) * (y - cy)).sqrt() / r.max(1e-9),
             Shape::Linear { x1, y1, x2, y2 } => {
                 let (dx, dy) = (x2 - x1, y2 - y1);
                 ((x - x1) * dx + (y - y1) * dy) / (dx * dx + dy * dy).max(1e-9)
@@ -147,20 +148,18 @@ pub fn shade(labels: &[i32], palette: &[Rgba], source: &Image, alone: &[bool]) -
             p => p as i32,
         })
         .collect();
-    let areas = areas(&key, w, h, true, least);
-    let found = each(&areas, |pixels| {
-        let (error, flat, gradient) = fit(pixels, labels, palette, source)?;
+    let areas = Areas::connected(&key, w, h, true, least);
+    let found = each(&areas.list(), |area| {
+        let (error, flat, gradient) = fit(area, labels, palette, source)?;
         (flat > FLAT_ERROR && error < 0.9 * flat).then_some(gradient)
     });
     let mut patch = vec![0u32; w * h];
     let mut gradients = Vec::new();
     let mut shaded = vec![NONE; w * h];
-    for (pixels, gradient) in areas.iter().zip(found) {
+    for (area, gradient) in areas.list().iter().zip(found) {
         if let Some(g) = gradient {
-            for &i in pixels {
-                patch[i as usize] = gradients.len() as u32 + 1;
-                shaded[i as usize] = gradients.len() as u32;
-            }
+            area.paint(&mut patch, gradients.len() as u32 + 1);
+            area.paint(&mut shaded, gradients.len() as u32);
             gradients.push(g);
         }
     }
@@ -171,44 +170,11 @@ pub fn shade(labels: &[i32], palette: &[Rgba], source: &Image, alone: &[bool]) -
     (!gradients.is_empty()).then_some(Shading { labels: merged, patch, gradients })
 }
 
-/// The connected areas of at least `least` pixels, without those below zero.
-fn areas(of: &[i32], w: usize, h: usize, corners: bool, least: usize) -> Vec<Vec<u32>> {
-    let mut out = Vec::new();
-    let mut seen = vec![false; w * h];
-    let near = [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1i64)];
-    let near = &near[..if corners { 8 } else { 4 }];
-    for start in 0..w * h {
-        if seen[start] || of[start] < 0 {
-            continue;
-        }
-        seen[start] = true;
-        let mut pixels = vec![start as u32];
-        let mut next = 0;
-        while next < pixels.len() {
-            let i = pixels[next] as usize;
-            next += 1;
-            let (x, y) = ((i % w) as i64, (i / w) as i64);
-            for (dx, dy) in near {
-                let (nx, ny) = (x + dx, y + dy);
-                if nx < 0 || ny < 0 || nx >= w as i64 || ny >= h as i64 {
-                    continue;
-                }
-                let n = ny as usize * w + nx as usize;
-                if !seen[n] && of[n] == of[start] {
-                    seen[n] = true;
-                    pixels.push(n as u32);
-                }
-            }
-        }
-        if pixels.len() >= least {
-            out.push(pixels);
-        }
-    }
-    out
-}
-
 /// Run `job` on every item, spread over the cores.
 fn each<I: Sync, T: Send>(items: &[I], job: impl Fn(&I) -> Option<T> + Sync) -> Vec<Option<T>> {
+    if items.len() < 2 {
+        return items.iter().map(job).collect();
+    }
     let next = std::sync::atomic::AtomicUsize::new(0);
     let out: Vec<std::sync::Mutex<Option<T>>> = items.iter().map(|_| Default::default()).collect();
     std::thread::scope(|scope| {
@@ -251,7 +217,7 @@ fn usable(labels: &[i32], palette: &[Rgba], source: &Image) -> Option<Vec<bool>>
 /// Bands that one gradient describes.
 #[derive(Clone, Default)]
 struct Region {
-    samples: Vec<Sample>,
+    samples: Samples,
     /// How far the pixels are off the best that is known for them.
     error: f64,
     area: usize,
@@ -270,19 +236,18 @@ fn offer(a: &Region, b: &Region) -> Option<f64> {
     let (error, gradient) = best_upto(&samples, None, 0.5 * allowed)?;
     // Good on the whole is not enough: a small area has to fit as well.
     let fair = |r: &Region| off(&gradient, &r.samples) <= MAX_ERROR.max(1.15 * r.error) * 1.3;
-    (error <= allowed && error < 0.9 * banded(&samples) && fair(a) && fair(b)).then_some(error)
+    (error <= allowed && error < 0.9 * samples.banded() && fair(a) && fair(b)).then_some(error)
 }
 
 /// Samples of both, as many of each as its size calls for.
-fn pool(a: &Region, b: &Region) -> Vec<Sample> {
-    let share = |r: &Region| {
+fn pool(a: &Region, b: &Region) -> Samples {
+    let mut out = Samples::default();
+    for r in [a, b] {
         let want = LOOK as f64 * r.area as f64 / (a.area + b.area) as f64;
         let stride = (r.samples.len() as f64 / want.max(24.0)).max(1.0);
         let n = (r.samples.len() as f64 / stride) as usize;
-        (0..n).map(|i| r.samples[(i as f64 * stride) as usize]).collect::<Vec<_>>()
-    };
-    let mut out = share(a);
-    out.extend(share(b));
+        out.take_from(&r.samples, (0..n).map(|i| (i as f64 * stride) as usize));
+    }
     out
 }
 
@@ -292,42 +257,60 @@ fn join(labels: &[i32], palette: &[Rgba], source: &Image, free: &[bool], least: 
     let started = std::time::Instant::now();
     let (w, h) = (source.width, source.height);
     let of: Vec<i32> = labels.iter().map(|&l| if l >= 0 && free[l as usize] { l } else { -1 }).collect();
-    let all = areas(&of, w, h, false, 1);
-    let (bands, crumbs): (Vec<_>, Vec<_>) = all.into_iter().partition(|a| a.len() >= MIN_BAND);
+    let all = Areas::connected(&of, w, h, false, 1);
+    let (bands, crumbs): (Vec<_>, Vec<_>) = all.list().into_iter().partition(|a| a.size >= MIN_BAND);
 
     // The bands, and what they have in common with each other.
     let mut place = vec![NONE; w * h];
     for (n, band) in bands.iter().enumerate() {
-        band.iter().for_each(|&i| place[i as usize] = n as u32);
+        band.paint(&mut place, n as u32);
     }
     let made = each(&bands, |band| {
         let mut samples = even_samples(band, labels, palette, source, LOOK);
         // A sliver along an edge has no even pixel, so all of them speak for it.
-        if samples.len() * 3 < band.len().min(LOOK) {
-            samples = band_samples(band, labels, palette, source, LOOK, |_| true);
+        if samples.len() * 3 < band.size.min(LOOK) {
+            samples = Samples::of(&band.pick(LOOK), labels, palette, source);
         }
-        let flat = banded(&samples);
+        let flat = samples.banded();
         let error = best(&samples, None).map_or(flat, |b| b.0.min(flat));
-        Some(Region { samples, error, area: band.len(), ..Region::default() })
+        Some(Region { samples, error, area: band.size, ..Region::default() })
     });
     let mut regions: Vec<Region> = made.into_iter().flatten().collect();
-    for y in 0..h {
-        for x in 0..w {
-            let i = y * w + x;
-            for j in [(x + 1 < w).then(|| i + 1), (y + 1 < h).then(|| i + w)].into_iter().flatten() {
-                let (a, b) = (place[i], place[j]);
-                if a != b && a != NONE && b != NONE {
-                    let smooth = (step(source.pixels[i], source.pixels[j]) <= SMOOTH) as u32;
-                    for (a, b) in [(a, b), (b, a)] {
-                        let t = regions[a as usize].near.entry(b as usize).or_default();
-                        *t = [t[0] + 1, t[1] + smooth];
+    let rows: Vec<usize> = (0..h).collect();
+    let touches = each(&rows.chunks(64).collect::<Vec<_>>(), |rows| {
+        // Two bands side by side, and whether the step between them is smooth.
+        let mut found: Vec<(u32, u32, bool)> = Vec::new();
+        for &y in *rows {
+            for x in 0..w {
+                let i = y * w + x;
+                let a = place[i];
+                if a == NONE {
+                    continue;
+                }
+                for (inside, j) in [(x + 1 < w, i + 1), (y + 1 < h, i + w)] {
+                    if inside && place[j] != a && place[j] != NONE {
+                        let b = place[j];
+                        found.push((a.min(b), a.max(b), step(source.pixels[i], source.pixels[j]) <= SMOOTH));
                     }
                 }
+            }
+        }
+        found.sort_unstable();
+        Some(found)
+    });
+    for found in touches.into_iter().flatten() {
+        for same in pairs_in(&found) {
+            let (a, b, _) = same[0];
+            let smooth = same.iter().filter(|t| t.2).count() as u32;
+            for (a, b) in [(a, b), (b, a)] {
+                let t = regions[a as usize].near.entry(b as usize).or_default();
+                *t = [t[0] + same.len() as u32, t[1] + smooth];
             }
         }
     }
 
     // Join the pair that fits best, again and again.
+    const AHEAD: usize = 16;
     let runs_on = |t: &[u32; 2]| t[0] >= MIN_TOUCH && t[1] * 10 >= t[0] * 7;
     let key = |error: f64| std::cmp::Reverse((error * 1e4) as u64);
     let mut pairs: Vec<(usize, usize)> = Vec::new();
@@ -345,20 +328,39 @@ fn join(labels: &[i32], palette: &[Rgba], source: &Image, free: &[bool], least: 
         }
         i
     };
-    while let Some((_, a0, b0, va, vb)) = queue.pop() {
-        let (a, b) = (find(&parent, a0), find(&parent, b0));
-        if a == b {
-            continue;
+    loop {
+        // One of a pair has grown since: judge it again when it comes up, not
+        // every time a neighbour changes. The next few are judged with it, side
+        // by side, because most of them have the same story.
+        let mut stale: Vec<(usize, usize)> = Vec::new();
+        let mut next = None;
+        while let Some(top) = queue.pop() {
+            let (_, a0, b0, va, vb) = top;
+            let (a, b) = (find(&parent, a0), find(&parent, b0));
+            let (a, b) = (a.min(b), a.max(b));
+            if a == b || stale.contains(&(a, b)) {
+                continue;
+            }
+            if (a, b) == (a0, b0) && regions[a].version == va && regions[b].version == vb {
+                next = Some(top);
+                break;
+            }
+            stale.push((a, b));
+            if stale.len() == AHEAD {
+                break;
+            }
         }
-        let (a, b) = (a.min(b), a.max(b));
-        // One of them has grown since: judge the pair again when it comes up,
-        // not every time a neighbour changes.
-        if (a, b) != (a0, b0) || regions[a].version != va || regions[b].version != vb {
-            if let Some(e) = offer(&regions[a], &regions[b]) {
-                queue.push((key(e), a, b, regions[a].version, regions[b].version));
+        if !stale.is_empty() {
+            queue.extend(next);
+            let offers = each(&stale, |&(a, b)| offer(&regions[a], &regions[b]));
+            for (&(a, b), e) in stale.iter().zip(offers) {
+                if let Some(e) = e {
+                    queue.push((key(e), a, b, regions[a].version, regions[b].version));
+                }
             }
             continue;
         }
+        let Some((std::cmp::Reverse(error), a, b, _, _)) = next else { break };
         let other = std::mem::take(&mut regions[b]);
         let samples = pool(&regions[a], &other);
         regions[b].gone = true;
@@ -377,13 +379,13 @@ fn join(labels: &[i32], palette: &[Rgba], source: &Image, free: &[bool], least: 
             }
         }
         let r = &mut regions[a];
-        r.error = best_upto(&samples, None, 0.5 * MAX_ERROR).map_or(f64::MAX, |b| b.0);
+        r.error = error as f64 / 1e4;
         r.samples = samples;
         r.area += other.area;
         r.version += 1;
         // Neighbours that were b's alone have never been asked.
         fresh.retain(|n| runs_on(&regions[a].near[n]));
-        let offers: Vec<Option<f64>> = fresh.iter().map(|&n| offer(&regions[a], &regions[n])).collect();
+        let offers = each(&fresh, |&n| offer(&regions[a], &regions[n]));
         for (n, e) in fresh.into_iter().zip(offers) {
             if let Some(e) = e {
                 let (a, b) = (a.min(n), a.max(n));
@@ -405,230 +407,263 @@ fn join(labels: &[i32], palette: &[Rgba], source: &Image, free: &[bool], least: 
     let live: Vec<usize> = (0..regions.len()).filter(|&i| !regions[i].gone && regions[i].area >= least).collect();
     let ramps = each(&live, |&i| {
         let (error, g) = best(&regions[i].samples, None)?;
-        (error < 0.9 * banded(&regions[i].samples)).then_some(g)
+        (error < 0.9 * regions[i].samples.banded()).then_some(g)
     });
-    let mut ramp: HashMap<u32, Gradient> =
-        live.iter().zip(ramps).filter_map(|(&i, g)| Some((i as u32, g?))).collect();
-    if ramp.is_empty() {
+    let mut ramp: Vec<Option<Gradient>> = vec![None; regions.len()];
+    live.iter().zip(ramps).for_each(|(&i, g)| ramp[i] = g);
+    if ramp.iter().all(|g| g.is_none()) {
         return vec![NONE; w * h];
     }
     timing("gradients: join", started);
-    let rows: Vec<usize> = (0..h).collect();
-    let means: Vec<[f32; 3]> =
-        each(&rows, |&y| Some((y * w..(y + 1) * w).map(|i| mean_around(i, source)).collect::<Vec<_>>()))
-            .into_iter()
-            .flatten()
-            .flatten()
-            .collect();
-    sweep(&crumbs, &mut place, &ramp, source, &means);
+    sweep(&crumbs, &mut place, &ramp, source);
     for _ in 0..2 {
-        shift_borders(&mut place, &ramp, source, &means);
-        let mut pixels: HashMap<u32, Vec<u32>> = HashMap::new();
-        for (i, p) in place.iter().enumerate().filter(|(_, p)| ramp.contains_key(p)) {
-            pixels.entry(*p).or_default().push(i as u32);
-        }
-        let pixels: Vec<(u32, Vec<u32>)> = pixels.into_iter().collect();
-        let again = each(&pixels, |(_, p)| {
-            let samples = even_samples(p, labels, palette, source, 3000);
-            Some(best(&samples, Some((p, w)))?.1)
+        shift_borders(&mut place, &ramp, source);
+        let shaded: Vec<u32> = place.iter().map(|&p| if known(&ramp, p).is_some() { p } else { NONE }).collect();
+        let found = Areas::of_values(&shaded, w, ramp.len());
+        let again = each(&found.list(), |area| {
+            let samples = even_samples(area, labels, palette, source, 3000);
+            Some(best(&samples, Some(&area.ends(w)))?.1)
         });
-        for ((n, _), g) in pixels.iter().zip(again) {
-            if let Some(g) = g {
-                ramp.insert(*n, g);
+        for (old, new) in ramp.iter_mut().zip(again) {
+            if new.is_some() {
+                *old = new;
             }
         }
     }
     timing("gradients: borders", started);
     split_bad(&mut place, &mut ramp, labels, palette, source, least);
     timing("gradients: split", started);
-    place.iter_mut().filter(|p| !ramp.contains_key(p)).for_each(|p| *p = NONE);
+    place.iter_mut().filter(|p| known(&ramp, **p).is_none()).for_each(|p| *p = NONE);
     place
 }
 
-/// Not part of any band.
-const NONE: u32 = u32::MAX;
+/// The gradient of a place, when it has one.
+fn known(ramp: &[Option<Gradient>], place: u32) -> Option<&Gradient> {
+    ramp.get(place as usize)?.as_ref()
+}
+
+/// The same two bands, again and again: one slice for each pair.
+fn pairs_in(found: &[(u32, u32, bool)]) -> impl Iterator<Item = &[(u32, u32, bool)]> {
+    let mut rest = found;
+    std::iter::from_fn(move || {
+        let first = rest.first()?;
+        let n = rest.iter().take_while(|t| (t.0, t.1) == (first.0, first.1)).count();
+        let (same, more) = rest.split_at(n);
+        rest = more;
+        Some(same)
+    })
+}
 
 /// A joined area that its bands describe much better each on their own goes
 /// back to them: a busy photo is no sky.
-fn split_bad(place: &mut [u32], ramp: &mut HashMap<u32, Gradient>, labels: &[i32], palette: &[Rgba], source: &Image, least: usize) {
+fn split_bad(place: &mut [u32], ramp: &mut Vec<Option<Gradient>>, labels: &[i32], palette: &[Rgba], source: &Image, least: usize) {
     let (w, h) = (source.width, source.height);
     // Every band of every joined area, by its label.
-    let mut pair: HashMap<(u32, i32), i32> = HashMap::new();
-    let key: Vec<i32> = (0..w * h)
-        .map(|i| match ramp.contains_key(&place[i]) {
-            true => {
-                let next = pair.len() as i32;
-                *pair.entry((place[i], labels[i])).or_insert(next)
-            }
-            false => -1,
-        })
+    let key: Vec<i32> = place
+        .iter()
+        .zip(labels)
+        .map(|(&p, &l)| if known(ramp, p).is_some() { p as i32 * palette.len() as i32 + l } else { -1 })
         .collect();
-    let mut of: HashMap<u32, Vec<Vec<u32>>> = HashMap::new();
-    for part in areas(&key, w, h, false, 1) {
-        of.entry(place[part[0] as usize]).or_default().push(part);
+    let bands = Areas::connected(&key, w, h, false, 1);
+    let mut of: Vec<Vec<Area>> = vec![Vec::new(); ramp.len()];
+    for band in bands.list() {
+        of[place[band.runs[0].0 as usize] as usize].push(band);
     }
-    let of: Vec<(u32, Vec<Vec<u32>>)> = of.into_iter().filter(|(_, parts)| parts.len() > 1).collect();
+    let of: Vec<(usize, Vec<Area>)> = of.into_iter().enumerate().filter(|(_, parts)| parts.len() > 1).collect();
     let verdicts = each(&of, |(n, parts)| {
-        let all: Vec<u32> = parts.iter().flatten().copied().collect();
+        let runs: Vec<(u32, u32)> = parts.iter().flat_map(|p| p.runs).copied().collect();
+        let all = Area { runs: &runs, size: parts.iter().map(|p| p.size).sum() };
         let samples = even_samples(&all, labels, palette, source, 4 * LOOK);
-        let joined = off(&ramp[n], &samples);
+        let joined = off(ramp[*n].as_ref()?, &samples);
         let (mut sum, mut weight) = (0.0, 0.0);
         let mut fits = Vec::new();
         for part in parts {
-            let found = (part.len() >= least).then(|| quick_fit(part, labels, palette, source)).flatten();
+            let found = (part.size >= least).then(|| quick_fit(part, labels, palette, source)).flatten();
             let (error, g) = match found {
                 Some((e, flat, g)) if flat > FLAT_ERROR && e < 0.9 * flat => (Some(e), Some(g)),
                 Some((_, flat, _)) => (Some(flat), None),
                 None => (None, None),
             };
             if let Some(e) = error {
-                sum += part.len() as f64 * e * e;
-                weight += part.len() as f64;
+                sum += part.size as f64 * e * e;
+                weight += part.size as f64;
             }
             fits.push(g);
         }
         let apart = (sum / weight.max(1.0)).sqrt();
         (weight > 0.0 && joined > 1.2 * apart + 0.3).then_some(fits)
     });
-    let mut next = ramp.keys().max().map_or(0, |k| k + 1);
     for ((n, parts), fits) in of.iter().zip(verdicts) {
         let Some(fits) = fits else { continue };
-        ramp.remove(n);
+        ramp[*n] = None;
         for (part, g) in parts.iter().zip(fits) {
-            let to = match g {
-                Some(g) => {
-                    ramp.insert(next, g);
-                    next += 1;
-                    next - 1
-                }
-                None => NONE,
-            };
-            part.iter().for_each(|&i| place[i as usize] = to);
+            let to = if g.is_some() { ramp.len() as u32 } else { NONE };
+            if g.is_some() {
+                ramp.push(g);
+            }
+            part.paint(place, to);
         }
     }
 }
 
 /// How far the samples are off a gradient.
-fn off(g: &Gradient, samples: &[Sample]) -> f64 {
-    let far = |s: &Sample| g.colour_at(s.x, s.y).iter().zip(s.c).map(|(g, c)| (g - c).powi(2)).sum::<f64>();
-    (samples.iter().map(far).sum::<f64>() / (3 * samples.len().max(1)) as f64).sqrt()
+fn off(g: &Gradient, samples: &Samples) -> f64 {
+    let mut sum = 0.0;
+    for ((x, y), c) in samples.x.iter().zip(&samples.y).zip(&samples.c) {
+        let g = g.colour_at(*x as f64, *y as f64);
+        sum += (0..3).map(|k| (g[k] - c[k] as f64).powi(2)).sum::<f64>();
+    }
+    (sum / (3 * samples.len().max(1)) as f64).sqrt()
 }
 
 /// Specks inside a ramp belong to it when its gradient has their colour.
-fn sweep(crumbs: &[Vec<u32>], place: &mut [u32], ramp: &HashMap<u32, Gradient>, source: &Image, means: &[[f32; 3]]) {
+fn sweep(crumbs: &[Area], place: &mut [u32], ramp: &[Option<Gradient>], source: &Image) {
     let (w, h) = (source.width, source.height);
+    let mut near: Vec<(u32, [u32; 2])> = Vec::new();
     for crumb in crumbs {
-        let mut near: BTreeMap<u32, [u32; 2]> = BTreeMap::new();
-        for &i in crumb {
-            let i = i as usize;
+        near.clear();
+        for i in crumb.pixels() {
             let (x, y) = (i % w, i / w);
-            let around = [(x > 0).then(|| i - 1), (x + 1 < w).then(|| i + 1), (y > 0).then(|| i - w), (y + 1 < h).then(|| i + w)];
-            for j in around.into_iter().flatten().filter(|&j| ramp.contains_key(&place[j])) {
-                let t = near.entry(place[j]).or_default();
-                *t = [t[0] + 1, t[1] + (step(source.pixels[i], source.pixels[j]) <= SMOOTH) as u32];
+            for (inside, j) in [(x > 0, i.wrapping_sub(1)), (x + 1 < w, i + 1), (y > 0, i.wrapping_sub(w)), (y + 1 < h, i + w)] {
+                if !inside || known(ramp, place[j]).is_none() {
+                    continue;
+                }
+                let smooth = (step(source.pixels[i], source.pixels[j]) <= SMOOTH) as u32;
+                match near.iter_mut().find(|t| t.0 == place[j]) {
+                    Some((_, t)) => *t = [t[0] + 1, t[1] + smooth],
+                    None => near.push((place[j], [1, smooth])),
+                }
             }
         }
-        let Some((&n, t)) = near.iter().max_by_key(|(_, t)| t[0]) else { continue };
+        let Some(&(n, t)) = near.iter().max_by_key(|(n, t)| (t[0], *n)) else { continue };
         if t[1] * 10 < t[0] * 7 {
             continue;
         }
-        let g = &ramp[&n];
-        let off: f64 = crumb.iter().map(|&i| miss(g, i as usize, w, means)).sum();
-        if off / crumb.len() as f64 <= 3.0 * (2.0 * MAX_ERROR).powi(2) {
-            crumb.iter().for_each(|&i| place[i as usize] = n);
+        let Some(g) = known(ramp, n) else { continue };
+        let off: f64 = crumb.pixels().map(|i| miss(g, i, w, mean_around(i, source))).sum();
+        if off / crumb.size as f64 <= 3.0 * (2.0 * MAX_ERROR).powi(2) {
+            crumb.paint(place, n);
         }
     }
 }
 
 /// How far a gradient is off around one pixel, squared. The mean of the pixel
 /// and its neighbours stands for it, or noise would fray the border.
-fn miss(g: &Gradient, i: usize, w: usize, means: &[[f32; 3]]) -> f64 {
+fn miss(g: &Gradient, i: usize, w: usize, mean: [f64; 3]) -> f64 {
     let c = g.colour_at((i % w) as f64 + 0.5, (i / w) as f64 + 0.5);
-    (0..3).map(|k| (means[i][k] as f64 - c[k]).powi(2)).sum()
+    (0..3).map(|k| (mean[k] - c[k]).powi(2)).sum()
 }
 
-fn mean_around(i: usize, source: &Image) -> [f32; 3] {
+fn mean_around(i: usize, source: &Image) -> [f64; 3] {
     let (w, h) = (source.width, source.height);
     let (x, y) = (i % w, i / w);
-    let mut sum = [0.0f64; 4];
+    let own = source.pixels[i];
+    let mut sum = [0u32; 4];
     for ny in y.saturating_sub(1)..(y + 2).min(h) {
-        for nx in x.saturating_sub(1)..(x + 2).min(w) {
-            let p = source.pixels[ny * w + nx];
-            if step(p, source.pixels[i]) <= 3 * SMOOTH {
-                for (s, v) in sum.iter_mut().zip([p.r as f64, p.g as f64, p.b as f64, 1.0]) {
-                    *s += v;
-                }
+        for p in &source.pixels[ny * w + x.saturating_sub(1)..ny * w + (x + 2).min(w)] {
+            if step(*p, own) <= 3 * SMOOTH {
+                sum[0] += p.r as u32;
+                sum[1] += p.g as u32;
+                sum[2] += p.b as u32;
+                sum[3] += 1;
             }
         }
     }
-    [0, 1, 2].map(|k| (sum[k] / sum[3]) as f32)
+    [0, 1, 2].map(|k| sum[k] as f64 / sum[3] as f64)
+}
+
+/// The pixels around one: first the four that share a side with it.
+fn around(i: usize, w: usize, h: usize) -> impl Iterator<Item = usize> {
+    let (x, y) = (i % w, i / w);
+    let (l, r, t, b) = (x > 0, x + 1 < w, y > 0, y + 1 < h);
+    let row = w;
+    [
+        (r, i + 1),
+        (l, i.wrapping_sub(1)),
+        (b, i + row),
+        (t, i.wrapping_sub(row)),
+        (r && b, i + row + 1),
+        (r && t, (i + 1).wrapping_sub(row)),
+        (l && b, (i + row).wrapping_sub(1)),
+        (l && t, i.wrapping_sub(row + 1)),
+    ]
+    .into_iter()
+    .filter(|n| n.0)
+    .map(|n| n.1)
 }
 
 /// Let every pixel at the border between two ramps go to the one that has its
 /// colour. The border walks until both sides agree along it. It costs something
 /// to have a neighbour on the other side, which keeps it short and smooth.
-fn shift_borders(place: &mut [u32], ramp: &HashMap<u32, Gradient>, source: &Image, means: &[[f32; 3]]) {
+fn shift_borders(place: &mut [u32], ramp: &[Option<Gradient>], source: &Image) {
     const ROUNDS: usize = 30;
     const SIDE: f64 = 5.0;
     let (w, h) = (source.width, source.height);
-    // By number, faster than by key.
-    let size = ramp.keys().max().map_or(0, |&k| k as usize + 1);
-    let mut dense: Vec<Option<&Gradient>> = vec![None; size];
-    ramp.iter().for_each(|(&k, g)| dense[k as usize] = Some(g));
-    let ramp = |n: u32| dense.get(n as usize).copied().flatten();
-    let around = |i: usize| {
-        let (x, y) = ((i % w) as i64, (i / w) as i64);
-        [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1i64)]
-            .into_iter()
-            .map(move |(dx, dy)| (x + dx, y + dy))
-            .filter(move |&(x, y)| x >= 0 && y >= 0 && x < w as i64 && y < h as i64)
-            .map(move |(x, y)| y as usize * w + x as usize)
-    };
-    let rows: Vec<usize> = (0..h).collect();
     let place_now = &*place;
-    let found = each(&rows, |&y| {
-        let row = (y * w..(y + 1) * w).filter(|&i| ramp(place_now[i]).is_some() && around(i).any(|j| place_now[j] != place_now[i]));
-        Some(row.collect::<Vec<usize>>())
+    let found = crate::parallel::spans(h, w, |rows| {
+        let mut front = Vec::new();
+        for y in rows {
+            for x in 0..w {
+                let i = y * w + x;
+                let own = place_now[i];
+                // Only a border that runs along a side can walk.
+                let side = (x > 0 && place_now[i - 1] != own)
+                    || (x + 1 < w && place_now[i + 1] != own)
+                    || (y > 0 && place_now[i - w] != own)
+                    || (y + 1 < h && place_now[i + w] != own);
+                if side && known(ramp, own).is_some() {
+                    front.push(i);
+                }
+            }
+        }
+        front
     });
-    let mut front: Vec<usize> = found.into_iter().flatten().flatten().collect();
-    for _ in 0..ROUNDS {
-        let moves = each(&front.chunks(4096).collect::<Vec<_>>(), |part| {
+    let mut front: Vec<usize> = found.concat();
+    // The round a pixel was last put on the list.
+    let mut listed = vec![0u8; w * h];
+    for round in 1..=ROUNDS as u8 {
+        let moves = crate::parallel::spans(front.len(), 32, |part| {
             let mut moves = Vec::new();
-            for &i in *part {
+            for &i in &front[part] {
                 let own = place[i];
-                let Some(g) = ramp(own) else { continue };
-                let other = |n: u32| around(i).filter(|&j| place[j] != n).count() as f64;
+                let Some(g) = known(ramp, own) else { continue };
+                let other = |n: u32| around(i, w, h).filter(|&j| place[j] != n).count() as f64;
                 let mut now = None;
                 let mut to: Option<(f64, u32)> = None;
-                for j in around(i).take(4) {
+                for j in around(i, w, h).take(4) {
                     let n = place[j];
                     // Only across a smooth border: an edge of the picture is
                     // where it is.
                     if n == own || step(source.pixels[i], source.pixels[j]) > SMOOTH {
                         continue;
                     }
-                    let Some(theirs) = ramp(n) else { continue };
-                    let now = *now.get_or_insert_with(|| miss(g, i, w, means) + SIDE * other(own));
-                    let then = miss(theirs, i, w, means) + SIDE * other(n);
+                    let Some(theirs) = known(ramp, n) else { continue };
+                    let (mean, now) = *now.get_or_insert_with(|| {
+                        let mean = mean_around(i, source);
+                        (mean, miss(g, i, w, mean) + SIDE * other(own))
+                    });
+                    let then = miss(theirs, i, w, mean) + SIDE * other(n);
                     if then < now && to.map_or(true, |t| then < t.0) {
                         to = Some((then, n));
                     }
                 }
                 moves.extend(to.map(|t| (i, t.1)));
             }
-            Some(moves)
+            moves
         });
         let mut next = Vec::new();
-        for (i, n) in moves.into_iter().flatten().flatten() {
+        for (i, n) in moves.into_iter().flatten() {
             place[i] = n;
-            next.push(i);
-            next.extend(around(i));
+            for j in around(i, w, h).chain([i]) {
+                if listed[j] != round {
+                    listed[j] = round;
+                    next.push(j);
+                }
+            }
         }
         if next.is_empty() {
             break;
         }
-        next.sort_unstable();
-        next.dedup();
         front = next;
     }
 }
@@ -639,41 +674,76 @@ fn shift_borders(place: &mut [u32], ramp: &HashMap<u32, Gradient>, source: &Imag
 fn name(labels: &[i32], palette: &[Rgba], shaded: &[u32], count: usize, w: usize, h: usize) -> Vec<i32> {
     let mut out = labels.to_vec();
     let mut colours = vec![vec![0u32; palette.len()]; count];
-    // What touches an area: other areas, and labels.
-    let mut near: Vec<(HashSet<u32>, HashSet<i32>)> = vec![Default::default(); count];
-    for i in 0..w * h {
-        let (x, y) = (i % w, i / w);
-        let a = shaded[i];
-        if a != NONE {
-            colours[a as usize][labels[i] as usize] += 1;
-        }
-        let next = [(x + 1 < w, 1), (y + 1 < h, w), (x + 1 < w && y + 1 < h, w + 1), (x > 0 && y + 1 < h, w - 1)];
-        for j in next.into_iter().filter(|n| n.0).map(|n| i + n.1) {
-            let b = shaded[j];
-            if a == b {
-                continue;
-            }
-            for (a, b, l) in [(a, b, labels[j]), (b, a, labels[i])] {
-                match (a, b) {
-                    (NONE, _) => {}
-                    (a, NONE) => drop(near[a as usize].1.insert(l)),
-                    (a, b) => drop(near[a as usize].0.insert(b)),
+    // What touches an area: other areas, and labels. The same two meet at one
+    // pixel after the other, so only a change is written down.
+    let found = crate::parallel::spans(h, w, |rows| {
+        let mut colours = vec![0u32; palette.len() * count];
+        let mut areas: Vec<(u32, u32)> = Vec::new();
+        let mut taken: Vec<(u32, i32)> = Vec::new();
+        for y in rows {
+            for x in 0..w {
+                let i = y * w + x;
+                let a = shaded[i];
+                if a != NONE {
+                    colours[a as usize * palette.len() + labels[i] as usize] += 1;
+                }
+                let (right, below) = (x + 1 < w, y + 1 < h);
+                let near = [(right, 1), (below, w), (right && below, w + 1), (x > 0 && below, w.wrapping_sub(1))];
+                for (inside, d) in near {
+                    if !inside || shaded[i + d] == a {
+                        continue;
+                    }
+                    let (j, b) = (i + d, shaded[i + d]);
+                    for (a, b, l) in [(a, b, labels[j]), (b, a, labels[i])] {
+                        if a == NONE {
+                        } else if b == NONE {
+                            if taken.last() != Some(&(a, l)) {
+                                taken.push((a, l));
+                            }
+                        } else if !areas[areas.len().saturating_sub(2)..].contains(&(a, b)) {
+                            areas.push((a, b));
+                        }
+                    }
                 }
             }
         }
+        areas.sort_unstable();
+        areas.dedup();
+        taken.sort_unstable();
+        taken.dedup();
+        (colours, areas, taken)
+    });
+    let (mut areas, mut taken) = (Vec::new(), Vec::new());
+    for (some, a, t) in found {
+        for (n, some) in some.chunks(palette.len()).enumerate() {
+            colours[n].iter_mut().zip(some).for_each(|(c, s)| *c += s);
+        }
+        areas.extend(a);
+        taken.extend(t);
     }
+    areas.sort_unstable();
+    areas.dedup();
+    taken.sort_unstable();
+    taken.dedup();
+    let areas_of = |n: u32| &areas[areas.partition_point(|t| t.0 < n)..areas.partition_point(|t| t.0 <= n)];
+    let taken_of = |n: u32| &taken[taken.partition_point(|t| t.0 < n)..taken.partition_point(|t| t.0 <= n)];
     let mut order: Vec<usize> = (0..count).collect();
     order.sort_by_key(|&n| (std::cmp::Reverse(colours[n].iter().sum::<u32>()), n));
     let mut named: Vec<Option<i32>> = vec![None; count];
     for n in order {
         let count = &colours[n];
-        let (areas, taken) = &near[n];
-        let used: HashSet<i32> = areas.iter().filter_map(|&r| named[r as usize]).chain(taken.iter().copied()).collect();
+        let mut used = vec![false; palette.len()];
+        let others = areas_of(n as u32).iter().filter_map(|t| named[t.1 as usize]);
+        for l in others.chain(taken_of(n as u32).iter().map(|t| t.1)) {
+            if l >= 0 {
+                used[l as usize] = true;
+            }
+        }
         let most = (0..count.len()).max_by_key(|&l| (count[l], std::cmp::Reverse(l))).unwrap_or(0);
         let rank = |l: usize| (std::cmp::Reverse(count[l]), lab_distance(palette[l], palette[most]));
         let mut choice: Vec<usize> = (0..palette.len()).collect();
         choice.sort_by(|&a, &b| rank(a).partial_cmp(&rank(b)).unwrap_or(std::cmp::Ordering::Equal));
-        named[n] = Some(choice.into_iter().map(|l| l as i32).find(|l| !used.contains(l)).unwrap_or(most as i32));
+        named[n] = Some(choice.into_iter().map(|l| l as i32).find(|&l| !used[l as usize]).unwrap_or(most as i32));
     }
     for (o, &p) in out.iter_mut().zip(shaded) {
         if let Some(Some(l)) = named.get(p as usize) {
@@ -683,135 +753,151 @@ fn name(labels: &[i32], palette: &[Rgba], shaded: &[u32], count: usize, w: usize
     out
 }
 
-/// A pixel to measure by: its place, its colour, and how far the flat colour is
-/// off, squared.
-#[derive(Clone, Copy)]
-struct Sample {
-    x: f64,
-    y: f64,
-    c: [f64; 3],
-    flat: f64,
+/// Pixels to measure by: their places, their colours, and how far the flat
+/// colour is off, squared. One list for each value, so that a loop over them
+/// works on several at once.
+#[derive(Clone, Default)]
+struct Samples {
+    x: Vec<f32>,
+    y: Vec<f32>,
+    c: Vec<[f32; 3]>,
+    flat: Vec<f32>,
 }
 
-/// The error of the flat colours.
-fn banded(samples: &[Sample]) -> f64 {
-    (samples.iter().map(|s| s.flat).sum::<f64>() / (3 * samples.len().max(1)) as f64).sqrt()
+impl Samples {
+    fn of(pixels: &[usize], labels: &[i32], palette: &[Rgba], source: &Image) -> Samples {
+        let w = source.width;
+        let colour = |p: Rgba| [p.r as f32, p.g as f32, p.b as f32];
+        let mut out = Samples::default();
+        for &i in pixels {
+            let (c, q) = (colour(source.pixels[i]), colour(palette[labels[i] as usize]));
+            out.x.push((i % w) as f32 + 0.5);
+            out.y.push((i / w) as f32 + 0.5);
+            out.c.push(c);
+            out.flat.push((0..3).map(|k| (c[k] - q[k]).powi(2)).sum());
+        }
+        out
+    }
+
+    fn len(&self) -> usize {
+        self.x.len()
+    }
+
+    fn take_from(&mut self, from: &Samples, which: impl Iterator<Item = usize>) {
+        for i in which {
+            self.x.push(from.x[i]);
+            self.y.push(from.y[i]);
+            self.c.push(from.c[i]);
+            self.flat.push(from.flat[i]);
+        }
+    }
+
+    /// The error of the flat colours.
+    fn banded(&self) -> f64 {
+        (self.flat.iter().map(|&f| f as f64).sum::<f64>() / (3 * self.len().max(1)) as f64).sqrt()
+    }
 }
 
 /// Up to `most` pixels of an area. Only those inside the ramp count, not the
 /// soft ones at its edges.
-fn even_samples(pixels: &[u32], labels: &[i32], palette: &[Rgba], source: &Image, most: usize) -> Vec<Sample> {
+fn even_samples(area: &Area, labels: &[i32], palette: &[Rgba], source: &Image, most: usize) -> Samples {
     let (w, h) = (source.width, source.height);
-    let even = |i: usize| {
+    let even = |&i: &usize| {
         let (x, y) = (i % w, i / w);
         let p = source.pixels[i];
+        let near = |inside: bool, j: usize| !inside || step(p, source.pixels[j]) <= SMOOTH;
         p.a >= 250
-            && [(x > 0, 1, false), (x + 1 < w, 1, true), (y > 0, w, false), (y + 1 < h, w, true)]
-                .into_iter()
-                .filter(|s| s.0)
-                .all(|(_, d, up)| step(p, source.pixels[if up { i + d } else { i - d }]) <= SMOOTH)
+            && near(x > 0, i.wrapping_sub(1))
+            && near(x + 1 < w, i + 1)
+            && near(y > 0, i.wrapping_sub(w))
+            && near(y + 1 < h, i + w)
     };
-    band_samples(pixels, labels, palette, source, most, even)
-}
-
-fn band_samples(
-    pixels: &[u32],
-    labels: &[i32],
-    palette: &[Rgba],
-    source: &Image,
-    most: usize,
-    good: impl Fn(usize) -> bool,
-) -> Vec<Sample> {
-    let w = source.width;
-    let pick = pixels.iter().step_by((pixels.len() / most).max(1)).map(|&i| i as usize).filter(|&i| good(i));
-    pick.map(|i| {
-        let (p, q) = (source.pixels[i], palette[labels[i] as usize]);
-        let c = [p.r as f64, p.g as f64, p.b as f64];
-        let flat = [q.r, q.g, q.b].iter().zip(c).map(|(&q, c)| (c - q as f64).powi(2)).sum();
-        Sample { x: (i % w) as f64 + 0.5, y: (i / w) as f64 + 0.5, c, flat }
-    })
-    .collect()
+    let mut pixels = area.pick(most);
+    pixels.retain(even);
+    Samples::of(&pixels, labels, palette, source)
 }
 
 /// The gradient that describes these pixels best: its error, the error of the
 /// flat colours, and the gradient.
-fn fit(pixels: &[u32], labels: &[i32], palette: &[Rgba], source: &Image) -> Option<(f64, f64, Gradient)> {
-    const MOST: usize = 30_000;
-    let samples = even_samples(pixels, labels, palette, source, MOST);
-    let stride = (pixels.len() / MOST).max(1);
-    if samples.len() * stride < MIN_AREA / 2 || samples.len() * 3 < pixels.len() / stride {
+fn fit(area: &Area, labels: &[i32], palette: &[Rgba], source: &Image) -> Option<(f64, f64, Gradient)> {
+    const MOST: usize = 20_000;
+    let samples = even_samples(area, labels, palette, source, MOST);
+    let stride = (area.size / MOST).max(1);
+    if samples.len() * stride < MIN_AREA / 2 || samples.len() * 3 < area.size / stride {
         return None;
     }
-    let (error, gradient) = best(&samples, Some((pixels, source.width)))?;
-    Some((error, banded(&samples), gradient))
+    let (error, gradient) = best(&samples, Some(&area.ends(source.width)))?;
+    Some((error, samples.banded(), gradient))
 }
 
 /// [`fit`] from fewer pixels, to compare with.
-fn quick_fit(pixels: &[u32], labels: &[i32], palette: &[Rgba], source: &Image) -> Option<(f64, f64, Gradient)> {
-    let samples = even_samples(pixels, labels, palette, source, 4 * LOOK);
+fn quick_fit(area: &Area, labels: &[i32], palette: &[Rgba], source: &Image) -> Option<(f64, f64, Gradient)> {
+    let samples = even_samples(area, labels, palette, source, 4 * LOOK);
     if samples.len() < 24 {
         return None;
     }
     let (error, gradient) = best(&samples, None)?;
-    Some((error, banded(&samples), gradient))
+    Some((error, samples.banded(), gradient))
 }
 
 /// Straight or round, whichever describes the samples better. The ramp reaches
-/// from end to end of the pixels of `whole`, or of the samples without them.
-fn best(samples: &[Sample], whole: Option<(&[u32], usize)>) -> Option<(f64, Gradient)> {
+/// from end to end of the points of `whole`, or of the samples without them.
+fn best(samples: &Samples, whole: Option<&[(f32, f32)]>) -> Option<(f64, Gradient)> {
     best_upto(samples, whole, 0.0)
+}
+
+fn distance(x: f32, y: f32) -> f32 {
+    (x * x + y * y).sqrt()
 }
 
 /// [`best`], but a straight ramp that is off by no more than `enough` is taken
 /// without looking for a round one.
-fn best_upto(samples: &[Sample], whole: Option<(&[u32], usize)>, enough: f64) -> Option<(f64, Gradient)> {
-    let reach = |place: &dyn Fn(f64, f64) -> f64| {
-        let wider = |(lo, hi): (f64, f64), t: f64| (lo.min(t), hi.max(t));
-        let none = (f64::MAX, f64::MIN);
+fn best_upto(samples: &Samples, whole: Option<&[(f32, f32)]>, enough: f64) -> Option<(f64, Gradient)> {
+    fn reach(samples: &Samples, whole: Option<&[(f32, f32)]>, place: impl Fn(f32, f32) -> f32) -> (f32, f32) {
+        let wider = |(lo, hi): (f32, f32), t: f32| (lo.min(t), hi.max(t));
+        let none = (f32::MAX, f32::MIN);
         match whole {
-            Some((pixels, w)) => pixels
-                .iter()
-                .map(|&i| place((i as usize % w) as f64 + 0.5, (i as usize / w) as f64 + 0.5))
-                .fold(none, wider),
-            None => samples.iter().map(|s| place(s.x, s.y)).fold(none, wider),
+            Some(points) => points.iter().map(|p| place(p.0, p.1)).fold(none, wider),
+            None => samples.x.iter().zip(&samples.y).map(|(&x, &y)| place(x, y)).fold(none, wider),
         }
-    };
+    }
+    let cloud = Cloud::new(samples);
     let mut best: Option<(f64, Gradient)> = None;
-    if let Some((dx, dy)) = direction(samples) {
-        let place = move |x: f64, y: f64| x * dx + y * dy;
-        let (lo, hi) = reach(&place);
-        let (error, stops) = profile(samples, &place, lo, hi);
-        let n = samples.len() as f64;
-        let (mx, my) = samples.iter().fold((0.0, 0.0), |m, s| (m.0 + s.x / n, m.1 + s.y / n));
-        let at = |t: f64| (mx + (t - place(mx, my)) * dx, my + (t - place(mx, my)) * dy);
+    if let Some((dx, dy)) = cloud.along {
+        // Around the middle of the samples: small numbers are exact ones.
+        let (mx, my) = cloud.middle;
+        let (ax, ay) = (dx as f32, dy as f32);
+        let place = move |x: f32, y: f32| (x - mx) * ax + (y - my) * ay;
+        let (lo, hi) = reach(samples, whole, place);
+        let (error, stops) = profile(samples, place, lo, hi);
+        let at = |t: f32| (mx as f64 + t as f64 * dx, my as f64 + t as f64 * dy);
         let ((x1, y1), (x2, y2)) = (at(lo), at(hi));
         best = Some((error, Gradient { shape: Shape::Linear { x1, y1, x2, y2 }, stops }));
     }
     if best.as_ref().is_some_and(|b| b.0 <= enough && b.1.stops.len() > 1) {
         return best;
     }
-    // The centre is found as well from a part of the samples.
-    let few: Vec<Sample> = samples.iter().step_by(samples.len().div_ceil(2500).max(1)).copied().collect();
-    if let Some((cx, cy)) = better_centre(&few, direction(&few)) {
-        let place = move |x: f64, y: f64| (x - cx).hypot(y - cy);
-        let (_, r) = reach(&place);
-        let (error, stops) = profile(samples, &place, 0.0, r);
+    if let Some((cx, cy)) = cloud.better_centre() {
+        let place = move |x: f32, y: f32| distance(x - cx, y - cy);
+        let (_, r) = reach(samples, whole, place);
+        let (error, stops) = profile(samples, place, 0.0, r);
         // A straight ramp is also a circle of endless size; keep it simple.
         if best.as_ref().map_or(true, |b| error < 0.8 * b.0) {
+            let (cx, cy, r) = (cx as f64, cy as f64, r as f64);
             best = Some((error, Gradient { shape: Shape::Radial { cx, cy, r }, stops }));
         }
         // Neither fits: maybe a glow on a ramp, round near its middle and
         // straight far from it.
-        let along = direction(&few);
-        if let (Some((error, _)), Some(along)) = (&best, along) {
+        if let (Some((error, _)), Some(along)) = (&best, cloud.along) {
             if *error > enough.max(FOCAL_FROM) {
-                if let Some((f, d)) = focal_shape(&few, (cx, cy), along) {
-                    let place = move |x: f64, y: f64| focal_position((x - f.0, y - f.1), d, 1.0);
-                    let (_, hi) = reach(&place);
-                    let (e, stops) = profile(samples, &place, 0.0, hi);
+                if let Some((f, d)) = cloud.focal_shape((cx, cy), (along.0 as f32, along.1 as f32)) {
+                    let place = move |x: f32, y: f32| focal_place(x - f.0, y - f.1, d);
+                    let (_, hi) = reach(samples, whole, place);
+                    let (e, stops) = profile(samples, place, 0.0, hi);
                     if e < 0.8 * *error {
-                        let (cx, cy, r) = (f.0 + d.0 * hi, f.1 + d.1 * hi, hi);
-                        best = Some((e, Gradient { shape: Shape::Focal { cx, cy, r, fx: f.0, fy: f.1 }, stops }));
+                        let [fx, fy, dx, dy, hi] = [f.0, f.1, d.0, d.1, hi].map(|v| v as f64);
+                        let (cx, cy, r) = (fx + dx * hi, fy + dy * hi, hi);
+                        best = Some((e, Gradient { shape: Shape::Focal { cx, cy, r, fx, fy }, stops }));
                     }
                 }
             }
@@ -820,43 +906,66 @@ fn best_upto(samples: &[Sample], whole: Option<(&[u32], usize)>, enough: f64) ->
     best.filter(|b| b.1.stops.len() > 1)
 }
 
-/// The slope of every channel over a set of pixels, summed up as a matrix of
-/// directions `[xx, xy, yy]`, and the middle of the set.
-fn slope<'a>(samples: impl Iterator<Item = &'a Sample> + Clone) -> Option<([f64; 3], (f64, f64))> {
-    let mut m = [0.0f64; 6];
-    let n = samples.clone().count() as f64;
-    if n < 12.0 {
-        return None;
-    }
-    for s in samples.clone() {
-        for (m, v) in m.iter_mut().zip([s.x, s.y, 0.0, s.c[0], s.c[1], s.c[2]]) {
-            *m += v / n;
-        }
-    }
-    let (mut xx, mut xy, mut yy) = (0.0, 0.0, 0.0);
-    let mut cov = [[0.0; 2]; 3];
-    for s in samples {
-        let (x, y) = (s.x - m[0], s.y - m[1]);
-        xx += x * x;
-        xy += x * y;
-        yy += y * y;
+/// [`focal_position`] for a radius of 1.
+fn focal_place(qx: f32, qy: f32, (dx, dy): (f32, f32)) -> f32 {
+    let a = dx * dx + dy * dy - 1.0;
+    let qd = qx * dx + qy * dy;
+    (qd - (qd * qd - a * (qx * qx + qy * qy)).max(0.0).sqrt()) / a
+}
+
+/// Sums over a set of samples that the slope of its colours follows from.
+#[derive(Clone, Copy, Default)]
+struct Sums {
+    n: f64,
+    x: f64,
+    y: f64,
+    xx: f64,
+    xy: f64,
+    yy: f64,
+    c: [f64; 3],
+    xc: [f64; 3],
+    yc: [f64; 3],
+}
+
+impl Sums {
+    fn add(&mut self, x: f32, y: f32, c: [f32; 4]) {
+        let (x, y) = (x as f64, y as f64);
+        self.n += 1.0;
+        self.x += x;
+        self.y += y;
+        self.xx += x * x;
+        self.xy += x * y;
+        self.yy += y * y;
         for k in 0..3 {
-            cov[k][0] += x * (s.c[k] - m[3 + k]);
-            cov[k][1] += y * (s.c[k] - m[3 + k]);
+            let v = c[k + 1] as f64;
+            self.c[k] += v;
+            self.xc[k] += x * v;
+            self.yc[k] += y * v;
         }
     }
-    let det = xx * yy - xy * xy;
-    if det <= 1e-6 * (xx + yy).powi(2) {
-        return None;
+
+    /// The slope of every channel, summed up as a matrix of directions
+    /// `[xx, xy, yy]`.
+    fn slope(&self) -> Option<[f64; 3]> {
+        if self.n < 12.0 {
+            return None;
+        }
+        let (mx, my) = (self.x / self.n, self.y / self.n);
+        let (xx, xy, yy) = (self.xx - mx * self.x, self.xy - mx * self.y, self.yy - my * self.y);
+        let det = xx * yy - xy * xy;
+        if det <= 1e-6 * (xx + yy).powi(2) {
+            return None;
+        }
+        let mut out = [0.0; 3];
+        for k in 0..3 {
+            let (cx, cy) = (self.xc[k] - mx * self.c[k], self.yc[k] - my * self.c[k]);
+            let (gx, gy) = ((cx * yy - cy * xy) / det, (cy * xx - cx * xy) / det);
+            out[0] += gx * gx;
+            out[1] += gx * gy;
+            out[2] += gy * gy;
+        }
+        Some(out)
     }
-    let mut out = [0.0; 3];
-    for [cx, cy] in cov {
-        let (gx, gy) = ((cx * yy - cy * xy) / det, (cy * xx - cx * xy) / det);
-        out[0] += gx * gx;
-        out[1] += gx * gy;
-        out[2] += gy * gy;
-    }
-    Some((out, (m[0], m[1])))
 }
 
 /// The main direction of a slope matrix.
@@ -865,172 +974,205 @@ fn main_axis([xx, xy, yy]: [f64; 3]) -> (f64, f64) {
     (angle.cos(), angle.sin())
 }
 
-fn direction(samples: &[Sample]) -> Option<(f64, f64)> {
-    let (m, _) = slope(samples.iter())?;
-    (m[0] + m[2] > 1e-9).then(|| main_axis(m))
-}
-
-/// The point that all local slopes lead to or away from.
-fn centre(samples: &[Sample]) -> Option<(f64, f64)> {
-    let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
-    for s in samples {
-        x0 = x0.min(s.x);
-        y0 = y0.min(s.y);
-        x1 = x1.max(s.x);
-        y1 = y1.max(s.y);
-    }
-    // Enough samples in each cell to see a slope.
-    let across = ((samples.len() as f64 / 24.0).sqrt() as usize).clamp(3, 10);
-    let size = ((x1 - x0).max(y1 - y0) / across as f64).max(1.0);
-    let mut cells: Vec<Vec<&Sample>> = (0..(across + 1) * (across + 1)).map(|_| Vec::new()).collect();
-    for s in samples {
-        let (cx, cy) = (((s.x - x0) / size) as usize, ((s.y - y0) / size) as usize);
-        cells[cy.min(across) * (across + 1) + cx.min(across)].push(s);
-    }
-    // Each cell says: the centre lies on this line through me.
-    let (mut xx, mut xy, mut yy, mut bx, mut by) = (0.0, 0.0, 0.0, 0.0, 0.0);
-    for cell in &cells {
-        let Some((m, (x, y))) = slope(cell.iter().copied()) else { continue };
-        let strength = m[0] + m[2];
-        let (dx, dy) = main_axis(m);
-        let (nx, ny) = (-dy, dx);
-        let along = nx * x + ny * y;
-        xx += strength * nx * nx;
-        xy += strength * nx * ny;
-        yy += strength * ny * ny;
-        bx += strength * nx * along;
-        by += strength * ny * along;
-    }
-    let det = xx * yy - xy * xy;
-    // All lines in parallel: a straight ramp.
-    if det <= 1e-3 * (xx + yy).powi(2) {
-        return None;
-    }
-    Some(((bx * yy - by * xy) / det, (by * xx - bx * xy) / det))
-}
-
 /// Straight and round ramps that are this far off try a focal one.
 const FOCAL_FROM: f64 = 1.2;
+/// A centre is found as well from a part of the samples.
+const SEARCH: usize = 1500;
 
-/// The focus and the way to the centre (for a radius of 1) of the focal ramp
-/// that fits best, searched from a first guess of the focus and the direction
-/// of the slope.
-fn focal_shape(samples: &[Sample], focus: (f64, f64), (ux, uy): (f64, f64)) -> Option<((f64, f64), (f64, f64))> {
-    if samples.len() < 24 {
-        return None;
-    }
-    let rate = |f: (f64, f64), d: (f64, f64)| {
-        let place = |s: &Sample| focal_position((s.x - f.0, s.y - f.1), d, 1.0);
-        (spread(samples, place), (f, d))
-    };
-    type Rated = (f64, ((f64, f64), (f64, f64)));
-    let better = |a: Rated, b: Rated| if b.0 < a.0 { b } else { a };
-    let mut best: Option<Rated> = None;
-    for sign in [1.0, -1.0] {
-        for e in [0.3, 0.6, 0.8, 0.9, 0.95, 0.98] {
-            let found = rate(focus, (ux * sign * e, uy * sign * e));
-            best = Some(best.map_or(found, |b| better(b, found)));
-        }
-    }
-    let mut best = best?;
-    let n = samples.len() as f64;
-    let (mx, my) = samples.iter().fold((0.0, 0.0), |m, s| (m.0 + s.x / n, m.1 + s.y / n));
-    let size = samples.iter().map(|s| (s.x - mx).hypot(s.y - my)).fold(1.0, f64::max);
-    let mut step = 0.2 * size;
-    for _ in 0..9 {
-        let ((fx, fy), d) = best.1;
-        let e = d.0.hypot(d.1);
-        let (ux, uy) = (d.0 / e, d.1 / e);
-        let tighter = (1.0 - (1.0 - e) * 0.6).min(0.995);
-        let looser = (1.0 - (1.0 - e) * 1.6).max(0.05);
-        let next = [(step, 0.0), (-step, 0.0), (0.0, step), (0.0, -step)]
-            .into_iter()
-            .map(|(a, b)| rate((fx + a, fy + b), d))
-            .chain([tighter, looser].map(|e| rate((fx, fy), (ux * e, uy * e))))
-            .fold(best, better);
-        if next.0 >= best.0 {
-            step *= 0.5;
-        }
-        best = next;
-    }
-    Some(best.1)
+/// Samples made ready for the search for a centre, which looks at all of them
+/// a hundred times.
+struct Cloud {
+    x: Vec<f32>,
+    y: Vec<f32>,
+    /// 1, and how far the colour is off the mean colour.
+    c: Vec<[f32; 4]>,
+    /// The sum of the squares of those.
+    all: f64,
+    middle: (f32, f32),
+    /// The distance from the middle to the sample furthest away.
+    size: f32,
+    /// The way the colours change, if they do.
+    along: Option<(f64, f64)>,
 }
 
-/// How far the pixels are off a ramp, quickly: what is left after every step
-/// along it has its own mean colour.
-fn spread(samples: &[Sample], place: impl Fn(&Sample) -> f64) -> f64 {
-    let far = &place;
-    let (lo, hi) = samples.iter().fold((f64::MAX, f64::MIN), |(lo, hi), s| (lo.min(far(s)), hi.max(far(s))));
-    let count = (samples.len() / 10).clamp(2, BINS);
-    let scale = count as f64 / (hi - lo).max(1e-9);
-    let mut rings = [[0.0f64; 4]; BINS];
-    let mut all = 0.0;
-    for s in samples {
-        let ring = &mut rings[(((far(s) - lo) * scale) as usize).min(count - 1)];
-        ring[0] += 1.0;
-        for k in 0..3 {
-            ring[k + 1] += s.c[k];
-            all += s.c[k] * s.c[k];
+impl Cloud {
+    fn new(samples: &Samples) -> Cloud {
+        let every = samples.len().div_ceil(SEARCH).max(1);
+        let thin = |v: &[f32]| v.iter().step_by(every).copied().collect::<Vec<f32>>();
+        let (x, y) = (thin(&samples.x), thin(&samples.y));
+        let n = x.len().max(1) as f64;
+        let mean = |v: &mut dyn Iterator<Item = f32>| (v.map(|v| v as f64).sum::<f64>() / n) as f32;
+        let middle = (mean(&mut x.iter().copied()), mean(&mut y.iter().copied()));
+        let m = [0, 1, 2].map(|k| mean(&mut samples.c.iter().step_by(every).map(|c| c[k])));
+        let c: Vec<[f32; 4]> =
+            samples.c.iter().step_by(every).map(|c| [1.0, c[0] - m[0], c[1] - m[1], c[2] - m[2]]).collect();
+        let all = c.iter().map(|c| (c[1] * c[1] + c[2] * c[2] + c[3] * c[3]) as f64).sum();
+        let size = x.iter().zip(&y).map(|(x, y)| distance(x - middle.0, y - middle.1)).fold(1.0, f32::max);
+        let mut sums = Sums::default();
+        for i in 0..x.len() {
+            sums.add(x[i] - middle.0, y[i] - middle.1, c[i]);
         }
+        let along = sums.slope().filter(|m| m[0] + m[2] > 1e-9).map(main_axis);
+        Cloud { x, y, c, all, middle, size, along }
     }
-    let explained: f64 = rings.iter().filter(|r| r[0] > 0.0).map(|r| (r[1] * r[1] + r[2] * r[2] + r[3] * r[3]) / r[0]).sum();
-    ((all - explained).max(0.0) / (3 * samples.len()) as f64).sqrt()
-}
 
-/// How far the pixels are off a ramp around a centre, quickly: what is left
-/// after every ring has its own mean colour.
-fn ring_error(samples: &[Sample], (cx, cy): (f64, f64)) -> f64 {
-    spread(samples, |s| (s.x - cx).hypot(s.y - cy))
-}
-
-/// The centre, searched for: the slopes give the first guess, and points ahead
-/// of and behind the ramp are more, because the lines of a slightly bent ramp
-/// meet far outside of it.
-fn better_centre(samples: &[Sample], along: Option<(f64, f64)>) -> Option<(f64, f64)> {
-    let n = samples.len() as f64;
-    if n < 24.0 {
-        return centre(samples);
-    }
-    let (mx, my) = samples.iter().fold((0.0, 0.0), |m, s| (m.0 + s.x / n, m.1 + s.y / n));
-    let size = samples.iter().map(|s| (s.x - mx).hypot(s.y - my)).fold(1.0, f64::max);
-    let mut guesses: Vec<(f64, f64)> = centre(samples).into_iter().collect();
-    if let Some((dx, dy)) = along {
-        let ways = [0.0, 0.7, -0.7, 1.5, -1.5, 4.0, -4.0];
-        guesses.extend(ways.map(|k| (mx + dx * size * k, my + dy * size * k)));
-    }
-    let rate = |c: (f64, f64)| (ring_error(samples, c), c);
-    let better = |a: (f64, (f64, f64)), b: (f64, (f64, f64))| if b.0 < a.0 { b } else { a };
-    let mut best = guesses.into_iter().map(rate).reduce(better)?;
-    let mut step = 0.35 * (best.1 .0 - mx).hypot(best.1 .1 - my).max(0.5 * size);
-    for _ in 0..9 {
-        let (x, y) = best.1;
-        let next = [(step, 0.0), (-step, 0.0), (0.0, step), (0.0, -step)]
-            .into_iter()
-            .map(|(a, b)| rate((x + a, y + b)))
-            .fold(best, better);
-        if next.0 >= best.0 {
-            step *= 0.5;
+    /// How far the pixels are off a ramp, quickly: what is left after every
+    /// step along it has its own mean colour.
+    fn spread(&self, at: &mut Vec<f32>, place: impl Fn(f32, f32) -> f32) -> f64 {
+        const LANES: usize = 8;
+        at.clear();
+        at.extend(self.x.iter().zip(&self.y).map(|(&x, &y)| place(x, y)));
+        let (mut lo, mut hi) = ([f32::MAX; LANES], [f32::MIN; LANES]);
+        let parts = at.chunks_exact(LANES);
+        let rest = parts.remainder();
+        for part in parts {
+            for k in 0..LANES {
+                lo[k] = if part[k] < lo[k] { part[k] } else { lo[k] };
+                hi[k] = if part[k] > hi[k] { part[k] } else { hi[k] };
+            }
         }
-        best = next;
+        let lo = lo.iter().chain(rest).fold(f32::MAX, |a, &b| a.min(b));
+        let hi = hi.iter().chain(rest).fold(f32::MIN, |a, &b| a.max(b));
+        let count = (at.len() / 10).clamp(2, BINS);
+        let scale = count as f32 / (hi - lo).max(1e-6);
+        let last = count as f32 - 0.75;
+        let mut rings = [[0f32; 4]; BINS];
+        for (t, c) in at.iter().zip(&self.c) {
+            let t = (t - lo) * scale;
+            let t = if t < last { t } else { last };
+            // Adding this number leaves the whole part of `t` in the low bits.
+            let ring = &mut rings[(t - 0.5 + 12_582_912.0).to_bits() as usize % BINS];
+            for k in 0..4 {
+                ring[k] += c[k];
+            }
+        }
+        let explained: f64 = rings
+            .iter()
+            .filter(|r| r[0] > 0.0)
+            .map(|r| (r[1] as f64 * r[1] as f64 + r[2] as f64 * r[2] as f64 + r[3] as f64 * r[3] as f64) / r[0] as f64)
+            .sum();
+        ((self.all - explained).max(0.0) / (3 * at.len().max(1)) as f64).sqrt()
     }
-    Some(best.1)
+
+    /// The point that all local slopes lead to or away from.
+    fn centre(&self) -> Option<(f32, f32)> {
+        let ends = |v: &[f32]| v.iter().fold((f32::MAX, f32::MIN), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+        let ((x0, x1), (y0, y1)) = (ends(&self.x), ends(&self.y));
+        // Enough samples in each cell to see a slope.
+        let across = ((self.x.len() as f64 / 24.0).sqrt() as usize).clamp(3, 10);
+        let size = ((x1 - x0).max(y1 - y0) / across as f32).max(1.0);
+        let mut cells = [Sums::default(); 11 * 11];
+        for i in 0..self.x.len() {
+            let (x, y) = (self.x[i], self.y[i]);
+            let (cx, cy) = (((x - x0) / size) as usize, ((y - y0) / size) as usize);
+            cells[cy.min(across) * (across + 1) + cx.min(across)].add(x - self.middle.0, y - self.middle.1, self.c[i]);
+        }
+        // Each cell says: the centre lies on this line through me.
+        let (mut xx, mut xy, mut yy, mut bx, mut by) = (0.0, 0.0, 0.0, 0.0, 0.0);
+        for cell in &cells {
+            let Some(m) = cell.slope() else { continue };
+            let strength = m[0] + m[2];
+            let (dx, dy) = main_axis(m);
+            let (nx, ny) = (-dy, dx);
+            let along = (nx * cell.x + ny * cell.y) / cell.n;
+            xx += strength * nx * nx;
+            xy += strength * nx * ny;
+            yy += strength * ny * ny;
+            bx += strength * nx * along;
+            by += strength * ny * along;
+        }
+        let det = xx * yy - xy * xy;
+        // All lines in parallel: a straight ramp.
+        if det <= 1e-3 * (xx + yy).powi(2) {
+            return None;
+        }
+        Some((((bx * yy - by * xy) / det) as f32 + self.middle.0, ((by * xx - bx * xy) / det) as f32 + self.middle.1))
+    }
+
+    /// The centre, searched for: the slopes give the first guess, and points
+    /// ahead of and behind the ramp are more, because the lines of a slightly
+    /// bent ramp meet far outside of it.
+    fn better_centre(&self) -> Option<(f32, f32)> {
+        if self.x.len() < 24 {
+            return self.centre();
+        }
+        let ((mx, my), size) = (self.middle, self.size);
+        let mut guesses: Vec<(f32, f32)> = self.centre().into_iter().collect();
+        if let Some((dx, dy)) = self.along {
+            let ways = [0.0, 0.7, -0.7, 1.5, -1.5, 4.0, -4.0f32];
+            guesses.extend(ways.map(|k| (mx + dx as f32 * size * k, my + dy as f32 * size * k)));
+        }
+        let mut at = Vec::with_capacity(self.x.len());
+        let mut rate = |c: (f32, f32)| (self.spread(&mut at, |x, y| distance(x - c.0, y - c.1)), c);
+        let better = |a: (f64, (f32, f32)), b: (f64, (f32, f32))| if b.0 < a.0 { b } else { a };
+        let mut best = guesses.into_iter().map(&mut rate).reduce(better)?;
+        let mut step = 0.35 * distance(best.1 .0 - mx, best.1 .1 - my).max(0.5 * size);
+        for _ in 0..9 {
+            let (x, y) = best.1;
+            let next = [(step, 0.0), (-step, 0.0), (0.0, step), (0.0, -step)]
+                .into_iter()
+                .map(|(a, b)| rate((x + a, y + b)))
+                .fold(best, better);
+            if next.0 >= best.0 {
+                step *= 0.5;
+            }
+            best = next;
+        }
+        Some(best.1)
+    }
+
+    /// The focus and the way to the centre (for a radius of 1) of the focal
+    /// ramp that fits best, searched from a first guess of the focus and the
+    /// direction of the slope.
+    fn focal_shape(&self, focus: (f32, f32), (ux, uy): (f32, f32)) -> Option<((f32, f32), (f32, f32))> {
+        if self.x.len() < 24 {
+            return None;
+        }
+        type Rated = (f64, ((f32, f32), (f32, f32)));
+        let mut at = Vec::with_capacity(self.x.len());
+        let mut rate = |f: (f32, f32), d: (f32, f32)| (self.spread(&mut at, |x, y| focal_place(x - f.0, y - f.1, d)), (f, d));
+        let better = |a: Rated, b: Rated| if b.0 < a.0 { b } else { a };
+        let mut best: Option<Rated> = None;
+        for sign in [1.0, -1.0] {
+            for e in [0.3, 0.6, 0.8, 0.9, 0.95, 0.98] {
+                let found = rate(focus, (ux * sign * e, uy * sign * e));
+                best = Some(best.map_or(found, |b| better(b, found)));
+            }
+        }
+        let mut best = best?;
+        let mut step = 0.2 * self.size;
+        for _ in 0..9 {
+            let ((fx, fy), d) = best.1;
+            let e = distance(d.0, d.1);
+            let (ux, uy) = (d.0 / e, d.1 / e);
+            let tighter = (1.0 - (1.0 - e) * 0.6).min(0.995);
+            let looser = (1.0 - (1.0 - e) * 1.6).max(0.05);
+            let mut next = best;
+            for (a, b) in [(step, 0.0), (-step, 0.0), (0.0, step), (0.0, -step)] {
+                next = better(next, rate((fx + a, fy + b), d));
+            }
+            for e in [tighter, looser] {
+                next = better(next, rate((fx, fy), (ux * e, uy * e)));
+            }
+            if next.0 >= best.0 {
+                step *= 0.5;
+            }
+            best = next;
+        }
+        Some(best.1)
+    }
 }
 
 /// The colours along the ramp, and how far the pixels are off them.
-fn profile(
-    samples: &[Sample],
-    place: &dyn Fn(f64, f64) -> f64,
-    lo: f64,
-    hi: f64,
-) -> (f64, Vec<(f64, Rgba)>) {
-    let span = (hi - lo).max(1e-9);
-    let mut bins = vec![[0.0f64; 5]; BINS];
-    let spot = |s: &Sample| ((place(s.x, s.y) - lo) / span).clamp(0.0, 1.0);
-    for s in samples {
-        let t = spot(s);
-        let b = &mut bins[((t * BINS as f64) as usize).min(BINS - 1)];
-        for (b, v) in b.iter_mut().zip([1.0, t, s.c[0], s.c[1], s.c[2]]) {
-            *b += v;
+fn profile(samples: &Samples, place: impl Fn(f32, f32) -> f32, lo: f32, hi: f32) -> (f64, Vec<(f64, Rgba)>) {
+    let span = 1.0 / (hi - lo).max(1e-6);
+    let spots: Vec<f32> =
+        samples.x.iter().zip(&samples.y).map(|(&x, &y)| ((place(x, y) - lo) * span).clamp(0.0, 1.0)).collect();
+    let mut bins = [[0.0f64; 5]; BINS];
+    for (&t, c) in spots.iter().zip(&samples.c) {
+        let b = &mut bins[((t * BINS as f32) as usize).min(BINS - 1)];
+        for (b, v) in b.iter_mut().zip([1.0, t, c[0], c[1], c[2]]) {
+            *b += v as f64;
         }
     }
     let mut points: Vec<[f64; 4]> = bins
@@ -1065,13 +1207,11 @@ fn profile(
         s.0 = 1.0;
     }
     let ramp = Gradient { shape: Shape::Radial { cx: 0.0, cy: 0.0, r: 1.0 }, stops };
-    let off: f64 = samples
-        .iter()
-        .map(|s| {
-            let c = ramp.at(spot(s));
-            [c.r, c.g, c.b].iter().zip(s.c).map(|(&a, b)| (a as f64 - b).powi(2)).sum::<f64>()
-        })
-        .sum();
+    let mut off = 0.0;
+    for (&t, c) in spots.iter().zip(&samples.c) {
+        let g = ramp.at(t as f64);
+        off += [g.r, g.g, g.b].iter().zip(c).map(|(&a, b)| (a as f64 - *b as f64).powi(2)).sum::<f64>();
+    }
     ((off / (3 * samples.len()) as f64).sqrt(), ramp.stops)
 }
 

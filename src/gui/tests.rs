@@ -297,10 +297,10 @@ fn actual_size_is_one_picture_pixel_per_point_and_keeps_the_middle() {
 fn the_file_size_switch_reaches_the_document() {
     let ctx = egui::Context::default();
     let mut app = fixture_app(&ctx);
-    let plain = app.svg.len();
-    app.trace_cfg.optimize = 2;
+    let smallest = app.svg.len();
+    app.trace_cfg.optimize = 0;
     app.render();
-    assert!(app.svg.len() < plain, "{} is not below {plain}", app.svg.len());
+    assert!(app.svg.len() > smallest, "{} is not above {smallest}", app.svg.len());
 }
 
 #[test]

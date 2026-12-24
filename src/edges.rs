@@ -50,20 +50,27 @@ const STEP: f32 = 0.035;
 pub fn classify(img: &Image, clear: u8) -> Vec<Pixel> {
     let (w, h) = (img.width, img.height);
     let mut out = vec![Pixel::Clear; w * h];
-    if w == 0 || h == 0 {
-        return out;
-    }
-    let band = h.div_ceil(crate::parallel::threads());
-    std::thread::scope(|scope| {
-        for (i, rows) in out.chunks_mut(band * w).enumerate() {
-            scope.spawn(move || {
-                for (k, to) in rows.iter_mut().enumerate() {
-                    *to = look(img, clear, (k % w) as i64, (i * band + k / w) as i64);
-                }
-            });
+    let px = &img.pixels;
+    let clear = clear.max(1);
+    crate::parallel::rows(&mut out, w, |first, rows| {
+        for (k, to) in rows.iter_mut().enumerate() {
+            let (x, y) = (k % w, first + k / w);
+            let i = y * w + x;
+            // Most of a picture is even, and that is seen at a glance.
+            let inside = x > 0 && y > 0 && x + 1 < w && y + 1 < h;
+            let p = px[i];
+            *to = if inside && p.a >= clear && [px[i - 1], px[i + 1], px[i - w], px[i + w]].iter().all(|q| even(p, *q)) {
+                Pixel::Flat
+            } else {
+                look(img, clear, x as i64, y as i64)
+            };
         }
     });
     out
+}
+
+fn even(p: Rgba, q: Rgba) -> bool {
+    gap(p, q) <= EVEN && (p.a as i32 - q.a as i32).abs() <= EVEN
 }
 
 fn look(img: &Image, clear: u8, x: i64, y: i64) -> Pixel {
@@ -76,13 +83,7 @@ fn look(img: &Image, clear: u8, x: i64, y: i64) -> Pixel {
     if p.a < clear.max(1) {
         return Pixel::Clear;
     }
-    let mut even = true;
-    for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-        if let Some(q) = get(dx, dy) {
-            even &= gap(p, q) <= EVEN && (p.a as i32 - q.a as i32).abs() <= EVEN;
-        }
-    }
-    if even {
+    if [(1, 0), (-1, 0), (0, 1), (0, -1)].iter().all(|&(dx, dy)| get(dx, dy).map_or(true, |q| even(p, q))) {
         return Pixel::Flat;
     }
     if p.a < 255 {
@@ -167,29 +168,33 @@ pub fn assign(labels: &mut [i32], kinds: &[Pixel], mut open: Vec<bool>, img: &Im
     let (w, h) = (img.width, img.height);
     let (wi, hi) = (w as i64, h as i64);
     let before = &open;
+    let labels_now = &*labels;
     let known = |x: i64, y: i64| -> Option<i32> {
         if x < 0 || y < 0 || x >= wi || y >= hi {
             return None;
         }
         let i = (y * wi + x) as usize;
-        (kinds[i].has_colour() && !before[i]).then(|| labels[i])
+        (kinds[i].has_colour() && !before[i]).then(|| labels_now[i])
     };
     // Walk off the ramp on both sides and take the closer colour.
-    let found: Vec<(usize, i32)> = (0..w * h)
-        .filter_map(|i| {
-            let Pixel::Soft(d) = kinds[i] else { return None };
+    let found = crate::parallel::spans(h, w, |rows| {
+        let mut found: Vec<(usize, i32)> = Vec::new();
+        for i in rows.start * w..rows.end * w {
+            let Pixel::Soft(d) = kinds[i] else { continue };
             let (x, y) = ((i % w) as i64, (i / w) as i64);
             let (dx, dy) = DIRECTIONS[d as usize];
             let side = |s: i64| (1..=REACH + 1).find_map(|r| known(x + s * dx * r, y + s * dy * r));
-            let (a, b) = (side(-1)?, side(1)?);
-            let t = between(img.pixels[i], palette[a as usize], palette[b as usize])?;
-            Some((i, if t <= 0.5 { a } else { b }))
-        })
-        .collect();
+            let (Some(a), Some(b)) = (side(-1), side(1)) else { continue };
+            if let Some(t) = between(img.pixels[i], palette[a as usize], palette[b as usize]) {
+                found.push((i, if t <= 0.5 { a } else { b }));
+            }
+        }
+        found
+    });
     for (i, o) in open.iter_mut().enumerate() {
         *o |= matches!(kinds[i], Pixel::Soft(_) | Pixel::Rim(true));
     }
-    for (i, l) in found {
+    for (i, l) in found.into_iter().flatten() {
         labels[i] = l;
         open[i] = false;
     }
@@ -255,47 +260,33 @@ pub fn small_areas(
     h: usize,
     small: impl Fn(i32, usize, usize, bool) -> bool,
 ) -> Option<Vec<bool>> {
-    let mut seen = vec![false; w * h];
-    let mut mask: Option<Vec<bool>> = None;
-    let mut area: Vec<usize> = Vec::new();
-    for start in 0..w * h {
-        if seen[start] {
-            continue;
-        }
-        let label = labels[start];
-        area.clear();
-        area.push(start);
-        seen[start] = true;
-        let (mut next, mut rim, mut outer) = (0, 0, false);
-        while next < area.len() {
-            let (x, y) = ((area[next] % w) as i64, (area[next] / w) as i64);
-            next += 1;
-            for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)] {
-                let (nx, ny) = (x + dx, y + dy);
-                let side = dx == 0 || dy == 0;
-                if nx < 0 || ny < 0 || nx >= w as i64 || ny >= h as i64 {
-                    outer = true;
-                    rim += side as usize;
-                    continue;
-                }
-                let n = ny as usize * w + nx as usize;
-                if labels[n] != label {
-                    rim += side as usize;
-                } else if !seen[n] {
-                    seen[n] = true;
-                    area.push(n);
-                }
-            }
-        }
-        // An area as large as the picture has nothing to grow back from.
-        if area.len() < w * h && small(label, area.len(), rim, outer) {
-            let mask = mask.get_or_insert_with(|| vec![false; w * h]);
-            for &i in &area {
-                mask[i] = true;
-            }
+    let found = crate::areas::find(labels, w, h, true, true);
+    let mut outer = vec![false; found.size.len()];
+    for (&(a, b), &n) in found.runs.iter().zip(&found.of) {
+        let (a, b) = (a as usize, b as usize);
+        outer[n as usize] |= a < w || a >= (h - 1) * w || a % w == 0 || b % w == 0;
+    }
+    let mut first = vec![0; found.size.len()];
+    for (r, &n) in found.runs.iter().zip(&found.of).rev() {
+        first[n as usize] = r.0 as usize;
+    }
+    // An area as large as the picture has nothing to grow back from.
+    let small: Vec<bool> = (0..found.size.len())
+        .map(|n| {
+            let size = found.size[n] as usize;
+            size < w * h && small(labels[first[n]], size, found.rim[n] as usize, outer[n])
+        })
+        .collect();
+    if !small.contains(&true) {
+        return None;
+    }
+    let mut mask = vec![false; w * h];
+    for (&(a, b), &n) in found.runs.iter().zip(&found.of) {
+        if small[n as usize] {
+            mask[a as usize..b as usize].fill(true);
         }
     }
-    mask
+    Some(mask)
 }
 
 /// How far `p` lies on the way from `a` to `b`, or `None` when it lies

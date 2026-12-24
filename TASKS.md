@@ -2,6 +2,17 @@
 
 ## In Arbeit
 
+### Großes Update 3.0 (2026-12-24, Claude)
+Ziel: ganzes Projekt analysieren, Logo reparieren, App deutlich schneller machen und neue Funktionen bauen, bis es ein großes Update ist. Veröffentlichung erst nach Tariks Ja.
+- [x] Analyse: Codegraph aktualisiert, Messwerte (Foto 1,6 MP ca. 2 s, davon 1,5 s Verläufe; SVG absolut geschrieben und groß; Icon 256 px gestreift). Nächster Schritt: Logo.
+- [x] Logo neu gezeichnet: `tools/make-icon.py` schreibt alle Größen (ico, App, Store-Kacheln), in der App angesehen, keine Streifen mehr. Nächster Schritt: resources.pri fürs Store-Paket.
+- [x] Leistung Umwandlung: 16 Testbilder zusammen ca. 2,5x schneller (große Fotos 4,5 s auf 1,5 s), Start der Kommandozeile 85 ms auf 20 ms, SVG-Dateien ca. 35 % kleiner, Bildqualität gleich (PSNR 36,6). Laufzeitbibliothek ist jetzt eingebaut. 356 Tests grün. Nächster Schritt: Bearbeiten und Undo.
+- [ ] Leistung im Editor: Undo-Speicher, Bearbeiten, Druckvorschau im Hintergrund
+- [ ] Neue Eingaben: WebP, GIF, TIFF, HEIC, AVIF, ICO über die Windows-Decoder
+- [ ] Neue Ausgaben: PDF, EPS, DXF, PNG in jeder Größe (App, CLI, Batch)
+- [ ] Sticker-Rand mit Schnittlinie, Malen nach Zahlen
+- [ ] Reste: SHA256SUMS + Prüfung im Updater, Store-Text, kleinste transparente Löcher (paints_all)
+- [ ] Doku, Bilder, Tests, App angesehen, Release-Notizen
 ### Projekt-Check durch GPT und Antigravity (2026-12-20)
 Ziel: Beide analysieren getrennt Fehler und Schwachstellen; Claude entscheidet, was gefixt wird; GPT setzt um.
 - [x] ki-Projektdateien angelegt (AGENTS.md, CLAUDE.md, GEMINI.md, TASKS.md). Nächster Schritt: Analysen starten.
