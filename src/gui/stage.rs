@@ -48,6 +48,29 @@ impl Lens {
         self.job.is_some()
     }
 
+    /// Receive a finished preview even if its pane is no longer visible.
+    /// Switching the view must not leave the completed receiver marked busy.
+    pub fn collect(&mut self, ctx: &egui::Context, name: &str) {
+        if let Some(job) = &self.job {
+            match job.try_recv() {
+                Ok((content, view, image)) => {
+                    let options = egui::TextureOptions::LINEAR;
+                    let tex = match self.sharp.take() {
+                        Some(mut s) => {
+                            s.tex.set(image, options);
+                            s.tex
+                        }
+                        None => ctx.load_texture(name, image, options),
+                    };
+                    self.sharp = Some(Sharp { content, view, tex });
+                    self.job = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.job = None,
+                Err(_) => {}
+            }
+        }
+    }
+
     /// Is the sharp picture the one to show now?
     #[cfg(test)]
     pub fn settled(&self) -> bool {
@@ -98,30 +121,12 @@ impl EditorApp {
         }
     }
 
-    /// Collect what is finished and order what the view needs.
+    /// Order only what the current view needs.
     fn refresh_lens(&mut self, ctx: &egui::Context, side: Side, view: View) {
         let page = self.page_of(side);
         let Some(paint) = self.painter_of(side) else { return };
         let lens = &mut self.lenses[side as usize];
         let name = if side == Side::Original { "original" } else { "result" };
-        if let Some(job) = &lens.job {
-            match job.try_recv() {
-                Ok((content, view, image)) => {
-                    let options = egui::TextureOptions::LINEAR;
-                    let tex = match lens.sharp.take() {
-                        Some(mut s) => {
-                            s.tex.set(image, options);
-                            s.tex
-                        }
-                        None => ctx.load_texture(name, image, options),
-                    };
-                    lens.sharp = Some(Sharp { content, view, tex });
-                    lens.job = None;
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => lens.job = None,
-                Err(_) => {}
-            }
-        }
         if lens.base.as_ref().map_or(true, |b| b.0 != lens.content) {
             let scale = (BASE as f64 / page.width.max(page.height) as f64).min(1.0);
             let size = |n: usize| ((n as f64 * scale).ceil() as usize).max(1);

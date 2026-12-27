@@ -195,6 +195,49 @@ fn a_loaded_picture_paints_both_halves() {
     assert!(texts.iter().any(|t| t == "Result"), "{texts:?}");
 }
 
+/// A pending result preview from the first frame must still be collected
+/// after switching to Original, or a request for a screenshot waits forever.
+#[test]
+fn a_hidden_preview_finishes_before_the_next_screenshot() {
+    let ctx = egui::Context::default();
+    let mut app = EditorApp::blank(&ctx);
+    app.restore_checked = true;
+    let mut image = Image::blank(24, 18);
+    for (i, pixel) in image.pixels.iter_mut().enumerate() {
+        *pixel = if i % 24 < 12 {
+            Rgba::new(0, 255, 255, 255)
+        } else {
+            Rgba::new(255, 0, 255, 255)
+        };
+    }
+    app.apply_built(built(&image, 1));
+    app.view = ViewMode::Result;
+    let _ = frame_full(&mut app, &ctx, Vec::new(), 0.0);
+    // The first frame always queues the result job; even if the worker has
+    // finished already, its answer cannot be received during that frame.
+    assert!(app.lenses[Side::Result as usize].busy());
+    app.pose("original");
+    app.shot_target = Some(PathBuf::from("unused-screenshot-path.bmp"));
+    app.shot_frames = 4;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut time = 0.0;
+    loop {
+        time += 0.02;
+        let output = frame_full(&mut app, &ctx, Vec::new(), time);
+        let requested = output.viewport_output.values().any(|viewport| {
+            viewport.commands.iter().any(|c| matches!(c, egui::ViewportCommand::Screenshot))
+        });
+        if requested {
+            assert!(app.lenses.iter().all(|l| !l.busy()));
+            assert!(app.lenses[Side::Result as usize].settled());
+            assert!(app.lenses[Side::Original as usize].settled());
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "hidden preview blocked screenshot");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 /// The batch window runs real files, one per frame, and says what happened.
 #[test]
 fn the_batch_window_converts_a_folder() {
