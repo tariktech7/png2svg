@@ -1,0 +1,78 @@
+name: Windows renderer
+on:
+  push:
+    branches: [dot/winget-renderer-compat]
+
+permissions:
+  contents: read
+
+jobs:
+  installed-editor:
+    runs-on: windows-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test and package, without publishing
+        shell: cmd
+        run: |
+          cargo test --locked || exit /b 1
+          call tools\package.bat || exit /b 1
+          cargo test --locked --release --manifest-path installer\Cargo.toml || exit /b 1
+      - name: Keep the installer for the clean Sandbox check (not a release)
+        uses: actions/upload-artifact@v4
+        with:
+          name: unshipped-renderer-candidate
+          retention-days: 7
+          path: |
+            dist/png2svg-setup.exe
+            dist/png2svg.exe
+            tools/check-windows-renderer.ps1
+      - name: Record platform, candidate hashes and PE dependencies
+        shell: pwsh
+        run: |
+          $evidence = "$env:RUNNER_TEMP\renderer-evidence"
+          New-Item -ItemType Directory -Force $evidence | Out-Null
+          (Get-CimInstance Win32_OperatingSystem | Select-Object Caption, Version, BuildNumber | Format-List | Out-String) |
+            Set-Content "$evidence\platform.txt"
+          Get-FileHash 'dist\png2svg-setup.exe','dist\png2svg.exe' -Algorithm SHA256 |
+            Select-Object @{n='File';e={Split-Path $_.Path -Leaf}},Hash |
+            ConvertTo-Json | Set-Content "$evidence\hashes.json"
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $dumpbin = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find 'VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe' | Select-Object -First 1
+          if (-not $dumpbin) { throw 'MSVC dependency inspection tool not found.' }
+          foreach ($binary in @('png2svg-setup.exe','png2svg.exe')) {
+            $imports = & $dumpbin /nologo /dependents "dist\$binary"
+            if ($LASTEXITCODE -ne 0) { throw "Cannot inspect $binary." }
+            $imports | Set-Content "$evidence\$binary-imports.txt"
+            if ($imports -match '(?i)^\s*(?:vcruntime|msvcp)140[^\s]*\.dll\s*$') {
+              throw "Unexpected Visual C++ runtime DLL dependency in $binary."
+            }
+          }
+      - name: Install quietly; test the installed editor; uninstall
+        shell: pwsh
+        run: |
+          $bin = Join-Path $env:LOCALAPPDATA 'Programs\png2svg'
+          if (Test-Path $bin) { throw 'Clean runner expected' }
+          $setup = (Resolve-Path 'dist\png2svg-setup.exe').Path
+          $p = Start-Process -FilePath $setup -ArgumentList '/quiet' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Install failed: $($p.ExitCode)" }
+          $exe = Join-Path $bin 'png2svg.exe'
+          if ((Get-FileHash $exe).Hash -ne (Get-FileHash 'dist\png2svg.exe').Hash) {
+            throw 'Installed binary does not match the candidate.'
+          }
+          try {
+            .\tools\check-windows-renderer.ps1 -Exe $exe -ReportRoot "$env:RUNNER_TEMP\renderer-evidence"
+          } finally {
+            $p = Start-Process -FilePath $setup -ArgumentList '/uninstall','/quiet' -Wait -PassThru
+            if ($p.ExitCode -ne 0 -or (Test-Path -LiteralPath $exe)) {
+              throw "Uninstall failed or left the executable installed (exit $($p.ExitCode))."
+            }
+          }
+      - name: Keep renderer evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: renderer-evidence
+          path: ${{ runner.temp }}/renderer-evidence/
+          retention-days: 7
+          if-no-files-found: warn
