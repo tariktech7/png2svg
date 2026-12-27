@@ -1413,6 +1413,9 @@ impl EditorApp {
             self.collect_drawing(std::time::Duration::ZERO);
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }
+        // Workers finish independently of which side is currently visible.
+        self.lenses[Side::Original as usize].collect(ctx, "original");
+        self.lenses[Side::Result as usize].collect(ctx, "result");
         self.shot_tick(ctx);
         let title = match &self.input {
             Some(path) => format!(
