@@ -32,6 +32,13 @@ windows-sys = { version = "0.52", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+# The Windows default renderer uses Direct3D, which can run on a hardware
+# adapter or Microsoft's software adapter. eframe 0.27 does not enable
+# wgpu's dx12 feature itself. Keep Glow for the optional legacy renderer.
+[target.'cfg(windows)'.dependencies]
+eframe = { version = "0.27", default-features = false, features = ["wgpu"] }
+wgpu = { version = "0.19", default-features = false, features = ["dx12"] }
+
 [profile.release]
 opt-level = 3
 lto = true

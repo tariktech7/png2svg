@@ -2,6 +2,10 @@
 
 ## In Arbeit
 
+### WinGet: Editor ohne OpenGL starten (GPT, 2026-12-27)
+- [x] Kandidat im getrennten Zweig: Direct3D 12 für den Windows-Editor, bisheriger Glow-Renderer bei Bedarf explizit wählbar. Windows-MSVC-Crosscheck inklusive Testcode grün; die Tests sind auf Linux wegen des bestehenden Windows-Updaters nicht ausführbar. Nächster Schritt: tatsächliche Windows-Prüfung mit dem Paket aus genau diesem Commit.
+- [ ] Native Prüfung: still installieren, die echte Startansicht und ein geladenes Testbild prüfen, CLI-Export und Deinstallation prüfen (Branch-CI). Zusätzlich ohne vGPU mit nachgewiesenem CPU-Adapter sowie auf einem Hardware-Grafikadapter testen. Noch kein neuer Release oder geändertes WinGet-Manifest.
+
 ### Großes Update 3.0 (2026-12-24, Claude)
 Ziel: ganzes Projekt analysieren, Logo reparieren, App deutlich schneller machen und neue Funktionen bauen, bis es ein großes Update ist. Veröffentlichung erst nach Tariks Ja.
 - [x] Analyse: Codegraph aktualisiert, Messwerte (Foto 1,6 MP ca. 2 s, davon 1,5 s Verläufe; SVG absolut geschrieben und groß; Icon 256 px gestreift). Nächster Schritt: Logo.
@@ -31,7 +35,7 @@ Ziel: Beide analysieren getrennt Fehler und Schwachstellen; Claude entscheidet, 
 ### Offen aus früheren Arbeiten
 - [x] winget: erster Pull Request gestellt (2.0.3): https://github.com/microsoft/winget-pkgs/pull/512388. Nächster Schritt: Prüfung durch Microsoft abwarten; danach optional Secret `WINGET_TOKEN` für automatische Updates.
 - [x] 2.0.0 ist im Store freigegeben; README verweist auf den Store. Nächster Schritt: nach der Freigabe prüfen, dass der Store 3.0.0 ausliefert.
-- [ ] winget-Antrag hängt: Microsofts Test meldet, dass die stille Installation nicht durchlief, und Tarik muss die Lizenzvereinbarung (CLA) selbst bestätigen. Nächster Schritt: Ursache suchen, Antrag auf 3.0.0 heben.
+- [x] WinGet-Antrag #512388 auf 3.0.0 aktualisiert, CLA bestätigt und stiller Installationsschritt bestanden. Offener Befund ist jetzt der Start des Editors in der Test-VM, siehe Testzweig oben; noch keine Paketfreigabe.
 
 ## Erledigt
 - [x] 3.0.0 auf GitHub veröffentlicht (2026-12-24): Lauf grün, Latest mit Setup, Portable-ZIP und exe, Prüfsumme und Version nachgeprüft.
