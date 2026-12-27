@@ -4,7 +4,9 @@
 
 ### WinGet: Editor ohne OpenGL starten (GPT, 2026-12-27)
 - [x] Kandidat im getrennten Zweig: Direct3D 12 für den Windows-Editor, bisheriger Glow-Renderer bei Bedarf explizit wählbar. Windows-MSVC-Crosscheck inklusive Testcode grün; die Tests sind auf Linux wegen des bestehenden Windows-Updaters nicht ausführbar. Nächster Schritt: tatsächliche Windows-Prüfung mit dem Paket aus genau diesem Commit.
-- [ ] Native Prüfung: still installieren, die echte Startansicht und ein geladenes Testbild prüfen, CLI-Export und Deinstallation prüfen (Branch-CI). Zusätzlich ohne vGPU mit nachgewiesenem CPU-Adapter sowie auf einem Hardware-Grafikadapter testen. Noch kein neuer Release oder geändertes WinGet-Manifest.
+- [x] Windows-CI [52178884938](https://github.com/tariktech7/png2svg/actions/runs/52178884938): 382 App- und 9 Installer-Tests, Paketbau, stille Installation und gerenderter erster Start erfolgreich mit Direct3D 12 auf dem Microsoft Basic Render Driver (CPU). Der zweite Bildtest lief in einen Timeout; noch keine Paketfreigabe.
+- [x] Kandidat korrigiert: Der Wechsel der Ansicht hat den fertigen Hintergrundjob der ausgeblendeten Bildseite dauerhaft als beschäftigt markiert und damit den Screenshot blockiert. Beide Vorschau-Ergebnisse werden jetzt unabhängig von der Sichtbarkeit abgeholt, Regressionstest ergänzt, Windows-MSVC-Crosscheck einschließlich Testcode bestanden. Nächster Schritt: Windows-CI mit unveränderter Bildprüfung wiederholen.
+- [ ] Native Prüfung wiederholen: gerendertes Bild, CLI-Export, Deinstallation, spezifischer vGPU-aus-Sandbox-Test und Hardware-Grafikadapter. Noch kein neuer Release oder geändertes WinGet-Manifest.
 
 ### Großes Update 3.0 (2026-12-24, Claude)
 Ziel: ganzes Projekt analysieren, Logo reparieren, App deutlich schneller machen und neue Funktionen bauen, bis es ein großes Update ist. Veröffentlichung erst nach Tariks Ja.
