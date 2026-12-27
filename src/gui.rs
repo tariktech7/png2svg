@@ -162,8 +162,7 @@ pub struct EditorApp {
     /// A picture being read and traced on a worker thread.
     loading: Option<Loading>,
     /// Dev hook: `PNG2SVG_SHOT=<file.bmp>` saves one shot of the window and
-    /// closes it. The GL surface cannot be captured from outside the process,
-    /// so this is how the real window is looked at while the UI is worked on.
+    /// closes it. This captures the real rendered editor, not just its layout.
     shot_target: Option<PathBuf>,
     shot_frames: u32,
     shot_done: bool,
@@ -335,6 +334,16 @@ struct Preview {
 
 impl EditorApp {
     fn new(cc: &eframe::CreationContext<'_>, input: Option<PathBuf>, panel_width: f32) -> Self {
+        #[cfg(windows)]
+        if std::env::var_os("PNG2SVG_SHOT").is_some() {
+            if let Some(state) = &cc.wgpu_render_state {
+                let info = state.adapter.get_info();
+                eprintln!(
+                    "png2svg renderer: backend={:?}; device_type={:?}; name={}",
+                    info.backend, info.device_type, info.name
+                );
+            }
+        }
         let mut app = EditorApp::blank(&cc.egui_ctx);
         app.panel_width = panel_width;
         // The sections the last start folded away stay folded, exactly like the
@@ -1679,6 +1688,20 @@ pub fn run(input: Option<PathBuf>) -> Result<(), String> {
     }
     let options = eframe::NativeOptions {
         viewport,
+        // Hardware by preference; the DX12 backend can also enumerate WARP
+        // when there is no suitable hardware. Do not initialize GL first:
+        // the system OpenGL 1.1 driver cannot draw egui.
+        #[cfg(windows)]
+        renderer: if std::env::var("PNG2SVG_RENDERER").as_deref() == Ok("glow") {
+            eframe::Renderer::Glow
+        } else {
+            eframe::Renderer::Wgpu
+        },
+        #[cfg(windows)]
+        wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
+            supported_backends: wgpu::Backends::DX12,
+            ..Default::default()
+        },
         ..Default::default()
     };
 
